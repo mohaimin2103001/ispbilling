@@ -1,0 +1,49 @@
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { HTTPException } from "hono/http-exception";
+import { secureHeaders } from "hono/secure-headers";
+import type { AppEnv, Deps } from "./context.js";
+import { csrfOriginCheck, requireAuth } from "./middleware.js";
+import { auth } from "./routes/auth.js";
+import { billing } from "./routes/billing.js";
+import { clients } from "./routes/clients.js";
+import { packages } from "./routes/packages.js";
+
+export function createApp(deps: Deps) {
+  const app = new Hono<AppEnv>();
+
+  app.use("*", secureHeaders());
+  app.use("*", cors({ origin: deps.webOrigin, credentials: true, allowHeaders: ["content-type", "authorization", "idempotency-key"] }));
+  app.use("*", async (c, next) => {
+    c.set("deps", deps);
+    c.header("x-request-id", c.req.header("x-request-id") ?? crypto.randomUUID());
+    await next();
+  });
+  app.use("*", csrfOriginCheck);
+
+  app.get("/health", async (c) => {
+    await deps.sql`SELECT 1`;
+    return c.json({ ok: true });
+  });
+
+  app.route("/v1/auth", auth);
+
+  const merchant = new Hono<AppEnv>();
+  merchant.use("*", requireAuth);
+  merchant.route("/clients", clients);
+  merchant.route("/packages", packages);
+  merchant.route("/billing", billing);
+  app.route("/v1/merchant", merchant);
+
+  // RFC 9457 problem+json; never leak internals.
+  app.onError((err, c) => {
+    if (err instanceof HTTPException) {
+      return c.json({ type: "about:blank", title: err.message, status: err.status }, err.status);
+    }
+    console.error(err);
+    return c.json({ type: "about:blank", title: "internal error", status: 500 }, 500);
+  });
+  app.notFound((c) => c.json({ type: "about:blank", title: "not found", status: 404 }, 404));
+
+  return app;
+}

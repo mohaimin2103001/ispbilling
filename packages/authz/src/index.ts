@@ -1,0 +1,132 @@
+/**
+ * Decision = Entitlement ∧ Permission ∧ Scope. One catalog shared by API, web and mobile.
+ */
+export const PERMISSIONS = [
+  "dashboard.view",
+  "clients.view",
+  "clients.list", // List Access: without it only search by PPPoE / address / phone
+  "clients.create",
+  "clients.edit",
+  "clients.delete",
+  "clients.password.reveal",
+  "clients.session_clear",
+  "clients.lock",
+  "packages.view",
+  "packages.manage",
+  "billing.view",
+  "billing.collect",
+  "billing.discount",
+  "billing.invoice",
+  "collection.view",
+  "payments.unmatched.manage",
+  "mikrotik.view",
+  "mikrotik.manage",
+  "mikrotik.sync",
+  "olt.view",
+  "olt.manage",
+  "resellers.view",
+  "resellers.manage",
+  "employees.view",
+  "employees.manage",
+  "tickets.view",
+  "tickets.manage",
+  "sms.view",
+  "sms.send",
+  "sms.manage",
+  "inventory.view",
+  "inventory.manage",
+  "bandwidth.view",
+  "reports.view",
+  "accounts.view",
+  "accounts.manage",
+  "iplog.view",
+  "activity.view",
+  "trash.view",
+  "trash.restore",
+  "trash.purge",
+  "backup.view",
+  "backup.create",
+  "backup.restore", // Merchant only, never delegable
+  "settings.view",
+  "settings.manage",
+] as const;
+
+export type Permission = (typeof PERMISSIONS)[number];
+
+/** Never grantable to anyone but the Merchant owner. */
+export const NON_DELEGABLE: ReadonlySet<Permission> = new Set<Permission>(["backup.restore", "settings.manage"]);
+
+export type Role = "merchant" | "manager" | "collector" | "technician" | "support" | "reseller" | "sub_reseller" | "retailer";
+
+const ALL = new Set<Permission>(PERMISSIONS);
+const only = (...p: Permission[]) => new Set<Permission>(p);
+
+/** Roles are editable presets, not hard rules. */
+export const ROLE_PRESETS: Record<Role, ReadonlySet<Permission>> = {
+  merchant: ALL,
+  manager: new Set([...ALL].filter((p) => !NON_DELEGABLE.has(p) && !p.startsWith("backup."))),
+  collector: only("dashboard.view", "clients.view", "billing.collect", "collection.view"),
+  technician: only("dashboard.view", "clients.view", "tickets.view", "tickets.manage", "mikrotik.view", "olt.view", "clients.session_clear"),
+  support: only("dashboard.view", "clients.view", "clients.list", "tickets.view", "tickets.manage", "sms.view"),
+  reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "clients.edit", "billing.view", "billing.collect", "collection.view", "packages.view", "resellers.view", "resellers.manage", "reports.view"),
+  sub_reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "billing.collect", "collection.view", "resellers.view"),
+  retailer: only("dashboard.view", "clients.view", "billing.collect", "collection.view"),
+};
+
+export interface Principal {
+  /** permissions the user was directly granted (role preset + overrides) */
+  granted: ReadonlySet<Permission>;
+  /** features the tenant's plan unlocks, e.g. "feature.fiber_cut" */
+  entitlements: ReadonlySet<string>;
+}
+
+/** Permissions that also require a vendor entitlement before they mean anything. */
+export const REQUIRES_ENTITLEMENT: Partial<Record<Permission, string>> = {};
+
+export function can(p: Principal, perm: Permission): boolean {
+  const need = REQUIRES_ENTITLEMENT[perm];
+  if (need && !p.entitlements.has(need)) return false;
+  return p.granted.has(perm);
+}
+
+/**
+ * Delegation down the reseller chain: effective(child) = granted(child) ∩ effective(parent).
+ * Computed at evaluation time, so a parent downgrade cascades with no extra writes.
+ */
+export function effectivePermissions(granted: ReadonlySet<Permission>, parentEffective?: ReadonlySet<Permission>): Set<Permission> {
+  const out = new Set<Permission>();
+  for (const p of granted) {
+    if (parentEffective && !parentEffective.has(p)) continue;
+    out.add(p);
+  }
+  return out;
+}
+
+export function validateGrant(
+  grantor: ReadonlySet<Permission>,
+  requested: Iterable<Permission>,
+): { ok: true } | { ok: false; denied: Permission[] } {
+  const denied: Permission[] = [];
+  for (const p of requested) if (NON_DELEGABLE.has(p) || !grantor.has(p)) denied.push(p);
+  return denied.length ? { ok: false, denied } : { ok: true };
+}
+
+/** Numeric limits (free lines 1–5, extension days 1–3) can never exceed the parent's. */
+export function clampLimit(requested: number, parentLimit: number, absoluteMax: number): number {
+  return Math.max(0, Math.min(requested, parentLimit, absoluteMax));
+}
+export const RESELLER_LIMITS = { freeLinesMax: 5, extendDaysMax: 3 } as const;
+
+/**
+ * List Access: without clients.list a user may only run a search query, with a minimum length
+ * and a capped result count — they cannot browse or count the client list.
+ */
+export const SEARCH_ONLY = { minQueryLength: 3, maxResults: 10 } as const;
+export function clientQueryPolicy(p: Principal, q: string | undefined):
+  | { allowed: true; mode: "list" | "search"; limit: number }
+  | { allowed: false; reason: "no_access" | "query_too_short" } {
+  if (can(p, "clients.list")) return { allowed: true, mode: q ? "search" : "list", limit: 100 };
+  if (!can(p, "clients.view")) return { allowed: false, reason: "no_access" };
+  if (!q || q.trim().length < SEARCH_ONLY.minQueryLength) return { allowed: false, reason: "query_too_short" };
+  return { allowed: true, mode: "search", limit: SEARCH_ONLY.maxResults };
+}

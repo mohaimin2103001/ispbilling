@@ -1,0 +1,783 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+<meta name="color-scheme" content="light dark"/>
+<link rel="icon" href="data:,"/>
+<title>Demo ISP — Billing Panel</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{
+  --green-950:#052e22; --green-900:#064e3b; --green-800:#065f46; --green-700:#047857; --green-600:#059669; --green-500:#10b981; --green-100:#d1fae5; --green-50:#ecfdf5;
+  --bg:#f3f7f5; --surface:#ffffff; --surface2:#eef4f1; --line:#dce8e2; --ink:#12211c; --muted:#5f726b; --amber:#d97706; --amber-bg:#fef3c7; --red:#dc2626; --red-bg:#fee2e2; --blue:#0369a1; --blue-bg:#e0f2fe;
+  --radius:14px; --shadow:0 1px 3px rgba(6,78,59,.08),0 8px 24px rgba(6,78,59,.06);
+}
+@media (prefers-color-scheme: dark){
+  :root{ --bg:#0a1512; --surface:#10201b; --surface2:#162a24; --line:#1f3a32; --ink:#e6f2ed; --muted:#9db8ae; --green-50:#0d2b23; --green-100:#123c30; --amber-bg:#3a2c07; --red-bg:#3d1515; --blue-bg:#0c2d42; --shadow:0 1px 3px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.3);}
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{font-family:"Hind Siliguri",system-ui,sans-serif;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.5}
+button,[role="button"],select,input{min-height:40px}
+button{font-family:inherit;cursor:pointer}
+h1,h2,h3{font-family:"Plus Jakarta Sans","Hind Siliguri",sans-serif;margin:0}
+a{color:var(--green-700)}
+
+/* ===== LAYOUT ===== */
+.app{display:flex;min-height:100vh}
+/* Sidebar */
+.sidebar{width:264px;flex:0 0 264px;background:linear-gradient(180deg,var(--green-950),var(--green-900) 55%,#04382a);color:#d7efe6;display:flex;flex-direction:column;position:sticky;top:0;height:100vh;overflow-y:auto;z-index:40}
+.brand{padding:20px 20px 14px;border-bottom:1px solid rgba(255,255,255,.09)}
+.brand-row{display:flex;align-items:center;gap:12px}
+.logo-mark{width:44px;height:44px;border-radius:12px;background:var(--green-500);display:grid;place-items:center;font-family:"Plus Jakarta Sans";font-weight:800;font-size:20px;color:#fff;box-shadow:0 6px 16px rgba(16,185,129,.4)}
+.brand h1{font-size:20px;color:#fff;letter-spacing:.2px;line-height:1.1}
+.brand p{margin:2px 0 0;font-size:12.5px;color:#8fd4bb}
+.router-pill{margin-top:14px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);border-radius:10px;padding:9px 12px;display:flex;align-items:center;gap:9px;font-size:13px}
+.dot{width:9px;height:9px;border-radius:50%;background:#34d399;box-shadow:0 0 0 4px rgba(52,211,153,.18);flex:0 0 9px}
+.dot.amber{background:#fbbf24;box-shadow:0 0 0 4px rgba(251,191,36,.18)}
+.nav{padding:12px 12px 20px;flex:1}
+.nav-group{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#6fae97;margin:16px 10px 6px;font-weight:700}
+.nav-item{display:flex;align-items:center;gap:11px;width:100%;text-align:left;background:transparent;border:0;color:#cdeee1;padding:10px 12px;border-radius:10px;font-size:14.5px;font-weight:500;margin-bottom:2px;min-height:42px}
+.nav-item svg{width:19px;height:19px;flex:0 0 19px;opacity:.9}
+.nav-item:hover{background:rgba(255,255,255,.08);color:#fff}
+.nav-item.active{background:var(--green-600);color:#fff;box-shadow:0 6px 14px rgba(5,150,105,.35)}
+.nav-badge{margin-left:auto;background:rgba(255,255,255,.16);color:#fff;font-size:11.5px;font-weight:700;padding:1px 8px;border-radius:99px}
+.nav-item.active .nav-badge{background:rgba(255,255,255,.25)}
+.nav-badge.hot{background:#dc2626}
+.side-foot{padding:14px 16px;border-top:1px solid rgba(255,255,255,.09);font-size:12.5px;color:#8fd4bb}
+
+/* Main */
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{background:var(--surface);border-bottom:1px solid var(--line);padding:12px 22px;display:flex;align-items:center;gap:14px;position:sticky;top:0;z-index:30;flex-wrap:wrap}
+.menu-btn{display:none;background:var(--surface2);border:1px solid var(--line);border-radius:10px;width:42px;height:42px;place-items:center}
+.search{flex:1;min-width:200px;max-width:460px;position:relative}
+.search input{width:100%;padding:10px 14px 10px 40px;border:1px solid var(--line);border-radius:11px;background:var(--surface2);color:var(--ink);font-family:inherit;font-size:14.5px}
+.search svg{position:absolute;left:12px;top:50%;transform:translateY(-50%);width:18px;height:18px;color:var(--muted)}
+.search-results{position:absolute;top:calc(100% + 6px);left:0;right:0;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);overflow:hidden;display:none;z-index:50}
+.search-results.open{display:block}
+.search-results button{display:flex;width:100%;gap:10px;align-items:center;padding:11px 14px;background:none;border:0;border-bottom:1px solid var(--line);text-align:left;color:var(--ink);font-size:14px}
+.search-results button:last-child{border-bottom:0}
+.top-actions{margin-left:auto;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.icon-btn{position:relative;width:42px;height:42px;border-radius:11px;border:1px solid var(--line);background:var(--surface);display:grid;place-items:center;color:var(--ink)}
+.icon-btn svg{width:19px;height:19px}
+.icon-btn .ping{position:absolute;top:8px;right:9px;width:8px;height:8px;border-radius:50%;background:var(--red)}
+.admin-chip{display:flex;align-items:center;gap:10px;padding:5px 12px 5px 5px;border:1px solid var(--line);border-radius:99px;background:var(--surface)}
+.avatar{width:32px;height:32px;border-radius:50%;background:var(--green-700);color:#fff;display:grid;place-items:center;font-weight:700;font-size:13px}
+.admin-chip b{font-size:13.5px;line-height:1.15;display:block}
+.admin-chip span{font-size:11.5px;color:var(--muted);display:block;line-height:1.15}
+
+/* Shortcut bar — top right focus */
+.shortcut-bar{padding:16px 22px 0;display:flex;align-items:flex-start;gap:16px;flex-wrap:wrap}
+.shortcut-head{flex:1;min-width:220px}
+.shortcut-head h2{font-size:21px}
+.shortcut-head p{margin:3px 0 0;color:var(--muted);font-size:13.5px}
+.shortcuts{display:flex;gap:9px;flex-wrap:wrap;justify-content:flex-end}
+.sc-btn{display:inline-flex;align-items:center;gap:8px;border-radius:11px;padding:10px 15px;font-size:14px;font-weight:600;border:1px solid var(--line);background:var(--surface);color:var(--ink);box-shadow:0 1px 2px rgba(6,78,59,.05)}
+.sc-btn svg{width:17px;height:17px}
+.sc-btn.primary{background:var(--green-600);border-color:var(--green-600);color:#fff;box-shadow:0 6px 14px rgba(5,150,105,.3)}
+.sc-btn.primary:hover{background:var(--green-700)}
+.sc-btn:hover{border-color:var(--green-500)}
+.sc-btn.sync{background:var(--green-950);border-color:var(--green-950);color:#a7f3d0}
+.sc-btn.sync:hover{background:var(--green-900)}
+
+.content{padding:18px 22px 40px}
+.view{display:none}
+.view.active{display:block;animation:fade .25s ease}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion: reduce){.view.active{animation:none}}
+
+/* Stat cards */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:16px}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px 17px;box-shadow:var(--shadow)}
+.stat .label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:8px;font-weight:600}
+.stat .label .ic{width:30px;height:30px;border-radius:9px;background:var(--green-50);display:grid;place-items:center;color:var(--green-700)}
+.stat .label .ic svg{width:16px;height:16px}
+.stat .num{font-family:"Plus Jakarta Sans";font-size:27px;font-weight:800;margin-top:7px;line-height:1}
+.stat .sub{font-size:12.5px;margin-top:5px;color:var(--muted)}
+.up{color:var(--green-600);font-weight:700}.down{color:var(--red);font-weight:700}
+
+.grid-2{display:grid;grid-template-columns:1.65fr 1fr;gap:14px;margin-bottom:16px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px}
+.card h3{font-size:16px}
+.card .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap}
+.link-btn{background:none;border:0;color:var(--green-700);font-weight:600;font-size:13.5px;padding:6px 4px;min-height:36px}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;padding:3px 10px;border-radius:99px}
+.pill.green{background:var(--green-100);color:var(--green-800)}
+.pill.red{background:var(--red-bg);color:var(--red)}
+.pill.amber{background:var(--amber-bg);color:var(--amber)}
+.pill.blue{background:var(--blue-bg);color:var(--blue)}
+.pill.gray{background:var(--surface2);color:var(--muted)}
+
+/* Table */
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px}
+table{width:100%;border-collapse:collapse;font-size:14px;min-width:640px}
+th{text-align:left;background:var(--surface2);color:var(--muted);font-size:12px;letter-spacing:.06em;text-transform:uppercase;padding:11px 14px;font-weight:700;white-space:nowrap}
+td{padding:12px 14px;border-top:1px solid var(--line);vertical-align:middle}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:var(--green-50)}
+.client-cell{display:flex;align-items:center;gap:11px}
+.client-cell .avatar{width:36px;height:36px;font-size:12.5px;background:var(--green-100);color:var(--green-800)}
+.client-cell b{display:block;line-height:1.2}
+.client-cell span{font-size:12.5px;color:var(--muted)}
+.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px}
+
+/* Donut legend */
+.legend{display:grid;gap:10px;margin-top:6px}
+.legend div{display:flex;align-items:center;gap:9px;font-size:14px}
+.legend i{width:11px;height:11px;border-radius:3px;display:inline-block}
+.legend b{margin-left:auto;font-family:"Plus Jakarta Sans"}
+
+/* Sync center */
+.sync-hero{background:linear-gradient(120deg,var(--green-950),var(--green-800));border-radius:18px;color:#e7f7f0;padding:22px;margin-bottom:16px;position:relative;overflow:hidden}
+.sync-hero h3{color:#fff;font-size:19px}
+.sync-hero p{color:#a9dcc7;max-width:640px;margin:6px 0 0;font-size:14px}
+.sync-flow{display:grid;grid-template-columns:1fr auto 1fr;gap:14px;align-items:stretch;margin:18px 0}
+.flow-box{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.16);border-radius:14px;padding:16px}
+.flow-box h4{margin:0 0 4px;color:#fff;font-size:15px;font-family:"Plus Jakarta Sans"}
+.flow-box p{margin:0;font-size:13px;color:#a9dcc7}
+.flow-box ul{margin:10px 0 0;padding-left:18px;font-size:13px;color:#d7efe6}
+.flow-arrows{display:flex;flex-direction:column;justify-content:center;gap:10px;align-items:center;color:#34d399;font-size:12px;font-weight:700;text-align:center}
+.flow-arrows svg{width:30px;height:30px}
+.sync-actions{display:flex;gap:10px;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;gap:8px;border-radius:11px;padding:10px 16px;font-weight:600;font-size:14px;border:1px solid var(--line);background:var(--surface);color:var(--ink)}
+.btn svg{width:16px;height:16px}
+.btn.primary{background:var(--green-600);border-color:var(--green-600);color:#fff}
+.btn.primary:hover{background:var(--green-700)}
+.btn.light{background:#fff;border-color:#fff;color:var(--green-900)}
+.btn.ghost-light{background:transparent;border-color:rgba(255,255,255,.4);color:#fff}
+.progress{height:10px;background:var(--surface2);border-radius:99px;overflow:hidden;display:none}
+.progress.show{display:block}
+.progress i{display:block;height:100%;width:0;background:var(--green-500);border-radius:99px;transition:width .3s ease}
+.log{background:#0a1512;color:#a7f3d0;border-radius:12px;padding:14px 16px;font-family:ui-monospace,Menlo,monospace;font-size:12.8px;line-height:1.75;max-height:230px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+.log .t{color:#5f8a7a}
+.log .warn{color:#fbbf24}.log .err{color:#f87171}
+
+/* Client profile (maXim style) */
+.profile-head{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}
+.profile-head .avatar{width:62px;height:62px;font-size:20px;border-radius:16px}
+.profile-grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px;margin-top:16px}
+.kv{display:grid;gap:9px;font-size:14px}
+.kv div{display:flex;justify-content:space-between;gap:12px;border-bottom:1px dashed var(--line);padding-bottom:7px}
+.kv span{color:var(--muted)}
+.kv b{text-align:right;font-weight:600}
+.session-box{background:var(--green-950);color:#d7efe6;border-radius:14px;padding:16px}
+.session-box h4{margin:0 0 10px;color:#fff;font-family:"Plus Jakarta Sans";font-size:15px;display:flex;align-items:center;gap:8px}
+.session-box .kv div{border-color:rgba(255,255,255,.14)}
+.session-box .kv span{color:#8fd4bb}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:18px 0 14px;border-bottom:1px solid var(--line)}
+.tab{border:0;background:none;padding:10px 14px;font-weight:600;font-size:14px;color:var(--muted);border-bottom:3px solid transparent;min-height:44px}
+.tab.active{color:var(--green-700);border-color:var(--green-600)}
+
+/* Tickets */
+.ticket-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.ticket{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow)}
+.ticket h4{margin:0;font-size:15px}
+.ticket p{color:var(--muted);font-size:13.5px;margin:7px 0 12px}
+.ticket .meta{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+.filter-row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.chip{border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:8px 15px;font-weight:600;font-size:13.5px;color:var(--ink);min-height:38px}
+.chip.active{background:var(--green-600);border-color:var(--green-600);color:#fff}
+
+/* Feature generic */
+.feat-hero{display:flex;gap:14px;align-items:flex-start}
+.feat-hero .ic{width:48px;height:48px;border-radius:13px;background:var(--green-50);color:var(--green-700);display:grid;place-items:center;flex:0 0 48px}
+.feat-hero .ic svg{width:24px;height:24px}
+.feat-list{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+.feat-list div{background:var(--surface2);border-radius:11px;padding:12px 14px;font-size:14px}
+.feat-list b{display:block;margin-bottom:2px}
+
+/* Toast + modal */
+.toast{position:fixed;bottom:22px;left:50%;transform:translate(-50%,80px);background:var(--green-950);color:#e7f7f0;padding:13px 20px;border-radius:12px;font-weight:600;font-size:14.5px;box-shadow:0 14px 34px rgba(0,0,0,.3);transition:transform .3s ease;z-index:100;display:flex;gap:9px;align-items:center;max-width:92vw;text-align:center}
+.toast.show{transform:translate(-50%,0)}
+.modal-bg{position:fixed;inset:0;background:rgba(4,30,22,.55);display:none;place-items:center;z-index:90;padding:16px}
+.modal-bg.open{display:grid}
+.modal{background:var(--surface);border-radius:18px;max-width:480px;width:100%;padding:22px;max-height:88vh;overflow-y:auto}
+.modal h3{font-size:18px;margin-bottom:4px}
+.modal p.sub{color:var(--muted);font-size:13.5px;margin:0 0 16px}
+.field{margin-bottom:13px}
+.field label{display:block;font-size:13px;font-weight:600;margin-bottom:5px}
+.field input,.field select,.field textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink);font-family:inherit;font-size:14.5px}
+.modal-actions{display:flex;gap:9px;justify-content:flex-end;margin-top:18px;flex-wrap:wrap}
+
+.scrim{display:none}
+@media (max-width:1080px){
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .grid-2{grid-template-columns:1fr}
+  .profile-grid{grid-template-columns:1fr 1fr}
+  .ticket-grid{grid-template-columns:1fr 1fr}
+  .sync-flow{grid-template-columns:1fr}
+  .flow-arrows{flex-direction:row}
+}
+@media (max-width:820px){
+  .sidebar{position:fixed;left:0;top:0;display:none;width:272px;flex-basis:272px}
+  .sidebar.open{display:flex;box-shadow:0 0 60px rgba(0,0,0,.4);animation:slideIn .25s ease}
+  @keyframes slideIn{from{transform:translateX(-30px);opacity:.4}to{transform:none;opacity:1}}
+  .scrim{display:block;position:fixed;inset:0;background:rgba(4,30,22,.5);z-index:35;opacity:0;pointer-events:none;transition:opacity .28s}
+  .scrim.show{opacity:1;pointer-events:auto}
+  .menu-btn{display:grid}
+  .content,.shortcut-bar,.topbar{padding-left:14px;padding-right:14px}
+  .shortcuts{justify-content:flex-start}
+  .profile-grid{grid-template-columns:1fr}
+  .ticket-grid{grid-template-columns:1fr}
+  .feat-list{grid-template-columns:1fr}
+  .admin-chip b,.admin-chip span{display:none}
+  .admin-chip{padding:5px}
+}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ============ SIDEBAR : FEATURES LEFT ============ -->
+  <aside class="sidebar" id="sidebar" aria-label="Main menu">
+    <div class="brand">
+      <div class="brand-row">
+        <div class="logo-mark">D</div>
+        <div><h1>Demo ISP</h1><p>Billing &amp; Network Panel</p></div>
+      </div>
+      <div class="router-pill"><span class="dot" id="routerDot"></span><span id="routerPillText">Core Router · Online · 1,248 sessions</span></div>
+    </div>
+    <nav class="nav" id="mainNav">
+      <div class="nav-group">Overview</div>
+      <button class="nav-item active" data-view="dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>Dashboard</button>
+      <button class="nav-item" data-view="clients"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.4 3.4-5 6.5-5s5.7 1.6 6.5 5"/><path d="M16 5.4a3.5 3.5 0 0 1 0 5.9M18.6 15.4c1.6.7 2.6 2 3 4.1"/></svg>Clients<span class="nav-badge">2,486</span></button>
+      <button class="nav-item" data-view="profile"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="11" r="2.2"/><path d="M5.8 17c.6-1.7 1.8-2.5 3.2-2.5s2.6.8 3.2 2.5M14.5 9.5h4M14.5 13h4"/></svg>Client Profile</button>
+
+      <div class="nav-group">Network</div>
+      <button class="nav-item" data-view="mikrotik"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2.5" y="7" width="19" height="10" rx="2"/><path d="M6 11h.01M9.5 11h.01M6 14.5h9"/></svg>MikroTik &amp; Sync<span class="nav-badge">3</span></button>
+      <button class="nav-item" data-view="olt"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v4M12 7H5a2 2 0 0 0-2 2v3M12 7h7a2 2 0 0 1 2 2v3M7 21v-6M12 21v-9M17 21v-6"/></svg>OLT / ONU</button>
+      <button class="nav-item" data-view="feature" data-feature="pop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 21s-7-5.5-7-11a7 7 0 0 1 14 0c0 5.5-7 11-7 11Z"/><circle cx="12" cy="10" r="2.6"/></svg>POP / Zone / Area</button>
+      <button class="nav-item" data-view="feature" data-feature="iplog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/></svg>IP Log Server</button>
+
+      <div class="nav-group">Billing</div>
+      <button class="nav-item" data-view="billing"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4"/></svg>Billing &amp; Collection</button>
+      <button class="nav-item" data-view="feature" data-feature="due"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>Due &amp; Auto-Disconnect</button>
+      <button class="nav-item" data-view="feature" data-feature="packages"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 3 8l9 5 9-5-9-5ZM3 13l9 5 9-5"/></svg>Packages</button>
+      <button class="nav-item" data-view="feature" data-feature="gateway"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M16 15h2"/></svg>Payment Gateway</button>
+      <button class="nav-item" data-view="feature" data-feature="reseller"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="9" r="3"/><circle cx="17" cy="9" r="3"/><path d="M2.5 19c.7-2.8 2.8-4.2 5.5-4.2s4.8 1.4 5.5 4.2M13 15.2c1-.3 2-.4 3-.4 2.7 0 4.8 1.4 5.5 4.2"/></svg>Reseller</button>
+
+      <div class="nav-group">Support &amp; Comms</div>
+      <button class="nav-item" data-view="tickets"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H9l-5 4V5Z"/></svg>Support Tickets<span class="nav-badge hot">7</span></button>
+      <button class="nav-item" data-view="feature" data-feature="sms"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a8 8 0 0 1-8 8H4l2.3-2.9A8 8 0 1 1 21 12Z"/></svg>SMS / Voice Call</button>
+      <button class="nav-item" data-view="feature" data-feature="portal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>Customer App / Portal</button>
+
+      <div class="nav-group">Manage</div>
+      <button class="nav-item" data-view="feature" data-feature="inventory"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 8l9-4.5L21 8v8l-9 4.5L3 16V8Z"/><path d="M3 8l9 4.5L21 8M12 12.5V20"/></svg>Inventory</button>
+      <button class="nav-item" data-view="feature" data-feature="accounts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg>Accounts &amp; Expense</button>
+      <button class="nav-item" data-view="feature" data-feature="employee"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M3 10h5M3 14h5"/></svg>Employee &amp; Permission</button>
+      <button class="nav-item" data-view="feature" data-feature="reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 3h9l4 4v14H6V3Z"/><path d="M9 12h7M9 16h7M9 8h3"/></svg>Reports · BTRC</button>
+      <button class="nav-item" data-view="feature" data-feature="backup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5V12c0 1.7 3.6 3 8 3s8-1.3 8-3V5.5M4 12v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V12"/></svg>Backup &amp; Restore</button>
+      <button class="nav-item" data-view="feature" data-feature="activity"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12a8 8 0 1 1 2.3 5.7M4 12V6m0 6h6"/></svg>Activity Log</button>
+    </nav>
+    <div class="side-foot">Demo ISP · Rajshahi<br>Panel v2.0 — Live Demo</div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <!-- ============ MAIN ============ -->
+  <div class="main">
+    <header class="topbar">
+      <button class="menu-btn" id="menuBtn" aria-label="Menu খুলুন"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <div class="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+        <input id="globalSearch" type="search" placeholder="Client খুঁজুন — নাম, PPPoE, ফোন বা ID দিয়ে…" autocomplete="off"/>
+        <div class="search-results" id="searchResults"></div>
+      </div>
+      <div class="top-actions">
+        <button class="icon-btn" id="syncTopBtn" title="MikroTik Sync" aria-label="MikroTik Sync"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12a8 8 0 0 1-14.2 5M4 12a8 8 0 0 1 14.2-5"/><path d="M18.5 3v4h-4M5.5 21v-4h4"/></svg></button>
+        <button class="icon-btn" id="bellBtn" title="Notifications" aria-label="Notifications"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6 2 6H4s2-1 2-6ZM10 20a2.2 2.2 0 0 0 4 0"/></svg><span class="ping"></span></button>
+        <div class="admin-chip"><div class="avatar">AH</div><div><b>Admin</b><span>Demo ISP · Merchant</span></div></div>
+      </div>
+    </header>
+
+    <!-- Shortcut bar: top-right shortcuts -->
+    <div class="shortcut-bar">
+      <div class="shortcut-head">
+        <h2 id="pageTitle">Dashboard</h2>
+        <p id="pageSub">শনিবার, ২৮ নভেম্বর ২০২৬ · আজকের অবস্থা এক নজরে</p>
+      </div>
+      <div class="shortcuts" aria-label="Quick shortcuts">
+        <button class="sc-btn primary" data-modal="addClient"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>Add Client</button>
+        <button class="sc-btn" data-modal="newTicket"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H9l-5 4V5Z"/></svg>New Ticket</button>
+        <button class="sc-btn" data-modal="collect"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18"/></svg>Collect Bill</button>
+        <button class="sc-btn" data-modal="sms"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a8 8 0 0 1-8 8H4l2.3-2.9A8 8 0 1 1 21 12Z"/></svg>Send SMS</button>
+        <button class="sc-btn sync" id="syncShortcut"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12a8 8 0 0 1-14.2 5M4 12a8 8 0 0 1 14.2-5"/><path d="M18.5 3v4h-4M5.5 21v-4h4"/></svg>Sync MikroTik</button>
+      </div>
+    </div>
+
+    <main class="content">
+
+      <!-- ===== DASHBOARD ===== -->
+      <section class="view active" id="view-dashboard">
+        <div class="stats">
+          <div class="stat"><div class="label"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.4 3.4-5 6.5-5s5.7 1.6 6.5 5"/></svg></span>Total Clients</div><div class="num">2,486</div><div class="sub"><span class="up">▲ 42</span> এই মাসে নতুন</div></div>
+          <div class="stat"><div class="label"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19" r="1" fill="currentColor"/></svg></span>Online Now</div><div class="num" id="onlineNum">1,248</div><div class="sub">Active session · MikroTik live</div></div>
+          <div class="stat"><div class="label"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4"/></svg></span>আজকের Collection</div><div class="num">৳ 38,450</div><div class="sub"><span class="up">▲ 12%</span> গতকালের চেয়ে</div></div>
+          <div class="stat"><div class="label"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></span>Expired / Due</div><div class="num">186</div><div class="sub">বকেয়া <b>৳ 92,300</b> · <span class="down">Auto-disconnect ON</span></div></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h3>শেষ ৭ দিনের Collection</h3><span class="pill green">মোট ৳ 2,39,800</span></div>
+            <svg viewBox="0 0 560 210" width="100%" role="img" aria-label="শেষ ৭ দিনের কালেকশন বার চার্ট" style="display:block">
+              <line x1="40" y1="180" x2="545" y2="180" stroke="var(--line)" stroke-width="1.5"/>
+              <g font-size="12" fill="var(--muted)" text-anchor="middle">
+                <rect x="60" y="105" width="42" height="75" rx="6" fill="#10b981"/><text x="81" y="197">শনি</text><text x="81" y="95" fill="var(--ink)" font-weight="700">28.4k</text>
+                <rect x="130" y="88" width="42" height="92" rx="6" fill="#10b981"/><text x="151" y="197">রবি</text><text x="151" y="78" fill="var(--ink)" font-weight="700">34.9k</text>
+                <rect x="200" y="118" width="42" height="62" rx="6" fill="#6ee7b7"/><text x="221" y="197">সোম</text><text x="221" y="108" fill="var(--ink)" font-weight="700">23.6k</text>
+                <rect x="270" y="76" width="42" height="104" rx="6" fill="#059669"/><text x="291" y="197">মঙ্গল</text><text x="291" y="66" fill="var(--ink)" font-weight="700">39.5k</text>
+                <rect x="340" y="96" width="42" height="84" rx="6" fill="#10b981"/><text x="361" y="197">বুধ</text><text x="361" y="86" fill="var(--ink)" font-weight="700">31.8k</text>
+                <rect x="410" y="66" width="42" height="114" rx="6" fill="#059669"/><text x="431" y="197">বৃহঃ</text><text x="431" y="56" fill="var(--ink)" font-weight="700">43.2k</text>
+                <rect x="480" y="84" width="42" height="96" rx="6" fill="#047857"/><text x="501" y="197">শুক্র</text><text x="501" y="74" fill="var(--ink)" font-weight="700">38.4k</text>
+              </g>
+            </svg>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Client Status</h3><button class="link-btn" data-goto="clients">সব দেখুন →</button></div>
+            <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+              <svg viewBox="0 0 120 120" width="118" height="118" role="img" aria-label="Client status donut chart">
+                <circle cx="60" cy="60" r="46" fill="none" stroke="var(--surface2)" stroke-width="17"/>
+                <circle cx="60" cy="60" r="46" fill="none" stroke="#059669" stroke-width="17" stroke-dasharray="231 289" transform="rotate(-90 60 60)" stroke-linecap="round"/>
+                <circle cx="60" cy="60" r="46" fill="none" stroke="#f59e0b" stroke-width="17" stroke-dasharray="26 289" stroke-dashoffset="-236" transform="rotate(-90 60 60)"/>
+                <circle cx="60" cy="60" r="46" fill="none" stroke="#dc2626" stroke-width="17" stroke-dasharray="22 289" stroke-dashoffset="-267" transform="rotate(-90 60 60)"/>
+                <text x="60" y="58" text-anchor="middle" font-family="Plus Jakarta Sans" font-weight="800" font-size="19" fill="var(--ink)">2,486</text>
+                <text x="60" y="76" text-anchor="middle" font-size="10.5" fill="var(--muted)">মোট client</text>
+              </svg>
+              <div class="legend" style="flex:1;min-width:150px">
+                <div><i style="background:#059669"></i>Active<b>1,986</b></div>
+                <div><i style="background:#f59e0b"></i>Due (grace-এ)<b>314</b></div>
+                <div><i style="background:#dc2626"></i>Expired<b>186</b></div>
+              </div>
+            </div>
+            <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
+              <span class="pill green">● MikroTik Synced</span><span class="pill blue">শেষ sync: ৪ মিনিট আগে</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h3>সাম্প্রতিক Client</h3><button class="link-btn" data-goto="clients">Client List →</button></div>
+            <div class="table-wrap"><table><thead><tr><th>Client</th><th>Package</th><th>Status</th><th>Bill</th></tr></thead><tbody id="recentClients"></tbody></table></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Open Tickets</h3><button class="link-btn" data-goto="tickets">সব Ticket →</button></div>
+            <div id="dashTickets" style="display:grid;gap:10px"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== CLIENTS ===== -->
+      <section class="view" id="view-clients">
+        <div class="card">
+          <div class="card-head"><h3>সব Client <span style="color:var(--muted);font-size:13.5px">(2,486 জন · demo-তে ৮ জন দেখানো হচ্ছে)</span></h3>
+            <div class="filter-row" style="margin:0">
+              <button class="chip active" data-cfilter="all">All</button>
+              <button class="chip" data-cfilter="active">Active</button>
+              <button class="chip" data-cfilter="due">Due</button>
+              <button class="chip" data-cfilter="expired">Expired</button>
+            </div>
+          </div>
+          <div class="table-wrap"><table><thead><tr><th>Client</th><th>PPPoE / IP</th><th>Package</th><th>POP / Area</th><th>Expire</th><th>Status</th><th>Balance</th></tr></thead><tbody id="clientTable"></tbody></table></div>
+          <p style="color:var(--muted);font-size:13px;margin:12px 0 0">যেকোনো row-তে click করলে maXim-স্টাইল full Client Profile খুলবে।</p>
+        </div>
+      </section>
+
+      <!-- ===== CLIENT PROFILE (maXim style) ===== -->
+      <section class="view" id="view-profile">
+        <div class="card">
+          <div class="profile-head">
+            <div class="avatar" id="pfAvatar">RK</div>
+            <div style="flex:1;min-width:220px">
+              <h3 style="font-size:20px" id="pfName">রফিকুল ইসলাম</h3>
+              <p style="margin:2px 0 8px;color:var(--muted);font-size:13.5px">Client ID: <span class="mono" id="pfId">DISP-1042</span> · যোগদান: ১২ মার্চ ২০২৪ · POP: Binodpur</p>
+              <div style="display:flex;gap:7px;flex-wrap:wrap"><span class="pill green" id="pfStatus">● Active · Online</span><span class="pill blue" id="pfPkg">Turbo 20 Mbps</span><span class="pill gray">Reseller: Direct</span></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn primary" data-modal="collect">Collect Bill</button>
+              <button class="btn" data-modal="newTicket">New Ticket</button>
+              <button class="btn" id="sessionClearBtn">Session Clear</button>
+            </div>
+          </div>
+
+          <div class="profile-grid">
+            <div>
+              <h3 style="font-size:15px;margin-bottom:10px">ব্যক্তিগত তথ্য</h3>
+              <div class="kv">
+                <div><span>মোবাইল</span><b id="pfPhone">01712-445566</b></div>
+                <div><span>ঠিকানা</span><b id="pfAddr">Khojapur, Binodpur Bazar</b></div>
+                <div><span>এলাকা / পাড়া</span><b>Binodpur · Khojapur</b></div>
+                <div><span>NID</span><b class="mono">642 ••• ••• 118</b></div>
+                <div><span>Google Map</span><b><a href="#" onclick="return false">বাড়ির Location ↗</a></b></div>
+                <div><span>রাউটার Remote</span><b class="mono">192.168.90.14 : 8080</b></div>
+              </div>
+            </div>
+            <div>
+              <h3 style="font-size:15px;margin-bottom:10px">Connection তথ্য</h3>
+              <div class="kv">
+                <div><span>PPPoE Username</span><b class="mono" id="pfPppoe">rafikul1042</b></div>
+                <div><span>IP Address</span><b class="mono" id="pfIp">10.20.14.52</b></div>
+                <div><span>MAC Address</span><b class="mono">C4:6E:1F:••:••:9A</b></div>
+                <div><span>ONU MAC / Vendor</span><b>VSOL (OUI auto-detect)</b></div>
+                <div><span>ONU Signal</span><b style="color:var(--green-600)">−19.4 dBm · ভালো</b></div>
+                <div><span>MikroTik Router</span><b>CCR-1009 · Core</b></div>
+              </div>
+            </div>
+            <div class="session-box">
+              <h4><span class="dot"></span>Live Session — MikroTik থেকে</h4>
+              <div class="kv">
+                <div><span>Uptime</span><b id="pfUptime">2d 14h 22m</b></div>
+                <div><span>Download / Upload</span><b>18.2 / 9.4 Mbps</b></div>
+                <div><span>Session Data</span><b>41.6 GB</b></div>
+                <div><span>Sync অবস্থা</span><b style="color:#6ee7b7">✓ Software ⇄ MikroTik মিল আছে</b></div>
+              </div>
+              <button class="btn light" id="profileSyncBtn" style="margin-top:12px;width:100%;justify-content:center">এই Client Sync করো</button>
+            </div>
+          </div>
+
+          <div class="profile-grid" style="grid-template-columns:1fr 1fr 1fr">
+            <div><h3 style="font-size:15px;margin-bottom:10px">বিলিং</h3>
+              <div class="kv">
+                <div><span>Monthly Bill</span><b id="pfBill">৳ 800</b></div>
+                <div><span>Permanent Discount</span><b>৳ 50 / মাস</b></div>
+                <div><span>Expire Date</span><b id="pfExpire">05 Dec 2026</b></div>
+                <div><span>Grace Period</span><b>3 দিন</b></div>
+                <div><span>বকেয়া (Due)</span><b style="color:var(--green-600)">৳ 0</b></div>
+              </div>
+            </div>
+            <div><h3 style="font-size:15px;margin-bottom:10px">Package</h3>
+              <div class="kv">
+                <div><span>Real Speed</span><b>20 Mbps (MikroTik limit)</b></div>
+                <div><span>Display Speed</span><b>25 Mbps (Portal-এ দেখায়)</b></div>
+                <div><span>Profile</span><b class="mono">20M-Turbo</b></div>
+                <div><span>Auto Disconnect</span><b>ON · Expire হলেই</b></div>
+                <div><span>Auto Reconnect</span><b>ON · Payment হলেই</b></div>
+              </div>
+            </div>
+            <div><h3 style="font-size:15px;margin-bottom:10px">শেষ Payment</h3>
+              <div class="kv">
+                <div><span>তারিখ</span><b>05 Nov 2026</b></div>
+                <div><span>পরিমাণ</span><b>৳ 750</b></div>
+                <div><span>মাধ্যম</span><b>bKash · Send Money</b></div>
+                <div><span>Collected by</span><b>Collector: Sumon</b></div>
+                <div><span>Invoice</span><b><a href="#" onclick="return false">INV-88231 ↓</a></b></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="tabs">
+            <button class="tab active" data-ptab="pay">Payment History</button>
+            <button class="tab" data-ptab="tick">Tickets (2)</button>
+            <button class="tab" data-ptab="sess">Session Log</button>
+          </div>
+          <div id="ptab-pay" class="table-wrap"><table><thead><tr><th>তারিখ</th><th>Invoice</th><th>মাধ্যম</th><th>পরিমাণ</th><th>অবস্থা</th></tr></thead><tbody>
+            <tr><td>05 Nov 2026</td><td class="mono">INV-88231</td><td>bKash</td><td><b>৳ 750</b></td><td><span class="pill green">Paid</span></td></tr>
+            <tr><td>04 Oct 2026</td><td class="mono">INV-86410</td><td>Cash · Collector</td><td><b>৳ 750</b></td><td><span class="pill green">Paid</span></td></tr>
+            <tr><td>06 Sep 2026</td><td class="mono">INV-84902</td><td>Nagad</td><td><b>৳ 800</b></td><td><span class="pill green">Paid</span></td></tr>
+          </tbody></table></div>
+          <div id="ptab-tick" style="display:none"><p style="color:var(--muted)">• #T-2311 — “সন্ধ্যায় speed কম” — Resolved (02 Nov)<br>• #T-1980 — “ONU-র আলো লাল” — Resolved (18 Sep) · নতুন ONU দেওয়া হয়েছে</p></div>
+          <div id="ptab-sess" style="display:none"><p class="mono" style="font-size:13px;color:var(--muted)">28 Nov 06:12 — Session start · 10.20.14.52<br>25 Nov 23:41 — Session end (router reboot)<br>25 Nov 23:44 — Session start · Auto-Heal sync OK</p></div>
+        </div>
+      </section>
+
+      <!-- ===== MIKROTIK & SYNC ===== -->
+      <section class="view" id="view-mikrotik">
+        <div class="sync-hero">
+          <h3>দ্বিমুখী Sync — Software ⇄ MikroTik</h3>
+          <p>Client তৈরি, package বদল, expire বা payment — software-এ যা বদলাবে MikroTik-তে সাথে সাথে যাবে। আবার MikroTik-তে সরাসরি কিছু বদলালে সেটাও sync হয়ে software-এ চলে আসবে। Billing-ই source of truth: user MikroTik থেকে মুছে গেলে Auto-Heal পরের sync-এ ফিরিয়ে দেবে।</p>
+          <div class="sync-flow">
+            <div class="flow-box"><h4>Software → MikroTik</h4><p>API দিয়ে পাঠানো হয়</p><ul><li>নতুন PPPoE user + profile</li><li>Package / speed limit বদল</li><li>Expire হলে disable, payment হলে enable</li><li>Session Clear / password reset</li></ul></div>
+            <div class="flow-arrows"><span>MKT → SW<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12h15m-6-7 7 7-7 7"/></svg></span><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12H5m6 7-7-7 7-7"/></svg>SW → MKT</span></div>
+            <div class="flow-box"><h4>MikroTik → Software</h4><p>প্রতি ৫ মিনিটে টেনে আনা হয়</p><ul><li>Live session, uptime, traffic</li><li>Router-এ সরাসরি তৈরি user import</li><li>IP / MAC / last-logged-out</li><li>Router online/offline অবস্থা</li></ul></div>
+          </div>
+          <div class="sync-actions">
+            <button class="btn light" id="syncBothBtn">⇄ Full Sync চালাও</button>
+            <button class="btn ghost-light" id="syncDownBtn">MikroTik → Software</button>
+            <button class="btn ghost-light" id="syncUpBtn">Software → MikroTik</button>
+          </div>
+          <div class="progress" id="syncProgress" style="margin-top:14px;background:rgba(255,255,255,.15)"><i id="syncBar"></i></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h3>Router তালিকা</h3><button class="btn" data-modal="addRouter">+ Router যোগ</button></div>
+            <div class="table-wrap"><table style="min-width:520px"><thead><tr><th>Router</th><th>IP : Port</th><th>Users</th><th>অবস্থা</th></tr></thead><tbody>
+              <tr><td><b>CCR-1009 Core</b><br><span style="color:var(--muted);font-size:12.5px">Binodpur POP</span></td><td class="mono">103.••.••.14 : 8728</td><td>1,248</td><td><span class="pill green">● Online</span></td></tr>
+              <tr><td><b>RB4011 — Kazla</b><br><span style="color:var(--muted);font-size:12.5px">Kazla POP</span></td><td class="mono">103.••.••.27 : 8728</td><td>764</td><td><span class="pill green">● Online</span></td></tr>
+              <tr><td><b>CHR — Reseller Zone</b><br><span style="color:var(--muted);font-size:12.5px">SSTP VPN দিয়ে যুক্ত</span></td><td class="mono">10.99.0.2 : 8728</td><td>474</td><td><span class="pill amber">● ধীর sync</span></td></tr>
+            </tbody></table></div>
+            <p style="font-size:13px;color:var(--muted);margin:12px 0 0">সংযোগের উপায়: Public IP + Port Forward, অথবা SSTP VPN — দুটোই supported। API user দিয়ে read/write permission আলাদা করে দেওয়া যায়।</p>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Sync Log</h3><span class="pill green" id="syncState">সব মিল আছে ✓</span></div>
+            <div class="log" id="syncLog"><span class="t">12:02</span> ✓ Full sync শেষ — 2,486 user যাচাই, 0 mismatch
+<span class="t">11:57</span> ✓ MKT → SW: 1,248 live session update
+<span class="t">11:52</span> ✓ SW → MKT: 3 জন expired user disable
+<span class="t">11:47</span> <span class="warn">⚠ Auto-Heal: user 'sumon2210' MikroTik-তে পাওয়া যায়নি — একই package/IP দিয়ে আবার তৈরি করা হলো</span>
+<span class="t">11:42</span> ✓ SW → MKT: payment-এর পর 5 জন reconnect</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== TICKETS ===== -->
+      <section class="view" id="view-tickets">
+        <div class="filter-row">
+          <button class="chip active" data-tfilter="all">সব (9)</button>
+          <button class="chip" data-tfilter="open">Open (4)</button>
+          <button class="chip" data-tfilter="progress">In Progress (3)</button>
+          <button class="chip" data-tfilter="sla">SLA ঝুঁকিতে (2)</button>
+          <button class="btn primary" data-modal="newTicket" style="margin-left:auto">+ New Ticket</button>
+        </div>
+        <div class="ticket-grid" id="ticketGrid"></div>
+      </section>
+
+      <!-- ===== BILLING ===== -->
+      <section class="view" id="view-billing">
+        <div class="stats" style="grid-template-columns:repeat(3,1fr)">
+          <div class="stat"><div class="label">নভেম্বরের বিল তৈরি</div><div class="num">৳ 18,64,000</div><div class="sub">2,486 invoice</div></div>
+          <div class="stat"><div class="label">আদায় হয়েছে</div><div class="num">৳ 15,92,450</div><div class="sub"><span class="up">85.4%</span> collection rate</div></div>
+          <div class="stat"><div class="label">বকেয়া বাকি</div><div class="num">৳ 2,71,550</div><div class="sub">Due list থেকে SMS/Voice reminder যায়</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>আজকের Collection</h3><button class="btn primary" data-modal="collect">+ Manual Collection</button></div>
+          <div class="table-wrap"><table><thead><tr><th>সময়</th><th>Client</th><th>মাধ্যম</th><th>Collected by</th><th>পরিমাণ</th></tr></thead><tbody>
+            <tr><td>11:42 AM</td><td><b>রফিকুল ইসলাম</b> · DISP-1042</td><td>bKash Send Money · auto-match ✓</td><td>System (Webhook)</td><td><b>৳ 750</b></td></tr>
+            <tr><td>11:15 AM</td><td><b>সুমন আলী</b> · DISP-2210</td><td>Cash</td><td>Sumon (Collector)</td><td><b>৳ 500</b></td></tr>
+            <tr><td>10:58 AM</td><td><b>তানিয়া আক্তার</b> · DISP-0873</td><td>Nagad Gateway</td><td>Online</td><td><b>৳ 1,000</b></td></tr>
+            <tr><td>10:31 AM</td><td><b>মেহেদী হাসান</b> · DISP-1567</td><td>bKash Gateway</td><td>Online</td><td><b>৳ 600</b></td></tr>
+            <tr><td>09:47 AM</td><td><b>আরিফুল ইসলাম</b> · DISP-1930</td><td>Cash · Offline App</td><td>Rasel (Collector)</td><td><b>৳ 800</b></td></tr>
+          </tbody></table></div>
+          <p style="font-size:13px;color:var(--muted);margin:12px 0 0">Send Money auto-activation: reference-এ username মিললে নিজে নিজে bill পরিশোধ + expired line চালু। না মিললে Unmatched Payments list-এ যায়। Collector app offline-এও টাকা তুলতে পারে, পরে auto-sync হয়।</p>
+        </div>
+      </section>
+
+      <!-- ===== OLT ===== -->
+      <section class="view" id="view-olt">
+        <div class="card">
+          <div class="card-head"><h3>OLT / ONU Monitoring</h3><span class="pill green">VSOL · C-Data · BDCOM — Telnet · CoreLink — SNMP</span></div>
+          <div class="table-wrap"><table><thead><tr><th>ONU / Client</th><th>OLT · PON</th><th>RX Power</th><th>দূরত্ব</th><th>অবস্থা</th></tr></thead><tbody>
+            <tr><td><b>রফিকুল ইসলাম</b><br><span class="mono" style="color:var(--muted)">VSOL · C4:6E:1F:••:9A</span></td><td>VSOL GPON · PON 3</td><td><b style="color:var(--green-600)">−19.4 dBm</b></td><td>1.8 km</td><td><span class="pill green">Online</span></td></tr>
+            <tr><td><b>সুমন আলী</b><br><span class="mono" style="color:var(--muted)">C-Data · 9C:3D:••:••:41</span></td><td>C-Data EPON · PON 1</td><td><b style="color:var(--amber)">−26.8 dBm</b></td><td>3.2 km</td><td><span class="pill amber">Signal দুর্বল</span></td></tr>
+            <tr><td><b>তানিয়া আক্তার</b><br><span class="mono" style="color:var(--muted)">BDCOM · 00:1B:••:••:7E</span></td><td>BDCOM GPON · PON 5</td><td><b>—</b></td><td>2.4 km</td><td><span class="pill red">Offline · LOS</span></td></tr>
+            <tr><td><b>মেহেদী হাসান</b><br><span class="mono" style="color:var(--muted)">VSOL · 5C:F9:••:••:02</span></td><td>VSOL GPON · PON 3</td><td><b style="color:var(--green-600)">−18.1 dBm</b></td><td>1.2 km</td><td><span class="pill green">Online</span></td></tr>
+          </tbody></table></div>
+          <p style="font-size:13px;color:var(--muted);margin:12px 0 0">প্রতি ONU-তে client-এর নাম, MAC, VLAN, IP ও dBm দেখা যায়। ONU vendor MAC (OUI) থেকে auto-চেনা যায়। Signal দুর্বল হলে auto-alert যায়।</p>
+        </div>
+      </section>
+
+      <!-- ===== GENERIC FEATURE ===== -->
+      <section class="view" id="view-feature">
+        <div class="card">
+          <div class="feat-hero"><div class="ic" id="featIcon"></div><div><h3 style="font-size:19px" id="featTitle"></h3><p style="margin:4px 0 0;color:var(--muted)" id="featDesc"></p></div></div>
+          <div class="feat-list" id="featList"></div>
+          <div style="margin-top:16px;display:flex;gap:9px;flex-wrap:wrap"><button class="btn primary" id="featAction">খুলুন</button><button class="btn" data-goto="dashboard">Dashboard-এ ফিরুন</button></div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<!-- ============ MODALS ============ -->
+<div class="modal-bg" id="modalBg">
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="modalTitle">Add Client</h3>
+    <p class="sub" id="modalSub"></p>
+    <div id="modalBody"></div>
+    <div class="modal-actions">
+      <button class="btn" id="modalCancel">বাতিল</button>
+      <button class="btn primary" id="modalOk">সেভ করুন</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+var CLIENTS=[
+ {id:"DISP-1042",name:"রফিকুল ইসলাম",ini:"RK",pppoe:"rafikul1042",ip:"10.20.14.52",pkg:"Turbo 20 Mbps",price:800,pop:"Binodpur",expire:"05 Dec 2026",status:"active",bal:"৳ 0",phone:"01712-445566",addr:"Khojapur, Binodpur Bazar"},
+ {id:"DISP-2210",name:"সুমন আলী",ini:"SA",pppoe:"sumon2210",ip:"10.20.18.9",pkg:"Basic 10 Mbps",price:500,pop:"Binodpur",expire:"01 Dec 2026",status:"due",bal:"৳ 500",phone:"01823-778899",addr:"Binodpur Bazar"},
+ {id:"DISP-0873",name:"তানিয়া আক্তার",ini:"TA",pppoe:"taniya0873",ip:"10.20.11.77",pkg:"Family 30 Mbps",price:1000,pop:"Kazla",expire:"10 Dec 2026",status:"active",bal:"৳ 0",phone:"01634-221100",addr:"Kazla, Rajshahi"},
+ {id:"DISP-1567",name:"মেহেদী হাসান",ini:"MH",pppoe:"mehedi1567",ip:"10.20.22.31",pkg:"Starter 15 Mbps",price:600,pop:"Kazla",expire:"28 Nov 2026",status:"expired",bal:"৳ 600",phone:"01945-663322",addr:"Kazla Mor"},
+ {id:"DISP-1930",name:"আরিফুল ইসলাম",ini:"AI",pppoe:"ariful1930",ip:"10.20.25.60",pkg:"Turbo 20 Mbps",price:800,pop:"Binodpur",expire:"07 Dec 2026",status:"active",bal:"৳ 0",phone:"01798-112244",addr:"Khojapur"},
+ {id:"DISP-3015",name:"নুসরাত জাহান",ini:"NJ",pppoe:"nusrat3015",ip:"10.20.30.18",pkg:"Family 30 Mbps",price:1000,pop:"Kazla",expire:"30 Nov 2026",status:"due",bal:"৳ 1,000",phone:"01567-908070",addr:"Kazla, Rajshahi"},
+ {id:"DISP-0774",name:"কামরুল হাসান",ini:"KH",pppoe:"kamrul0774",ip:"10.20.09.44",pkg:"Basic 10 Mbps",price:500,pop:"Binodpur",expire:"25 Nov 2026",status:"expired",bal:"৳ 500",phone:"01811-334455",addr:"Binodpur"},
+ {id:"DISP-2688",name:"ফারহানা রহমান",ini:"FR",pppoe:"farhana2688",ip:"10.20.27.83",pkg:"Starter 15 Mbps",price:600,pop:"Kazla",expire:"12 Dec 2026",status:"active",bal:"৳ 0",phone:"01322-556677",addr:"Kazla"}
+];
+var TICKETS=[
+ {no:"#T-2481",title:"ইন্টারনেট নেই — ONU-র আলো লাল",client:"তানিয়া আক্তার · DISP-0873",cat:"Fiber / LOS",status:"open",sla:true,team:"Field Team",time:"25 মিনিট আগে"},
+ {no:"#T-2479",title:"সন্ধ্যায় speed খুব কম পাচ্ছি",client:"রফিকুল ইসলাম · DISP-1042",cat:"Speed Issue",status:"progress",sla:false,team:"NOC",time:"1 ঘণ্টা আগে"},
+ {no:"#T-2477",title:"নতুন সংযোগের আবেদন",client:"মোঃ জাহিদ · Binodpur",cat:"New Connection",status:"open",sla:false,team:"Field Team",time:"2 ঘণ্টা আগে"},
+ {no:"#T-2475",title:"বিল পরিশোধের পরও line বন্ধ",client:"মেহেদী হাসান · DISP-1567",cat:"Billing",status:"progress",sla:true,team:"Support",time:"3 ঘণ্টা আগে"},
+ {no:"#T-2472",title:"রাউটার বদলাতে চাই",client:"নুসরাত জাহান · DISP-3015",cat:"Device",status:"open",sla:false,team:"Support",time:"5 ঘণ্টা আগে"},
+ {no:"#T-2470",title:"POP-এ বিদ্যুৎ গেলে backup কম থাকে",client:"Internal · Kazla POP",cat:"Power",status:"progress",sla:false,team:"NOC",time:"গতকাল"},
+ {no:"#T-2468",title:"Package 20 থেকে 30 Mbps করব",client:"আরিফুল ইসলাম · DISP-1930",cat:"Package Change",status:"open",sla:false,team:"Support",time:"গতকাল"},
+ {no:"#T-2465",title:"Wi-Fi password ভুলে গেছি",client:"কামরুল হাসান · DISP-0774",cat:"Router",status:"resolved",sla:false,team:"Support",time:"গতকাল"},
+ {no:"#T-2461",title:"Fiber কাটা — পুরো পাড়া down",client:"Khojapur Area",cat:"Fiber Cut",status:"resolved",sla:false,team:"Field Team",time:"2 দিন আগে"}
+];
+var FEATURES={
+ pop:{t:"POP / Zone / Area",d:"Branch → POP → Area → পাড়া-মহল্লা — পুরো এলাকাভিত্তিক গঠন। প্রতিটি POP-এর নিজের client, router ও হিসাব আলাদা।",items:[["POP তালিকা","Binodpur, Kazla — আরও যোগ করা যায়"],["Area / Sub-area","প্রতিটি POP-এর নিচে এলাকা ও পাড়া"],["POP Power Alert","বিদ্যুৎ গেলে alert, backup সময় গণনা (3h পর্যন্ত)"],["Client Mapping","কোন client কোন POP/Area-তে — এক ক্লিকে ফিল্টার"]]},
+ iplog:{t:"IP Log Server (BTRC)",d:"PPPoE user, IP, MAC ও session সময়ের পূর্ণ log — BTRC চাইলে IP + সময় দিয়ে client বের করা যায়।",items:[["Session Log","Login/logout সময়, IP, MAC সংরক্ষণ"],["BTRC Lookup","IP + তারিখ-সময় দিলেই client-এর তথ্য"],["ধারণক্ষমতা","লক্ষ লক্ষ session log দ্রুত search"],["Radius Log","MikroTik/RADIUS থেকে সরাসরি"]]},
+ due:{t:"Due Management ও Auto-Disconnect",d:"Expire হলে নিজে নিজে line বন্ধ, payment হলেই আবার চালু — হাতে কিছু করতে হয় না।",items:[["Auto-Disconnect","Expire date পার হলেই MikroTik-তে disable"],["Auto-Reconnect","Payment-এর সাথে সাথে enable + SMS"],["Due List","POP/area অনুযায়ী বকেয়া তালিকা ও reminder"],["Expire Page","বন্ধ line-এ popup/expire notice page দেখায়"]]},
+ packages:{t:"Package Management",d:"MikroTik-ই আসল speed limit দেয়; software শুধু package assign করে। Portal-এ আলাদা Display Speed দেখানো যায়।",items:[["Package তৈরি","Real speed + MikroTik profile mapping"],["Display Speed","Real 20 Mbps, portal-এ 25 Mbps দেখায়"],["দাম ও মেয়াদ","মাসিক দাম, grace period, discount"],["Bulk বদল","একসাথে অনেক client-এর package change"]]},
+ gateway:{t:"Payment Gateway ও Webhook",d:"bKash/Nagad gateway + Send Money auto-activation webhook।",items:[["Gateway Payment","bKash, Nagad — client নিজে app/portal থেকে দেয়"],["Send Money Match","Reference → mobile → amount দিয়ে auto-match"],["Unmatched List","না মিললে list-এ জমে, হাতে মেলানো যায়"],["Auto-Activation","Match হলেই bill পরিশোধ + line চালু"]]},
+ reseller:{t:"Reseller Management",d:"Prepaid merchant-first মডেল — reseller-এর invoice তার active client-এর active-days (pro-rata) হিসেবে।",items:[["Sub-Reseller","Reseller নিজে sub-reseller বানাতে পারে"],["Prepaid Invoice","Pro-rata গণনা — snapshot ফাঁক বন্ধ"],["Free Line / Grace","প্রতি reseller-এ free line 1–5, grace 1–3 দিন"],["Partial Payment","আংশিক পরিশোধ carry-forward হয়"]]},
+ sms:{t:"SMS / Voice SMS",d:"Bill reminder, due alert ও 30-সেকেন্ড voice call reminder — staff alert-এর জন্য Telegram channel-ও আছে।",items:[["Bulk SMS","Due/expire অনুযায়ী group SMS"],["Voice Call Reminder","মেয়াদ শেষের আগে 30s voice message"],["Telegram Alert","Staff-দের জন্য free ও instant alert"],["SMS Balance","Vendor থেকে কেনা SMS-এর হিসাব"]]},
+ portal:{t:"Customer App / Portal",d:"Client নিজের bill দেখে, payment করে, ticket দেয় — Android/iOS app ও web portal।",items:[["Bill ও Payment","নিজের bill দেখা ও gateway payment"],["Ticket","App থেকে সরাসরি support ticket"],["Offer ও Bulletin","অফার, notice, Movie Server section"],["Expire Page","এটি আলাদা feature — মেয়াদ শেষে দেখায়"]]},
+ inventory:{t:"Inventory",d:"Type → Sub-type গঠন: Fiber, ONU, TJ Box, Splitter-এর sub-type থাকে; বাকিগুলো সরাসরি type-এ।",items:[["Stock","ONU, Fiber, Splitter, Patch Cord, TJ Box"],["Client-কে Issue","কোন ONU কোন client-এর কাছে — serialসহ"],["Requisition","Store থেকে requisition flow"],["Low Stock Alert","মজুদ কমলে সতর্কবার্তা"]]},
+ accounts:{t:"Accounts ও Expenditure",d:"আয়-ব্যয়ের পূর্ণ হিসাব। Office খরচ প্রতি মাসে 0 থেকে শুরু, আগের মাসগুলো দেখা যায়।",items:[["আয়","Collection, reseller invoice, অন্যান্য"],["ব্যয়","Office, bandwidth কেনা, বেতন"],["মাসিক Reset","খরচের হিসাব মাসে মাসে আলাদা"],["Report","Profit/loss এক পেজে"]]},
+ employee:{t:"Employee ও Permission",d:"প্রতিটি item অনুযায়ী granular permission — List Access না থাকলে client শুধু search-এ পাওয়া যাবে। Collector Deposit এর ভেতরেই।",items:[["Role ও Permission","Menu ও কাজ অনুযায়ী আলাদা access"],["Collector Deposit","Collector টাকা জমা দিলে হিসাব মিলে"],["2FA / OTP","Admin login-এ two-factor, default ON"],["Login Attempts","IPসহ login চেষ্টার log"]]},
+ reports:{t:"Reports ও BTRC Export",d:"Billing, collection, due, reseller, OLT — সব ধরনের report + BTRC Customer Export।",items:[["36+ Report","Daily/monthly collection, due, new line"],["BTRC Export","সরকারি ফরম্যাটে customer export"],["Bill Report","এলাকা/collector অনুযায়ী"],["Export","Excel/PDF download"]]},
+ backup:{t:"Data Backup ও Restore — Feature 37",d:"প্রতিদিন auto backup + off-site copy + এক click restore। Server নষ্ট হলেও data নিরাপদ।",items:[["Daily Auto Backup","প্রতিদিন নির্দিষ্ট সময়ে"],["Off-site Copy","Google Drive / অন্য server-এ copy"],["One-click Restore","এক ক্লিকে পুরনো অবস্থায় ফেরত"],["Fail Alert","Backup ব্যর্থ হলে সাথে সাথে alert"]]},
+ activity:{t:"Activity Log ও Trash",d:"কে, কখন, কী করল — সবকিছুর log। মুছে ফেলা client Trash-এ থাকে, Auto-Heal তাদের ফেরত আনে না।",items:[["Full Audit Log","প্রতিটি কাজের entry, IPসহ"],["Auto-Heal Log","MikroTik-তে ফেরত আনা user-এর log + alert"],["Trash","মুছে ফেলা data পুনরুদ্ধার করা যায়"],["Filter","User/date অনুযায়ী খোঁজা"]]}
+};
+var TITLES={dashboard:["Dashboard","শনিবার, ২৮ নভেম্বর ২০২৬ · আজকের অবস্থা এক নজরে"],clients:["Clients","সব client-এর তালিকা · row-তে click করলে full profile"],profile:["Client Profile","maXim-স্টাইল পূর্ণ profile — connection, billing, session এক পেজে"],mikrotik:["MikroTik & Sync","Software ⇄ MikroTik দ্বিমুখী sync কেন্দ্র"],tickets:["Support Tickets","Ticket board · SLA timerসহ"],billing:["Billing & Collection","Invoice, collection ও due-এর হিসাব"],olt:["OLT / ONU Monitoring","ONU signal, দূরত্ব ও অবস্থা — live"],feature:["Feature",""]};
+
+var toastTimer=null;
+function toast(msg){var t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(function(){t.classList.remove('show')},3400)}
+function statusPill(s){if(s==='active')return '<span class="pill green">● Active</span>';if(s==='due')return '<span class="pill amber">● Due</span>';return '<span class="pill red">● Expired</span>'}
+function clientRow(c,simple){
+ if(simple)return '<tr data-client="'+c.id+'"><td><div class="client-cell"><div class="avatar">'+c.ini+'</div><div><b>'+c.name+'</b><span>'+c.id+'</span></div></div></td><td>'+c.pkg+'</td><td>'+statusPill(c.status)+'</td><td><b>৳ '+c.price+'</b></td></tr>';
+ return '<tr data-client="'+c.id+'"><td><div class="client-cell"><div class="avatar">'+c.ini+'</div><div><b>'+c.name+'</b><span>'+c.id+' · '+c.phone+'</span></div></div></td><td><span class="mono">'+c.pppoe+'</span><br><span class="mono" style="color:var(--muted)">'+c.ip+'</span></td><td>'+c.pkg+'</td><td>'+c.pop+'</td><td>'+c.expire+'</td><td>'+statusPill(c.status)+'</td><td><b>'+c.bal+'</b></td></tr>';
+}
+function renderClients(filter){
+ var tb=document.getElementById('clientTable');tb.innerHTML='';
+ CLIENTS.forEach(function(c){if(!filter||filter==='all'||c.status===filter)tb.innerHTML+=clientRow(c,false)});
+ bindClientRows();
+ document.getElementById('recentClients').innerHTML=CLIENTS.slice(0,4).map(function(c){return clientRow(c,true)}).join('');
+ bindClientRows();
+}
+function bindClientRows(){
+ document.querySelectorAll('tr[data-client]').forEach(function(r){r.onclick=function(){openProfile(r.getAttribute('data-client'))}});
+}
+function openProfile(id){
+ var c=CLIENTS.filter(function(x){return x.id===id})[0];if(!c)return;
+ document.getElementById('pfAvatar').textContent=c.ini;
+ document.getElementById('pfName').textContent=c.name;
+ document.getElementById('pfId').textContent=c.id;
+ document.getElementById('pfPhone').textContent=c.phone;
+ document.getElementById('pfAddr').textContent=c.addr;
+ document.getElementById('pfPppoe').textContent=c.pppoe;
+ document.getElementById('pfIp').textContent=c.ip;
+ document.getElementById('pfBill').textContent='৳ '+c.price;
+ document.getElementById('pfExpire').textContent=c.expire;
+ document.getElementById('pfPkg').textContent=c.pkg;
+ var st=document.getElementById('pfStatus');
+ st.textContent=c.status==='active'?'● Active · Online':(c.status==='due'?'● Due · Grace চলছে':'● Expired · বন্ধ');
+ st.className='pill '+(c.status==='active'?'green':(c.status==='due'?'amber':'red'));
+ showView('profile');
+}
+function renderTickets(filter){
+ var g=document.getElementById('ticketGrid');g.innerHTML='';
+ TICKETS.forEach(function(t){
+   if(filter==='open'&&t.status!=='open')return;
+   if(filter==='progress'&&t.status!=='progress')return;
+   if(filter==='sla'&&!t.sla)return;
+   var pill=t.status==='open'?'<span class="pill blue">Open</span>':(t.status==='progress'?'<span class="pill amber">In Progress</span>':'<span class="pill green">Resolved</span>');
+   g.innerHTML+='<div class="ticket"><div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start"><h4>'+t.title+'</h4><span class="mono" style="color:var(--muted);font-size:12.5px">'+t.no+'</span></div><p>'+t.client+'<br>'+t.time+' · Team: '+t.team+'</p><div class="meta">'+pill+'<span class="pill gray">'+t.cat+'</span>'+(t.sla?'<span class="pill red">⏱ SLA ঝুঁকিতে</span>':'')+'<button class="link-btn" style="margin-left:auto" onclick="toast(\'Ticket '+t.no+' খোলা হলো (demo)\')">খুলুন →</button></div></div>';
+ });
+ var d=document.getElementById('dashTickets');d.innerHTML='';
+ TICKETS.slice(0,3).forEach(function(t){d.innerHTML+='<div style="display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:11px;padding:11px 13px"><div style="flex:1"><b style="font-size:14px">'+t.title+'</b><div style="font-size:12.5px;color:var(--muted)">'+t.no+' · '+t.client+'</div></div>'+(t.sla?'<span class="pill red">SLA</span>':'<span class="pill blue">Open</span>')+'</div>'});
+}
+function showView(name,featureKey){
+ document.querySelectorAll('.view').forEach(function(v){v.classList.remove('active')});
+ var target='view-'+name;
+ if(name==='feature'&&featureKey&&FEATURES[featureKey]){
+   var f=FEATURES[featureKey];
+   document.getElementById('featTitle').textContent=f.t;
+   document.getElementById('featDesc').textContent=f.d;
+   document.getElementById('featIcon').innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="24" height="24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 2"/></svg>';
+   document.getElementById('featList').innerHTML=f.items.map(function(i){return '<div><b>'+i[0]+'</b>'+i[1]+'</div>'}).join('');
+   document.getElementById('featAction').textContent=f.t+' খুলুন';
+   TITLES.feature=[f.t,f.d];
+ }
+ var el=document.getElementById(target);if(el)el.classList.add('active');
+ var t=TITLES[name]||["Demo ISP",""];
+ document.getElementById('pageTitle').textContent=t[0];
+ document.getElementById('pageSub').textContent=t[1];
+ document.querySelectorAll('.nav-item').forEach(function(n){
+   var v=n.getAttribute('data-view');
+   var fk=n.getAttribute('data-feature');
+   n.classList.toggle('active', v===name && (name!=='feature'||fk===featureKey) && !(name==='profile'&&v==='clients'));
+   if(name==='profile'&&v==='profile')n.classList.add('active');
+ });
+ document.getElementById('sidebar').classList.remove('open');
+ document.getElementById('scrim').classList.remove('show');
+ window.scrollTo({top:0,behavior:'smooth'});
+}
+document.querySelectorAll('.nav-item').forEach(function(n){n.addEventListener('click',function(){showView(n.getAttribute('data-view'),n.getAttribute('data-feature'))})});
+document.querySelectorAll('[data-goto]').forEach(function(b){b.addEventListener('click',function(){showView(b.getAttribute('data-goto'))})});
+document.getElementById('menuBtn').addEventListener('click',function(){document.getElementById('sidebar').classList.add('open');document.getElementById('scrim').classList.add('show')});
+document.getElementById('scrim').addEventListener('click',function(){document.getElementById('sidebar').classList.remove('open');document.getElementById('scrim').classList.remove('show')});
+
+/* Filters */
+document.querySelectorAll('[data-cfilter]').forEach(function(ch){ch.addEventListener('click',function(){document.querySelectorAll('[data-cfilter]').forEach(function(x){x.classList.remove('active')});ch.classList.add('active');renderClients(ch.getAttribute('data-cfilter'))})});
+document.querySelectorAll('[data-tfilter]').forEach(function(ch){ch.addEventListener('click',function(){document.querySelectorAll('[data-tfilter]').forEach(function(x){x.classList.remove('active')});ch.classList.add('active');renderTickets(ch.getAttribute('data-tfilter'))})});
+document.querySelectorAll('[data-ptab]').forEach(function(tb){tb.addEventListener('click',function(){document.querySelectorAll('[data-ptab]').forEach(function(x){x.classList.remove('active')});tb.classList.add('active');['pay','tick','sess'].forEach(function(k){document.getElementById('ptab-'+k).style.display=k===tb.getAttribute('data-ptab')?'block':'none'})})});
+
+/* Search */
+var sInput=document.getElementById('globalSearch'),sRes=document.getElementById('searchResults');
+sInput.addEventListener('input',function(){
+ var q=sInput.value.trim().toLowerCase();
+ if(q.length<2){sRes.classList.remove('open');sRes.innerHTML='';return}
+ var hits=CLIENTS.filter(function(c){return c.name.toLowerCase().indexOf(q)>-1||c.pppoe.indexOf(q)>-1||c.id.toLowerCase().indexOf(q)>-1||c.phone.replace(/-/g,'').indexOf(q.replace(/-/g,''))>-1});
+ sRes.innerHTML=hits.length?hits.map(function(c){return '<button data-sid="'+c.id+'"><div class="avatar" style="width:32px;height:32px;font-size:11px">'+c.ini+'</div><span><b>'+c.name+'</b> · '+c.id+'<br><span style="color:var(--muted);font-size:12.5px" class="mono">'+c.pppoe+' · '+c.phone+'</span></span><span style="margin-left:auto">'+statusPill(c.status)+'</span></button>'}).join(''):'<button disabled>কোনো client পাওয়া যায়নি</button>';
+ sRes.classList.add('open');
+ sRes.querySelectorAll('[data-sid]').forEach(function(b){b.addEventListener('click',function(){sRes.classList.remove('open');sInput.value='';openProfile(b.getAttribute('data-sid'))})});
+});
+document.addEventListener('click',function(e){if(!e.target.closest('.search'))sRes.classList.remove('open')});
+
+/* Sync simulation */
+var syncing=false;
+function runSync(mode){
+ if(syncing)return;syncing=true;
+ showView('mikrotik');
+ var bar=document.getElementById('syncBar'),prog=document.getElementById('syncProgress'),log=document.getElementById('syncLog'),state=document.getElementById('syncState');
+ prog.classList.add('show');state.textContent='Sync চলছে…';state.className='pill amber';
+ var steps=mode==='down'?['MKT → SW: CCR-1009 থেকে session টানা হচ্ছে…','MKT → SW: 1,248 live session পাওয়া গেছে','MKT → SW: 2 জন নতুন user import (router-এ সরাসরি তৈরি)','✓ MikroTik → Software sync শেষ — সব মিল আছে']
+ :mode==='up'?['SW → MKT: pending বদল পাঠানো হচ্ছে…','SW → MKT: 3 জন expired disable, 5 জন reconnect','SW → MKT: 1 জনের package 20M → 30M update','✓ Software → MikroTik sync শেষ — সব মিল আছে']
+ :['⇄ Full sync শুরু — 3টি router, 2,486 user','SW → MKT: pending 9টি বদল পাঠানো হলো','MKT → SW: 1,248 live session + traffic update','⚠ Auto-Heal: 1 জন user MikroTik-তে ছিল না — ফিরিয়ে দেওয়া হলো','✓ Full sync শেষ — 0 mismatch, সব মিল আছে'];
+ var i=0,pct=0;
+ log.innerHTML='<span class="t">এখন</span> '+steps[0]+'\n'+log.innerHTML;
+ var iv=setInterval(function(){
+   pct+=25;bar.style.width=Math.min(pct,100)+'%';i++;
+   if(i<steps.length){log.innerHTML='<span class="t">এখন</span> '+steps[i]+'\n'+log.innerHTML}
+   if(pct>=100){clearInterval(iv);syncing=false;state.textContent='সব মিল আছে ✓';state.className='pill green';
+     document.getElementById('routerPillText').textContent='Core Router · Online · '+(1248+Math.floor(Math.random()*14-7))+' sessions';
+     setTimeout(function(){prog.classList.remove('show');bar.style.width='0'},900);
+     toast('Sync সম্পন্ন — Software ⇄ MikroTik সব মিল আছে ✓')}
+ },650);
+}
+document.getElementById('syncBothBtn').addEventListener('click',function(){runSync('both')});
+document.getElementById('syncDownBtn').addEventListener('click',function(){runSync('down')});
+document.getElementById('syncUpBtn').addEventListener('click',function(){runSync('up')});
+document.getElementById('syncShortcut').addEventListener('click',function(){runSync('both')});
+document.getElementById('syncTopBtn').addEventListener('click',function(){runSync('both')});
+document.getElementById('profileSyncBtn').addEventListener('click',function(){runSync('up')});
+document.getElementById('sessionClearBtn').addEventListener('click',function(){toast('Session clear করা হলো — client আবার login করবে (MikroTik-তে পাঠানো হয়েছে)')});
+document.getElementById('bellBtn').addEventListener('click',function(){toast('3টি alert: Kazla POP-এ power backup চলছে · 2টি ticket SLA ঝুঁকিতে · Backup সফল (আজ 4:00 AM)')});
+document.getElementById('featAction').addEventListener('click',function(){toast('এটি live demo — এই feature-এর পূর্ণ পেজ পরের ধাপে যুক্ত হবে')});
+
+/* Modals */
+var MODALS={
+ addClient:{t:'নতুন Client যোগ করুন',s:'তৈরি হলেই PPPoE user MikroTik-তে auto-তৈরি হয়ে যাবে (Software → MKT sync)।',ok:'Client তৈরি + MikroTik-তে পাঠান',body:'<div class="field"><label>পুরো নাম</label><input placeholder="যেমন: মোঃ রফিকুল ইসলাম"></div><div class="field"><label>মোবাইল নম্বর</label><input placeholder="01XXXXXXXXX"></div><div class="field"><label>Package</label><select><option>Basic 10 Mbps — ৳500</option><option>Starter 15 Mbps — ৳600</option><option selected>Turbo 20 Mbps — ৳800</option><option>Family 30 Mbps — ৳1,000</option></select></div><div class="field"><label>POP / Area</label><select><option>Binodpur · Khojapur</option><option>Binodpur · Bazar</option><option>Kazla</option></select></div><div class="field"><label>PPPoE Username</label><input placeholder="auto-generate হবে"></div>'},
+ newTicket:{t:'নতুন Support Ticket',s:'Ticket তৈরি হলে দায়িত্বপ্রাপ্ত team-এর কাছে চলে যাবে, SLA timer শুরু হবে।',ok:'Ticket তৈরি করুন',body:'<div class="field"><label>Client</label><input placeholder="নাম / PPPoE / ফোন দিয়ে খুঁজুন"></div><div class="field"><label>সমস্যার ধরন</label><select><option>ইন্টারনেট নেই</option><option>Speed কম</option><option>Fiber / LOS</option><option>Billing</option><option>নতুন সংযোগ</option></select></div><div class="field"><label>Team</label><select><option>Field Team</option><option>NOC</option><option>Support</option></select></div><div class="field"><label>বিবরণ</label><textarea rows="3" placeholder="সমস্যাটা লিখুন…"></textarea></div>'},
+ collect:{t:'Bill Collection',s:'Payment হলেই expired line auto-reconnect হবে (Software → MikroTik)।',ok:'Payment নিন',body:'<div class="field"><label>Client</label><input placeholder="নাম / PPPoE দিয়ে খুঁজুন"></div><div class="field"><label>পরিমাণ (৳)</label><input type="number" placeholder="750"></div><div class="field"><label>মাধ্যম</label><select><option>Cash</option><option>bKash</option><option>Nagad</option><option>Bank</option></select></div><div class="field"><label>নোট</label><input placeholder="ঐচ্ছিক"></div>'},
+ sms:{t:'SMS / Voice Reminder পাঠান',s:'Due client-দের group অনুযায়ী পাঠানো যাবে।',ok:'পাঠান',body:'<div class="field"><label>কাদের কাছে</label><select><option>সব Due client (314 জন)</option><option>Expired client (186 জন)</option><option>একজন Client</option><option>সব Active client</option></select></div><div class="field"><label>ধরন</label><select><option>SMS</option><option>Voice Call (30s reminder)</option><option>দুটোই</option></select></div><div class="field"><label>Message</label><textarea rows="3">Demo ISP: আপনার বিল বকেয়া আছে। মেয়াদ শেষের আগেই পরিশোধ করুন। ধন্যবাদ।</textarea></div>'},
+ addRouter:{t:'নতুন MikroTik Router যোগ',s:'Public IP + port forward, অথবা SSTP VPN — দুইভাবেই যুক্ত করা যায়।',ok:'যোগ করুন ও Test করুন',body:'<div class="field"><label>Router নাম</label><input placeholder="যেমন: RB4011 — Kazla"></div><div class="field"><label>IP / Host : API Port</label><input placeholder="103.x.x.x : 8728"></div><div class="field"><label>API Username</label><input placeholder="api-user"></div><div class="field"><label>Password</label><input type="password" placeholder="•••••••• (encrypted থাকবে)"></div>'}
+};
+var modalBg=document.getElementById('modalBg');
+function openModal(key){var m=MODALS[key];if(!m)return;document.getElementById('modalTitle').textContent=m.t;document.getElementById('modalSub').textContent=m.s;document.getElementById('modalBody').innerHTML=m.body;document.getElementById('modalOk').textContent=m.ok;modalBg.classList.add('open')}
+document.querySelectorAll('[data-modal]').forEach(function(b){b.addEventListener('click',function(){openModal(b.getAttribute('data-modal'))})});
+document.getElementById('modalCancel').addEventListener('click',function(){modalBg.classList.remove('open')});
+modalBg.addEventListener('click',function(e){if(e.target===modalBg)modalBg.classList.remove('open')});
+document.getElementById('modalOk').addEventListener('click',function(){modalBg.classList.remove('open');toast('হয়ে গেছে ✓ (Live demo — data সংরক্ষিত হয়নি)')});
+
+/* Live online counter */
+setInterval(function(){var el=document.getElementById('onlineNum');if(el)el.textContent=(1248+Math.floor(Math.random()*17-8)).toLocaleString('en-IN')},7000);
+
+renderClients('all');
+renderTickets('all');
+</script>
+</body>
+</html>

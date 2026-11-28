@@ -1,0 +1,19 @@
+{
+  "name": "isp-billing",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@12.8.1",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "dev:api": "pnpm --filter @isp/api dev",
+    "dev:web": "pnpm --filter @isp/web dev",
+    "db:migrate": "pnpm --filter @isp/db migrate"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.0"
+  }
+}
