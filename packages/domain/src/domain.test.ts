@@ -5,6 +5,7 @@ import {
   classifyDownCause,
   clampBillDay,
   computeInvoice,
+  dhakaToday,
   expiryDate,
   formatBDT,
   isBillDay,
@@ -45,6 +46,11 @@ describe("fixed-day billing", () => {
     expect(expiryDate(10, "2026-11-10", 2)).toBe("2026-12-12");
     expect(expiryDate(10, "2026-11-10", 2, "2026-12-20")).toBe("2026-12-20");
     expect(expiryDate(10, "2026-11-10", 2, "2026-12-01")).toBe("2026-12-12");
+  });
+  it("dhakaToday uses UTC+6, so 18:00 UTC is already tomorrow in Dhaka", () => {
+    expect(dhakaToday(new Date("2026-12-09T17:59:00Z"))).toBe("2026-12-09");
+    expect(dhakaToday(new Date("2026-12-09T18:00:00Z"))).toBe("2026-12-10");
+    expect(dhakaToday(new Date("2026-12-31T20:00:00Z"))).toBe("2027-01-01");
   });
   it("addDays crosses boundaries", () => {
     expect(addDays("2026-12-31", 1)).toBe("2027-01-01");

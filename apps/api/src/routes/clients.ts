@@ -1,6 +1,7 @@
 import { clientQueryPolicy } from "@isp/authz";
-import { decrypt, encrypt, generateKey, unwrapKey, wrapKey } from "@isp/crypto";
-import { appendActivity, enqueue, tenantTx, type Tx } from "@isp/db";
+import { decrypt, encrypt } from "@isp/crypto";
+import { appendActivity, enqueue, setPromiseDate, tenantTx } from "@isp/db";
+import { tenantDek } from "../secrets.js";
 import { normalizeBdPhone } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -10,16 +11,6 @@ import type { AppEnv } from "../context.js";
 import { requirePermission } from "../middleware.js";
 
 export const clients = new Hono<AppEnv>();
-
-/** Per-tenant data key, created on first use and stored wrapped by the master key. */
-async function tenantDek(tx: Tx, tenantId: string, kek: Buffer): Promise<Buffer> {
-  const [row] = await tx<{ wrapped_dek: Buffer }[]>`SELECT wrapped_dek FROM tenant_keys WHERE tenant_id = ${tenantId}`;
-  if (row) return unwrapKey(row.wrapped_dek, kek);
-  const dek = generateKey();
-  await tx`INSERT INTO tenant_keys (tenant_id, wrapped_dek) VALUES (${tenantId}, ${wrapKey(dek, kek)}) ON CONFLICT DO NOTHING`;
-  const [again] = await tx<{ wrapped_dek: Buffer }[]>`SELECT wrapped_dek FROM tenant_keys WHERE tenant_id = ${tenantId}`;
-  return unwrapKey(again!.wrapped_dek, kek);
-}
 
 // Lists NEVER include secrets. Password is only available through the audited reveal endpoint.
 const COLUMNS = `id, code, name, phone, address, pppoe_username AS "pppoeUsername", package_id AS "packageId",
@@ -115,6 +106,17 @@ clients.post("/:id/password:reveal", requirePermission("clients.password.reveal"
   if (password === null) throw new HTTPException(404, { message: "client not found" });
   c.header("Cache-Control", "no-store");
   return c.json({ password, hideAfterSeconds: 10 });
+});
+
+/** Promise date: keep the line active until that date even with a due balance. */
+clients.post("/:id/promise", requirePermission("billing.collect"), zValidator("json", z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })), async (c) => {
+  const user = c.get("user");
+  const { date } = c.req.valid("json");
+  const out = await tenantTx(c.get("deps").sql, user, (tx) => setPromiseDate(tx, user.tenantId, user.userId, c.req.param("id"), date)).catch((e: Error) => {
+    if (e.message === "client not found") throw new HTTPException(404, { message: e.message });
+    throw e;
+  });
+  return c.json(out);
 });
 
 /** Delete goes to Trash, never a hard delete. Trashed clients are never auto-restored on routers. */

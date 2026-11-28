@@ -109,6 +109,32 @@ export function verifyChain(entries: { hash: string; prevHash: string; body: unk
   return { ok: true };
 }
 
+/* ───────── Webhook signatures: HMAC-SHA256 over "<timestamp>.<body>", 5-minute replay window ───────── */
+import { createHmac } from "node:crypto";
+
+export function signWebhook(secret: string, timestampSec: number, body: string): string {
+  return createHmac("sha256", secret).update(`${timestampSec}.${body}`).digest("hex");
+}
+
+export function verifyWebhook(
+  secret: string,
+  timestampSec: number,
+  body: string,
+  signatureHex: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  toleranceSec = 300,
+): boolean {
+  if (!Number.isFinite(timestampSec) || Math.abs(nowSec - timestampSec) > toleranceSec) return false;
+  const expected = Buffer.from(signWebhook(secret, timestampSec, body), "hex");
+  let given: Buffer;
+  try {
+    given = Buffer.from(signatureHex, "hex");
+  } catch {
+    return false;
+  }
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
 /** Last-resort redaction for anything headed to logs. */
 const SENSITIVE = /(pass(word)?|secret|token|authorization|api[_-]?key)/i;
 export function redact<T>(v: T): T {

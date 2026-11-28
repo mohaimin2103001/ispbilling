@@ -19,6 +19,12 @@ export function clampBillDay(billDay: number, year: number, month: number): numb
 const pad = (n: number) => String(n).padStart(2, "0");
 export const fmt = (y: number, m: number, d: number): DateStr => `${y}-${pad(m)}-${pad(d)}`;
 
+/** Today's calendar date in Asia/Dhaka (UTC+6, no DST). */
+export function dhakaToday(now: Date = new Date()): DateStr {
+  const t = new Date(now.getTime() + 6 * 3_600_000);
+  return fmt(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate());
+}
+
 export function parseDate(d: DateStr): { y: number; m: number; d: number } {
   const [y, m, day] = d.split("-").map(Number);
   if (!y || !m || !day) throw new RangeError(`bad date ${d}`);

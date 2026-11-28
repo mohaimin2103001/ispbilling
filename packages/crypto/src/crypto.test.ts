@@ -52,6 +52,22 @@ describe("passwords and sessions", () => {
   });
 });
 
+describe("webhook signatures", async () => {
+  const { signWebhook, verifyWebhook } = await import("./index.js");
+  const body = '{"trx":"A1","amount":800}';
+  it("accepts a valid signature inside the window", () => {
+    const sig = signWebhook("s3cret", 1_000_000, body);
+    expect(verifyWebhook("s3cret", 1_000_000, body, sig, 1_000_100)).toBe(true);
+  });
+  it("rejects tampered body, wrong secret, stale timestamp, and junk signatures", () => {
+    const sig = signWebhook("s3cret", 1_000_000, body);
+    expect(verifyWebhook("s3cret", 1_000_000, body + " ", sig, 1_000_100)).toBe(false);
+    expect(verifyWebhook("other", 1_000_000, body, sig, 1_000_100)).toBe(false);
+    expect(verifyWebhook("s3cret", 1_000_000, body, sig, 1_000_000 + 301)).toBe(false);
+    expect(verifyWebhook("s3cret", 1_000_000, body, "zz", 1_000_100)).toBe(false);
+  });
+});
+
 describe("hash-chained activity log", () => {
   const build = () => {
     const bodies = [{ a: 1, who: "x" }, { a: 2, who: "y" }, { a: 3, who: "z" }];

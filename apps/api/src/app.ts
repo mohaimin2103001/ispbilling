@@ -7,7 +7,13 @@ import { csrfOriginCheck, requireAuth } from "./middleware.js";
 import { auth } from "./routes/auth.js";
 import { billing } from "./routes/billing.js";
 import { clients } from "./routes/clients.js";
+import { hooks } from "./routes/hooks.js";
+import { activity, trash } from "./routes/ops.js";
+import { employees } from "./routes/employees.js";
+import { accounts, inventory, sms } from "./routes/ops2.js";
 import { packages } from "./routes/packages.js";
+import { payments } from "./routes/payments.js";
+import { tickets } from "./routes/tickets.js";
 
 export function createApp(deps: Deps) {
   const app = new Hono<AppEnv>();
@@ -33,7 +39,18 @@ export function createApp(deps: Deps) {
   merchant.route("/clients", clients);
   merchant.route("/packages", packages);
   merchant.route("/billing", billing);
+  merchant.route("/payments", payments);
+  merchant.route("/tickets", tickets);
+  merchant.route("/trash", trash);
+  merchant.route("/activity", activity);
+  merchant.route("/employees", employees);
+  merchant.route("/inventory", inventory);
+  merchant.route("/accounts", accounts);
+  merchant.route("/sms", sms);
   app.route("/v1/merchant", merchant);
+
+  // Machine-to-machine, authenticated by HMAC signature instead of a session.
+  app.route("/v1/hooks", hooks);
 
   // RFC 9457 problem+json; never leak internals.
   app.onError((err, c) => {

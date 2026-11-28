@@ -7,49 +7,76 @@ Multi-tenant ISP billing and network-management platform for the Bangladesh mark
 - Approved UI: [demo-isp-billing-panel.html](demo-isp-billing-panel.html)
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
-## Status — this is a foundation, not the finished product
+## Status
 
-The full spec has 37 features. What exists today:
+The spec has 37 features. This repo implements the **billing, money, support and back-office core**.
+**93 automated tests pass**, including integration tests that run the real schema on a real PostgreSQL
+(embedded, no Docker needed) and end-to-end API tests over HTTP.
 
-| Area | State |
+### Built and tested
+
+| Feature (spec #) | What exists |
 |---|---|
-| `@isp/domain` — fixed-day billing, FIFO payment allocation, vendor pricing, send-money matcher, router reconcile planner (auto-heal + circuit breaker), SMS segments (Bangla UCS-2), Down Cause, SLA | **Done, 24 tests** |
-| `@isp/authz` — permission catalog, roles, reseller delegation (∩ parent), List Access | **Done, 5 tests** |
-| `@isp/crypto` — AES-256-GCM envelope encryption, `Secret<T>`, scrypt, hash-chained audit log | **Done, 9 tests** |
-| `@isp/db` — schema with Row-Level Security, append-only balanced ledger, migrations, `collectPayment` | **Written, typechecks — NOT yet run against a real Postgres** |
-| `@isp/api` — login/sessions, clients (encrypted password + audited reveal), packages, collection, dashboard | **Written, 4 guard tests; DB-backed routes untested** |
-| `@isp/web` — login, dashboard, client list in the demo's emerald theme (static export) | **Builds; not exercised against a live API** |
-| MikroTik/OLT daemon, FreeRADIUS, VPN gateway, SMS, tickets, resellers, inventory, reports, backup/restore, mobile apps, … | **Not started** (see roadmap in the architecture doc) |
+| Client management (2) | Create/search/trash clients; PPPoE password encrypted at rest (AES-256-GCM, per-tenant key), tap-to-show via an audited, permission-gated endpoint; never in lists/logs |
+| Packages (3) | Create/list with real speed vs Display Speed and MikroTik profile mapping |
+| Billing & invoice (5) | Fixed-day nightly billing run (idempotent, bill-day clamping, permanent discount, advance auto-applied) |
+| Collection & payment (6) | Cash/bKash/Nagad collection; FIFO allocation; partial/advance; idempotency keys; duplicate TrxID blocked by the database; concurrent payments safe |
+| Webhook payment system (6) | HMAC-signed send-money webhook (replay window), match username → mobile → amount, never guesses; Unmatched Payments list + manual assign |
+| Due management (7) | Expiry sweep, promise date, auto-reactivation on payment (router commands are queued jobs) |
+| Support tickets (17) | Topics with mandatory SLA, 75% reminder, escalation on breach, 3-day auto-close, close comment required, client's last-30-day tickets shown |
+| Employees & permissions (13) | Roles as presets, granular permissions, delegation (can't grant what you lack; owner-only permissions never delegable), List Access, deactivate = logout everywhere |
+| SMS (14) | Templates (Bangla), prepaid wallet, exact segment cost (Bangla = UCS-2 70/67), refund-on-failure once, low-balance alert, cannot overdraw under concurrency |
+| Inventory (20) | Type → sub-type (max 2 levels, DB-enforced), append-only +/- ledger, no negative stock under concurrency, low-stock alert, profit by type |
+| Accounts & expenditure (19) | Expense categories/entries, per-month totals (reset by construction, history kept), income vs expense |
+| Activity log (22) | Hash-chained, append-only; `/activity/verify` pinpoints any tampering |
+| Trash (26) | Soft delete, restore, permanent delete only when there is no financial history |
+| Dashboard (1) | Today's collection, client counts, due, 7-day chart (Asia/Dhaka) |
+| Multi-tenancy | Postgres Row-Level Security on every tenant table; cross-tenant attack tests over HTTP |
 
-Before trusting the money path, run the migration and write integration tests against Postgres
-(Testcontainers is the planned approach). Until then treat `packages/db` as unverified.
+Web panel (static export, demo's emerald theme): login, dashboard, clients (+new), collect bill, unmatched payments,
+tickets, SMS, inventory, accounts, employees, activity log, trash. Unbuilt modules show as "শীঘ্রই" (soon).
+
+### Not built yet
+
+MikroTik/OLT sync daemon (the reconcile *planner* with auto-heal and the mass-disable circuit breaker exists and
+is tested, but nothing talks to routers), FreeRADIUS and VPN gateway, bandwidth monitor, IP log, reseller chain and
+pro-rata invoicing, backup/restore, online payment gateways (bKash/Nagad checkout), the outbox *consumer* that
+actually sends SMS and applies router commands, Client App and Business App (mobile), 2FA, reports/BTRC, HRM,
+vouchers, network diagram, and the rest of Phase 2. See the roadmap in the architecture doc.
 
 ## Run locally
 
 ```powershell
 pnpm install
-docker compose up -d                      # Postgres (+ TimescaleDB) and Valkey
+docker compose up -d                      # Postgres (+ TimescaleDB) and Valkey (optional for tests)
 copy .env.example .env                    # then set MASTER_KEY_B64 (see the file)
 pnpm db:migrate                           # as the owner role (DATABASE_ADMIN_URL)
-# set a password for the app role:  ALTER ROLE isp_app PASSWORD '...'
-pnpm dev:api                              # http://localhost:8787
-pnpm dev:web                              # http://localhost:3000
+# ALTER ROLE isp_app PASSWORD '...'       # then use it in DATABASE_URL
 ```
 
-There is no seed or signup yet — create the first tenant and user directly in SQL.
+Create the first ISP (7-day trial) and its owner:
 
 ```powershell
-pnpm build   # turbo: builds packages, api, and the static web export (apps/web/out)
-pnpm test
+$env:TENANT_SLUG="demo"; $env:TENANT_NAME="Demo ISP"; $env:OWNER_EMAIL="owner@demo.test"; $env:OWNER_PASSWORD="choose-a-long-passphrase"
+pnpm --filter @isp/db bootstrap
+```
+
+```powershell
+pnpm dev:api        # http://localhost:8787
+pnpm --filter @isp/api worker   # nightly billing + SLA ticks (Asia/Dhaka)
+pnpm dev:web        # http://localhost:3000
+pnpm build          # packages, API, and the static web export (apps/web/out)
+pnpm test           # 93 tests; the DB tests start an embedded PostgreSQL automatically
 ```
 
 ## Known gaps and decisions to revisit
 
+- The money paths are verified on PostgreSQL 17 (embedded). Re-run `pnpm test` against your production major version (18) before launch.
 - Passwords use scrypt (no native build step). Swap to Argon2id once native deps are approved.
-- Follow-up jobs go to an `outbox` table in the same transaction; the pg-boss consumer is not written yet.
+- Follow-up jobs go to an `outbox` table in the same transaction as the change; the consumer (SMS delivery, router commands) and pg-boss are not written yet.
 - `@hono/zod-openapi` / generated OpenAPI is not wired in; routes use `@hono/zod-validator`.
-- Pricing follows the 2026-11-28 decision: ৳2/client to 10,000, then ৳1 only for clients beyond 10,000.
-  Spec §4 still carries the old wording and should be updated.
+- Pricing follows the 2026-11-28 decision: ৳2/client to 10,000, then ৳1 only for clients beyond 10,000. Spec §4 still carries the old wording.
+- Test-only dependency `embedded-postgres` is pinned to PG 17.12 (the package labels all releases "beta").
 
 ## CI
 
