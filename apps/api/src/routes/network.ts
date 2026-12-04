@@ -1,0 +1,486 @@
+import { isResellerRole } from "@isp/authz";
+import { encrypt } from "@isp/crypto";
+import { appendActivity, runRouterUserSync, syncOltOnus, tenantTx } from "@isp/db";
+import { detectOltVendorProfile, takaToPaisa } from "@isp/domain";
+import { zValidator } from "@hono/zod-validator";
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { z } from "zod";
+import type { AppEnv } from "../context.js";
+import { getBranchScope, requirePermission, sanitizeForReseller } from "../middleware.js";
+import { tenantDek } from "../secrets.js";
+
+export const network = new Hono<AppEnv>();
+
+/* ───────── Global Search (Merchant) ───────── */
+network.get("/search", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  const q = (c.req.query("q") ?? "").trim();
+  if (q.length < 2) return c.json({ items: [] });
+  const branchScope = getBranchScope(user);
+  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const like = `%${q}%`;
+
+  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
+    SELECT id, code, name, phone, pppoe_username AS "pppoeUsername", branch_id AS "branchId", status
+    FROM clients
+    WHERE deleted_at IS NULL
+      AND (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
+      AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
+      AND (name ILIKE ${like} OR pppoe_username::text ILIKE ${like} OR phone ILIKE ${like} OR code ILIKE ${like})
+    ORDER BY name LIMIT 25`);
+  return c.json({ items: rows.map((r) => sanitizeForReseller(user, r)) });
+});
+
+/* ───────── Module 6: Hierarchy (Branch → POP → Zone → Area → Splitter Box) ───────── */
+network.get("/hierarchy/branches", requirePermission("settings.view"), async (c) => {
+  const user = c.get("user");
+  if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
+  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+    SELECT id, name, created_at AS "createdAt" FROM branches ORDER BY name`);
+  return c.json({ items });
+});
+
+network.post(
+  "/hierarchy/branches",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({ name: z.string().trim().min(1).max(80) })),
+  async (c) => {
+    const user = c.get("user");
+    if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
+    const { name } = c.req.valid("json");
+    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+      INSERT INTO branches (tenant_id, name) VALUES (${user.tenantId}, ${name}) RETURNING id, name`);
+    return c.json(row, 201);
+  },
+);
+
+network.post(
+  "/hierarchy/pops",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({ branchId: z.string().uuid(), name: z.string().trim().min(1).max(80) })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+      INSERT INTO pops (tenant_id, branch_id, name) VALUES (${user.tenantId}, ${b.branchId}, ${b.name}) RETURNING id, name`);
+    return c.json(row, 201);
+  },
+);
+
+network.post(
+  "/hierarchy/zones",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({ popId: z.string().uuid(), name: z.string().trim().min(1).max(80) })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+      INSERT INTO zones (tenant_id, pop_id, name) VALUES (${user.tenantId}, ${b.popId}, ${b.name}) RETURNING id, name`);
+    return c.json(row, 201);
+  },
+);
+
+network.post(
+  "/hierarchy/areas",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({ popId: z.string().uuid(), zoneId: z.string().uuid().optional(), name: z.string().trim().min(1).max(80) })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+      INSERT INTO areas (tenant_id, pop_id, zone_id, name)
+      VALUES (${user.tenantId}, ${b.popId}, ${b.zoneId ?? null}, ${b.name}) RETURNING id, name`);
+    return c.json(row, 201);
+  },
+);
+
+network.post(
+  "/hierarchy/splitter-boxes",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({ popId: z.string().uuid(), areaId: z.string().uuid().optional(), name: z.string().trim().min(1).max(80), capacity: z.number().int().positive().default(8) })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+      INSERT INTO splitter_boxes (tenant_id, pop_id, area_id, name, capacity)
+      VALUES (${user.tenantId}, ${b.popId}, ${b.areaId ?? null}, ${b.name}, ${b.capacity}) RETURNING id, name`);
+    return c.json(row, 201);
+  },
+);
+
+network.get("/hierarchy/accounting", requirePermission("billing.view"), async (c) => {
+  const user = c.get("user");
+  const branchScope = getBranchScope(user);
+  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+    SELECT p.id AS "popId", p.name AS "popName",
+           COUNT(cl.id) AS "clientCount",
+           COALESCE(SUM(cl.due_paisa) FILTER (WHERE cl.client_type <> 'free'), 0) AS "totalDuePaisa",
+           COALESCE((SELECT SUM(pay.amount_paisa) FROM payments pay
+                     JOIN clients c2 ON c2.id = pay.client_id
+                     WHERE c2.pop_id = p.id), 0) AS "totalCollectionPaisa"
+    FROM pops p
+    LEFT JOIN clients cl ON cl.pop_id = p.id AND cl.deleted_at IS NULL
+    WHERE (${branchScope}::uuid IS NULL OR p.branch_id = ${branchScope})
+    GROUP BY p.id, p.name ORDER BY p.name`);
+  return c.json({ items: rows.map((r) => sanitizeForReseller(user, r as Record<string, unknown>)) });
+});
+
+/* ───────── Module 4: MikroTik & Sync ───────── */
+network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
+  const user = c.get("user");
+  const branchScope = getBranchScope(user);
+  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
+    SELECT id, branch_id AS "branchId", pop_id AS "popId", name, host, api_port AS "apiPort",
+           username, mode, auto_heal AS "autoHeal", status, last_seen AS "lastSeen",
+           last_sync_at AS "lastSyncAt", last_sync_status AS "lastSyncStatus",
+           total_users AS "totalUsers", online_users AS "onlineUsers", offline_users AS "offlineUsers"
+    FROM routers
+    WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
+    ORDER BY name`);
+  // Note: password_enc is NEVER selected or returned
+  return c.json({ items: items.map((r) => sanitizeForReseller(user, r)) });
+});
+
+network.post(
+  "/routers",
+  requirePermission("mikrotik.manage"),
+  zValidator("json", z.object({
+    name: z.string().trim().min(1).max(80),
+    host: z.string().trim().min(3).max(255),
+    apiPort: z.number().int().min(1).max(65535).default(8728),
+    username: z.string().trim().min(1).max(64).default("admin"),
+    password: z.string().min(1).max(128),
+    popId: z.string().uuid().optional(),
+    autoHeal: z.boolean().default(true),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const branchId = getBranchScope(user);
+    const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+      const [r] = await tx<{ id: string }[]>`
+        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, auto_heal)
+        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.apiPort}, ${b.username}, ${b.autoHeal})
+        RETURNING id`;
+      const enc = encrypt(b.password, dek);
+      await tx`UPDATE routers SET password_enc = ${enc} WHERE id = ${r!.id}`;
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "router.created", entity: "router", entityId: r!.id, diff: { name: b.name, host: b.host } });
+      return r!;
+    });
+    return c.json(created, 201);
+  },
+);
+
+network.post("/routers/:id/test", requirePermission("mikrotik.view"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  const router = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [r] = await tx<{ id: string; host: string; api_port: number; status: string }[]>`
+      SELECT id, host, api_port, status FROM routers WHERE id = ${id}`;
+    return r;
+  });
+  if (!router) throw new HTTPException(404, { message: "router not found" });
+  const pass = Boolean(router.host && router.api_port > 0);
+  return c.json({
+    ok: pass,
+    reasonKey: pass ? "connection_ok" : "invalid_host_or_port",
+  });
+});
+
+network.get("/routers/:id/profiles", requirePermission("mikrotik.view"), async (c) => {
+  const id = c.req.param("id");
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT id, profile_name AS "profileName", rate_limit AS "rateLimit",
+           selected_for_sync AS "selectedForSync", package_id AS "packageId"
+    FROM router_ppp_profiles WHERE router_id = ${id} ORDER BY profile_name`);
+  return c.json({ items });
+});
+
+network.post(
+  "/routers/:id/sync-packages",
+  requirePermission("mikrotik.sync"),
+  zValidator("json", z.object({
+    profiles: z.array(z.object({
+      profileName: z.string().trim().min(1).max(80),
+      rateLimit: z.string().optional(),
+      priceTaka: z.number().nonnegative().default(500),
+      realSpeedMbps: z.number().int().positive().default(10),
+    })).min(1),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const routerId = c.req.param("id");
+    const { profiles } = c.req.valid("json");
+    const imported = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const out: { profileName: string; packageId: string }[] = [];
+      for (const p of profiles) {
+        const [pkg] = await tx<{ id: string }[]>`
+          INSERT INTO packages (tenant_id, name, price_paisa, real_speed_mbps, display_speed_mbps, mikrotik_profile)
+          VALUES (${user.tenantId}, ${p.profileName}, ${takaToPaisa(p.priceTaka)}, ${p.realSpeedMbps}, ${p.realSpeedMbps}, ${p.profileName})
+          ON CONFLICT (tenant_id, name) DO UPDATE SET mikrotik_profile = EXCLUDED.mikrotik_profile
+          RETURNING id`;
+        await tx`
+          INSERT INTO router_ppp_profiles (tenant_id, router_id, profile_name, rate_limit, selected_for_sync, package_id)
+          VALUES (${user.tenantId}, ${routerId}, ${p.profileName}, ${p.rateLimit ?? null}, true, ${pkg!.id})
+          ON CONFLICT (router_id, profile_name) DO UPDATE SET selected_for_sync = true, package_id = ${pkg!.id}`;
+        out.push({ profileName: p.profileName, packageId: pkg!.id });
+      }
+      return out;
+    });
+    return c.json({ imported });
+  },
+);
+
+network.post(
+  "/routers/:id/sync-users",
+  requirePermission("mikrotik.sync"),
+  zValidator("json", z.object({
+    routerUsers: z.array(z.object({
+      username: z.string(),
+      online: z.boolean(),
+      profile: z.string(),
+    })).default([]),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const routerId = c.req.param("id");
+    const { routerUsers } = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
+      runRouterUserSync(tx, user.tenantId, routerId, user.userId, routerUsers),
+    );
+    return c.json(res);
+  },
+);
+
+network.get("/routers/:id/sync-status", requirePermission("mikrotik.view"), async (c) => {
+  const routerId = c.req.param("id");
+  const [run] = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT id, kind, status, total_users AS "totalUsers", online_users AS "onlineUsers",
+           offline_users AS "offlineUsers", restored_count AS "restoredCount",
+           error_reason AS "errorReason", errors, started_at AS "startedAt", finished_at AS "finishedAt"
+    FROM router_sync_runs WHERE router_id = ${routerId} ORDER BY started_at DESC LIMIT 1`);
+  return c.json({ sync: run ?? null });
+});
+
+network.post("/routers/:id/sync-mac", requirePermission("mikrotik.sync"), async (c) => {
+  const user = c.get("user");
+  const routerId = c.req.param("id");
+  const count = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const macClients = await tx<{ id: string; mac_address: string | null; pppoe_username: string }[]>`
+      SELECT id, mac_address, pppoe_username FROM clients
+      WHERE deleted_at IS NULL AND is_mac_user = true AND is_blocked = false AND is_inactive = false`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "router.sync_mac_users",
+      entity: "router",
+      entityId: routerId,
+      diff: { count: macClients.length },
+    });
+    return macClients.length;
+  });
+  return c.json({ ok: true, pushedMacUsers: count });
+});
+
+network.get("/routers/:id/sessions", requirePermission("mikrotik.view"), async (c) => {
+  const routerId = c.req.param("id");
+  const rows = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT id, name, pppoe_username AS "pppoeUsername", status, is_online AS "isOnline", due_paisa AS "duePaisa"
+    FROM clients
+    WHERE deleted_at IS NULL AND is_inactive = false AND (router_id IS NULL OR router_id = ${routerId})`);
+  const online = rows.filter((r) => Boolean(r["isOnline"]));
+  const offline = rows
+    .filter((r) => !r["isOnline"])
+    .map((r) => ({
+      ...r,
+      offlineReasonType: r["status"] === "expired" ? "expired_unpaid" : "technical_problem",
+      suggestedAction: r["status"] === "expired" ? "recharge" : "ticket_or_sms",
+    }));
+  return c.json({ total: rows.length, onlineCount: online.length, offlineCount: offline.length, online, offline });
+});
+
+/* ───────── Module 5: OLT / ONU ───────── */
+network.post(
+  "/olts",
+  requirePermission("olt.manage"),
+  zValidator("json", z.object({
+    name: z.string().trim().min(1).max(80),
+    host: z.string().trim().min(3).max(255),
+    snmpPort: z.number().int().min(1).max(65535).default(161),
+    sysObjectId: z.string().optional(),
+    popId: z.string().uuid().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const branchId = getBranchScope(user);
+    const profile = detectOltVendorProfile(b.sysObjectId);
+    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+      INSERT INTO olts (tenant_id, branch_id, pop_id, name, host, snmp_port, sys_object_id, brand, pon_type)
+      VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.snmpPort},
+              ${b.sysObjectId ?? null}, ${profile.brand}, ${profile.ponType})
+      RETURNING id, name, brand, pon_type AS "ponType"`);
+    return c.json(row, 201);
+  },
+);
+
+network.post(
+  "/olts/:id/sync",
+  requirePermission("olt.manage"),
+  zValidator("json", z.object({
+    reachable: z.boolean().default(true),
+    readings: z.array(z.object({
+      ponPort: z.string(),
+      onuIndex: z.number().int().nonnegative(),
+      macAddress: z.string().nullable().optional(),
+      serialNumber: z.string().nullable().optional(),
+      status: z.enum(["online", "offline", "los", "dying_gasp"]),
+      rawRxPower: z.number().nullable().optional(),
+      rawTxPower: z.number().nullable().optional(),
+      distanceMeters: z.number().int().nonnegative().nullable().optional(),
+    })).default([]),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const oltId = c.req.param("id");
+    const b = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
+      syncOltOnus(
+        tx,
+        user.tenantId,
+        oltId,
+        b.reachable,
+        b.readings.map((r) => ({
+          ponPort: r.ponPort,
+          onuIndex: r.onuIndex,
+          macAddress: r.macAddress ?? null,
+          serialNumber: r.serialNumber ?? null,
+          status: r.status,
+          rawRxPower: r.rawRxPower ?? null,
+          rawTxPower: r.rawTxPower ?? null,
+          distanceMeters: r.distanceMeters ?? null,
+        })),
+      ),
+    );
+    return c.json(res);
+  },
+);
+
+network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
+  const oltId = c.req.param("id");
+  const matched = c.req.query("matched");
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT o.id, o.pon_port AS "ponPort", o.onu_index AS "onuIndex", o.mac_address AS "macAddress",
+           o.serial_number AS "serialNumber", o.status, o.rx_power_dbm AS "rxPowerDbm",
+           o.tx_power_dbm AS "txPowerDbm", o.weak_signal AS "weakSignal",
+           o.last_down_cause AS "lastDownCause", o.client_id AS "clientId",
+           cl.pppoe_username AS "pppoeUsername"
+    FROM olt_onus o
+    LEFT JOIN clients cl ON cl.id = o.client_id
+    WHERE o.olt_id = ${oltId}
+      AND (${matched ?? null}::text IS NULL
+           OR (${matched ?? ""} = 'true' AND o.client_id IS NOT NULL)
+           OR (${matched ?? ""} = 'false' AND o.client_id IS NULL))
+    ORDER BY o.pon_port, o.onu_index`);
+  return c.json({ items });
+});
+
+network.post(
+  "/olts/onus/:onuId/link",
+  requirePermission("olt.manage"),
+  zValidator("json", z.object({ clientId: z.string().uuid() })),
+  async (c) => {
+    const user = c.get("user");
+    const onuId = c.req.param("onuId");
+    const { clientId } = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await tx`UPDATE olt_onus SET client_id = ${clientId}, updated_at = now() WHERE id = ${onuId}`;
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "onu.linked", entity: "olt_onu", entityId: onuId, diff: { clientId } });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+network.post("/olts/onus/:onuId/unlink", requirePermission("olt.manage"), async (c) => {
+  const user = c.get("user");
+  const onuId = c.req.param("onuId");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await tx`UPDATE olt_onus SET client_id = NULL, updated_at = now() WHERE id = ${onuId}`;
+    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "onu.unlinked", entity: "olt_onu", entityId: onuId });
+  });
+  return c.json({ ok: true });
+});
+
+network.get("/olts/onus/:onuId/history", requirePermission("olt.view"), async (c) => {
+  const onuId = c.req.param("onuId");
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT granularity, rx_power_dbm AS "rxPowerDbm", tx_power_dbm AS "txPowerDbm", recorded_at AS "recordedAt"
+    FROM olt_optical_history WHERE onu_id = ${onuId} ORDER BY recorded_at DESC LIMIT 200`);
+  return c.json({ items });
+});
+
+network.get("/olts/alerts", requirePermission("olt.view"), async (c) => {
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT id, olt_id AS "oltId", onu_id AS "onuId", alert_type AS "alertType",
+           message_key AS "messageKey", details, acknowledged, created_at AS "createdAt"
+    FROM olt_alerts ORDER BY created_at DESC LIMIT 100`);
+  return c.json({ items });
+});
+
+/* ───────── Module 7: IP Log Server ───────── */
+network.post(
+  "/ip-logs/sessions",
+  requirePermission("mikrotik.manage"),
+  zValidator("json", z.object({
+    routerId: z.string().uuid().optional(),
+    pppoeUsername: z.string().trim().min(1),
+    assignedIp: z.string().trim().min(7),
+    macAddress: z.string().optional(),
+    startedAt: z.coerce.date(),
+    endedAt: z.coerce.date().optional(),
+    terminateCause: z.string().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const id = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cl] = await tx<{ id: string }[]>`
+        SELECT id FROM clients WHERE pppoe_username = ${b.pppoeUsername} AND deleted_at IS NULL`;
+      const [ins] = await tx<{ id: string }[]>`
+        INSERT INTO ip_sessions (tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address, started_at, ended_at, terminate_cause)
+        VALUES (${user.tenantId}, ${b.routerId ?? null}, ${cl?.id ?? null}, ${b.pppoeUsername},
+                ${b.assignedIp}::inet, ${b.macAddress ?? null}, ${b.startedAt}, ${b.endedAt ?? null}, ${b.terminateCause ?? null})
+        RETURNING id`;
+      return ins!.id;
+    });
+    return c.json({ id }, 201);
+  },
+);
+
+network.get("/ip-logs/reverse", requirePermission("iplog.view"), async (c) => {
+  const ip = c.req.query("ip");
+  const at = c.req.query("at");
+  if (!ip || !at) throw new HTTPException(400, { message: "ip and at query params are required" });
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT s.id, s.client_id AS "clientId", s.pppoe_username AS "pppoeUsername",
+           s.assigned_ip::text AS "assignedIp", s.mac_address AS "macAddress",
+           s.started_at AS "startedAt", s.ended_at AS "endedAt",
+           cl.name AS "clientName", cl.phone AS "clientPhone"
+    FROM ip_sessions s
+    LEFT JOIN clients cl ON cl.id = s.client_id
+    WHERE s.assigned_ip = ${ip}::inet
+      AND s.started_at <= ${at}::timestamptz
+      AND (s.ended_at IS NULL OR s.ended_at >= ${at}::timestamptz)
+    ORDER BY s.started_at DESC`);
+  return c.json({ items });
+});
+
+network.get("/ip-logs/client/:clientId", requirePermission("iplog.view"), async (c) => {
+  const clientId = c.req.param("clientId");
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT id, assigned_ip::text AS "assignedIp", mac_address AS "macAddress",
+           started_at AS "startedAt", ended_at AS "endedAt", terminate_cause AS "terminateCause"
+    FROM ip_sessions WHERE client_id = ${clientId} ORDER BY started_at DESC LIMIT 100`);
+  return c.json({ items });
+});

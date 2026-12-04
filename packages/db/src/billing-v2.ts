@@ -1,0 +1,335 @@
+import {
+  allocatePaymentWithMode,
+  computeCycleChangeGap,
+  computeFixedDateRenewal,
+  computeProRataFirstBill,
+  parseDate,
+  type DateStr,
+  type DueMode,
+} from "@isp/domain";
+import { appendActivity, enqueue } from "./ledger.js";
+import type { Tx } from "./tenant.js";
+
+export type PaymentMethodV2 =
+  | "cash"
+  | "bkash"
+  | "nagad"
+  | "rocket"
+  | "upay"
+  | "bank"
+  | "sslcommerz"
+  | "shurjopay"
+  | "gateway"
+  | "voucher"
+  | "other";
+
+export interface CollectV2Input {
+  tenantId: string;
+  clientId: string;
+  amountPaisa: number;
+  method: PaymentMethodV2;
+  channel?: "manual" | "gateway" | "pay_system" | "webhook";
+  collectorId?: string | null;
+  trxId?: string | null;
+  discountPaisa?: number;
+  discountType?: "this_month" | "permanent";
+  paymentDate: DateStr;
+  idempotencyKey: string;
+}
+
+export interface CollectV2Result {
+  paymentId: string;
+  paidPriorDuePaisa: number;
+  paidCurrentBillPaisa: number;
+  remainingDuePaisa: number;
+  finalAdvancePaisa: number;
+  monthsExtended: number;
+  newExpiresOn: DateStr | null;
+  reactivated: boolean;
+}
+
+/**
+ * Module 8.2 & 8.5 payment settlement:
+ * - Enforces tenant due_mode (1 = clear oldest Due first, 2 = Due stays separate).
+ * - Advance extends validity ONLY in whole months.
+ * - Auto-reconnects Expired clients when bill is settled.
+ */
+export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<CollectV2Result> {
+  if (!Number.isInteger(p.amountPaisa) || p.amountPaisa <= 0) {
+    throw new RangeError("amountPaisa must be a positive integer");
+  }
+
+  const [seen] = await tx<{ response: CollectV2Result }[]>`
+    SELECT response FROM idempotency_keys WHERE tenant_id = ${p.tenantId} AND key = ${p.idempotencyKey}`;
+  if (seen) return seen.response;
+
+  const [tenant] = await tx<{ due_mode: number }[]>`
+    SELECT due_mode FROM tenants WHERE id = ${p.tenantId}`;
+  const dueMode = (tenant?.due_mode === 2 ? 2 : 1) as DueMode;
+
+  const [client] = await tx<{
+    id: string;
+    status: string;
+    client_type: string;
+    bill_day: number;
+    due_paisa: string;
+    advance_paisa: string;
+    discount_paisa: string;
+    expires_on: string | null;
+    price_paisa: string;
+    is_blocked: boolean;
+  }[]>`
+    SELECT c.id, c.status, c.client_type, c.bill_day, c.due_paisa, c.advance_paisa,
+           c.discount_paisa, to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on,
+           p.price_paisa, c.is_blocked
+    FROM clients c
+    JOIN packages p ON p.id = c.package_id
+    WHERE c.id = ${p.clientId} AND c.tenant_id = ${p.tenantId} AND c.deleted_at IS NULL
+    FOR UPDATE`;
+  if (!client) throw new Error("client not found");
+
+  const monthlyBillPaisa = Math.max(0, Number(client.price_paisa) - Number(client.discount_paisa) - (p.discountPaisa ?? 0));
+
+  // Open invoices: oldest earlier months = priorDue; latest open = currentMonthBill
+  const openInvoices = await tx<{ id: string; due_paisa: string; period: string }[]>`
+    SELECT id, due_paisa, to_char(period, 'YYYY-MM-DD') AS period
+    FROM invoices
+    WHERE client_id = ${p.clientId} AND status IN ('open', 'partial')
+    ORDER BY period ASC
+    FOR UPDATE`;
+
+  let currentMonthBillPaisa = 0;
+  let priorDuePaisa = 0;
+  const currentInvoice = openInvoices.length > 0 ? openInvoices[openInvoices.length - 1]! : null;
+  const priorInvoices = openInvoices.length > 1 ? openInvoices.slice(0, -1) : [];
+
+  if (currentInvoice) {
+    currentMonthBillPaisa = Math.max(0, Number(currentInvoice.due_paisa) - (p.discountPaisa ?? 0));
+  }
+  for (const inv of priorInvoices) {
+    priorDuePaisa += Number(inv.due_paisa);
+  }
+  // If client has raw due_paisa without open invoices (e.g. imported), treat excess as priorDue
+  const invoiceDueSum = (currentInvoice ? Number(currentInvoice.due_paisa) : 0) + priorDuePaisa;
+  if (Number(client.due_paisa) > invoiceDueSum) {
+    priorDuePaisa += Number(client.due_paisa) - invoiceDueSum;
+  }
+
+  const settled = allocatePaymentWithMode({
+    amountPaisa: p.amountPaisa,
+    dueMode,
+    priorDuePaisa,
+    currentMonthBillPaisa,
+    monthlyBillPaisa,
+    existingAdvancePaisa: Number(client.advance_paisa),
+  });
+
+  // Update invoices
+  if (currentInvoice && settled.paidCurrentBillPaisa > 0) {
+    const payCur = Math.min(Number(currentInvoice.due_paisa), settled.paidCurrentBillPaisa + (p.discountPaisa ?? 0));
+    await tx`
+      UPDATE invoices
+      SET due_paisa = GREATEST(0, due_paisa - ${payCur}),
+          status = CASE WHEN due_paisa - ${payCur} <= 0 THEN 'paid' ELSE 'partial' END
+      WHERE id = ${currentInvoice.id}`;
+  }
+
+  let remPriorPay = settled.paidPriorDuePaisa;
+  for (const inv of priorInvoices) {
+    if (remPriorPay <= 0) break;
+    const take = Math.min(remPriorPay, Number(inv.due_paisa));
+    await tx`
+      UPDATE invoices
+      SET due_paisa = due_paisa - ${take},
+          status = CASE WHEN due_paisa - ${take} = 0 THEN 'paid' ELSE 'partial' END
+      WHERE id = ${inv.id}`;
+    remPriorPay -= take;
+  }
+
+  const monthsExtended = settled.monthsExtendedFromBill + settled.monthsExtendedFromAdvance;
+  const newExpiresOn =
+    monthsExtended > 0
+      ? computeFixedDateRenewal(client.bill_day, p.paymentDate, client.expires_on, monthsExtended)
+      : client.expires_on;
+
+  const remainingDuePaisa = settled.remainingPriorDuePaisa + settled.remainingCurrentBillPaisa;
+  const reactivated = client.status === "expired" && !client.is_blocked && (monthsExtended > 0 || remainingDuePaisa === 0);
+  const newStatus = reactivated ? "active" : client.status === "due" && remainingDuePaisa === 0 ? "active" : client.status;
+
+  const [pay] = await tx<{ id: string }[]>`
+    INSERT INTO payments (tenant_id, client_id, amount_paisa, method, channel, trx_id, collector_id, discount_paisa, received_at)
+    VALUES (${p.tenantId}, ${p.clientId}, ${p.amountPaisa}, ${p.method}, ${p.channel ?? "manual"},
+            ${p.trxId ?? null}, ${p.collectorId ?? null}, ${p.discountPaisa ?? 0}, now())
+    RETURNING id`;
+
+  await tx`
+    UPDATE clients
+    SET due_paisa = ${remainingDuePaisa},
+        advance_paisa = ${settled.finalAdvancePaisa},
+        expires_on = ${newExpiresOn},
+        status = ${newStatus},
+        version = version + 1
+    WHERE id = ${p.clientId}`;
+
+  if ((p.discountPaisa ?? 0) > 0) {
+    await tx`
+      INSERT INTO client_discounts (tenant_id, client_id, discount_type, amount_paisa, given_by)
+      VALUES (${p.tenantId}, ${p.clientId}, ${p.discountType ?? "this_month"}, ${p.discountPaisa!}, ${p.collectorId ?? null})`;
+  }
+
+  if (reactivated) {
+    await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId, reason: "payment_reactivated" });
+    await enqueue(tx, p.tenantId, "notify.sms", { template: "payment_received", clientId: p.clientId, paymentId: pay!.id });
+  }
+
+  await appendActivity(tx, p.tenantId, {
+    actorId: p.collectorId ?? null,
+    action: "payment.collected",
+    entity: "client",
+    entityId: p.clientId,
+    diff: {
+      paymentId: pay!.id,
+      amountPaisa: p.amountPaisa,
+      dueMode,
+      fromDue: Number(client.due_paisa),
+      toDue: remainingDuePaisa,
+      fromStatus: client.status,
+      toStatus: newStatus,
+    },
+  });
+
+  const result: CollectV2Result = {
+    paymentId: pay!.id,
+    paidPriorDuePaisa: settled.paidPriorDuePaisa,
+    paidCurrentBillPaisa: settled.paidCurrentBillPaisa,
+    remainingDuePaisa,
+    finalAdvancePaisa: settled.finalAdvancePaisa,
+    monthsExtended,
+    newExpiresOn,
+    reactivated,
+  };
+
+  await tx`
+    INSERT INTO idempotency_keys (tenant_id, key, response)
+    VALUES (${p.tenantId}, ${p.idempotencyKey}, ${tx.json(result as unknown as never)})
+    ON CONFLICT DO NOTHING`;
+
+  return result;
+}
+
+/**
+ * Module 8.4: Billing-cycle change (e.g. 20th -> 1st) with pro-rata gap charge and optional Merchant waiver.
+ */
+export async function changeClientBillingCycle(
+  tx: Tx,
+  input: {
+    tenantId: string;
+    actorId: string;
+    clientId: string;
+    newBillDay: number;
+    today: DateStr;
+    waiveGapCharge: boolean;
+  },
+) {
+  const [client] = await tx<{ id: string; bill_day: number; price_paisa: string; discount_paisa: string }[]>`
+    SELECT c.id, c.bill_day, p.price_paisa, c.discount_paisa
+    FROM clients c JOIN packages p ON p.id = c.package_id
+    WHERE c.id = ${input.clientId} AND c.tenant_id = ${input.tenantId} AND c.deleted_at IS NULL FOR UPDATE`;
+  if (!client) throw new Error("client not found");
+
+  const { y, m } = parseDate(input.today);
+  const monthlyPrice = Math.max(0, Number(client.price_paisa) - Number(client.discount_paisa));
+  const gap = computeCycleChangeGap(monthlyPrice, client.bill_day, input.newBillDay, y, m, input.waiveGapCharge);
+
+  await tx`
+    UPDATE clients
+    SET bill_day = ${input.newBillDay},
+        due_paisa = due_paisa + ${gap.gapChargePaisa},
+        version = version + 1
+    WHERE id = ${input.clientId}`;
+
+  await appendActivity(tx, input.tenantId, {
+    actorId: input.actorId,
+    action: "client.cycle_changed",
+    entity: "client",
+    entityId: input.clientId,
+    diff: { fromBillDay: client.bill_day, toBillDay: input.newBillDay, ...gap },
+  });
+
+  return gap;
+}
+
+/**
+ * Module 8.1 (4): Pro-rata first bill when a client joins mid-month.
+ */
+export async function createProRataFirstInvoice(
+  tx: Tx,
+  tenantId: string,
+  clientId: string,
+  monthlyPricePaisa: number,
+  joinDate: DateStr,
+  billDay: number,
+) {
+  const pr = computeProRataFirstBill(monthlyPricePaisa, joinDate, billDay);
+  if (pr.amountPaisa <= 0) return pr;
+
+  const ym = joinDate.slice(0, 7).replace("-", "");
+  const [cnt] = await tx<{ value: string }[]>`
+    INSERT INTO counters (tenant_id, name, value) VALUES (${tenantId}, ${`invoice_${ym}`}, 1)
+    ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
+  const no = `INV-${ym}-${String(Number(cnt!.value)).padStart(5, "0")}`;
+
+  await tx`
+    INSERT INTO invoices (tenant_id, client_id, invoice_no, period, total_paisa, due_paisa, status)
+    VALUES (${tenantId}, ${clientId}, ${no}, ${joinDate}, ${pr.amountPaisa}, ${pr.amountPaisa}, 'open')
+    ON CONFLICT (client_id, period) DO NOTHING`;
+
+  await tx`
+    UPDATE clients
+    SET due_paisa = due_paisa + ${pr.amountPaisa},
+        expires_on = ${pr.nextBillDate},
+        version = version + 1
+    WHERE id = ${clientId}`;
+
+  return pr;
+}
+
+/**
+ * Module 8.3 & 10: Daily 11:59 auto-expire job.
+ * - Free clients: exempt from everything.
+ * - VIP clients: Due accrues, NEVER auto-disconnected.
+ * - No-Expire clients: never expire.
+ * - Due-run clients: stay active until due_run_until.
+ * - Blocked / Inactive clients: untouched.
+ */
+export async function runAutoExpire1159(tx: Tx, tenantId: string, today: DateStr): Promise<number> {
+  const rows = await tx<{ id: string; status: string }[]>`
+    UPDATE clients
+    SET status = 'expired', version = version + 1
+    WHERE tenant_id = ${tenantId}
+      AND deleted_at IS NULL
+      AND is_blocked = false
+      AND is_inactive = false
+      AND no_expire = false
+      AND client_type = 'regular'
+      AND status IN ('active', 'due')
+      AND due_paisa > 0
+      AND expires_on IS NOT NULL
+      AND expires_on <= ${today}
+      AND (due_run_until IS NULL OR due_run_until < ${today})
+    RETURNING id, status`;
+
+  for (const r of rows) {
+    await enqueue(tx, tenantId, "net.disable", { clientId: r.id, reason: "auto_expire_1159" });
+    await enqueue(tx, tenantId, "notify.sms", { template: "expire_notice", clientId: r.id });
+  }
+  if (rows.length > 0) {
+    await appendActivity(tx, tenantId, {
+      action: "billing.auto_expire_1159",
+      entity: "billing",
+      entityId: today,
+      diff: { count: rows.length },
+    });
+  }
+  return rows.length;
+}

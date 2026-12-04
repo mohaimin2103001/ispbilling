@@ -1,0 +1,29 @@
+import { serve } from "@hono/node-server";
+import { generateKey } from "@isp/crypto";
+import { seedDemoMerchant } from "@isp/db";
+import { startTestDb } from "../../../packages/db/test/harness.js";
+import { createApp } from "./app.js";
+
+const kek = generateKey();
+console.log("Starting embedded PostgreSQL & applying migrations...");
+const db = await startTestDb();
+const seed = await seedDemoMerchant(db.admin, kek, {
+  slug: "autonovaq-demo",
+  email: "merchant@autonovaq.test",
+  password: "DemoMerchant!2026",
+});
+
+const app = createApp({
+  sql: db.sql,
+  kek,
+  webOrigin: "http://localhost:8090",
+  secureCookies: false,
+});
+
+const port = Number(process.env.API_PORT ?? 8787);
+serve({ fetch: app.fetch, port }, (info) => {
+  console.log(`AutoNovaQ ISP Billing API listening on http://localhost:${info.port}`);
+  console.log(`Health check: http://localhost:${info.port}/health`);
+  console.log(`Demo Merchant login: merchant@autonovaq.test / DemoMerchant!2026`);
+  console.log(`Seeded tenantId: ${seed.tenantId}, routerId: ${seed.routerId}, oltId: ${seed.oltId}`);
+});

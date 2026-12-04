@@ -1,9 +1,9 @@
-import { PERMISSIONS, ROLE_PRESETS, type Permission, type Role } from "@isp/authz";
+import { isResellerRole, PERMISSIONS, ROLE_PRESETS, type Permission, type Role } from "@isp/authz";
 import { sha256Hex } from "@isp/crypto";
 import { getCookie } from "hono/cookie";
 import { createMiddleware } from "hono/factory";
 import { HTTPException } from "hono/http-exception";
-import type { AppEnv } from "./context.js";
+import type { AppEnv, AuthUser } from "./context.js";
 
 const VALID = new Set<string>(PERMISSIONS);
 
@@ -22,18 +22,43 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
   const token = header?.startsWith("Bearer ") ? header.slice(7) : getCookie(c, SESSION_COOKIE);
   if (!token) throw new HTTPException(401, { message: "unauthenticated" });
   const { sql } = c.get("deps");
-  const [row] = await sql<{ user_id: string; tenant_id: string; name: string; role: string; permissions: string[] }[]>`
+  const [row] = await sql<{
+    user_id: string; tenant_id: string; branch_id: string | null; parent_user_id: string | null;
+    name: string; role: string; permissions: string[];
+  }[]>`
     SELECT * FROM auth_session(${sha256Hex(token)})`;
   if (!row) throw new HTTPException(401, { message: "session expired" });
   c.set("user", {
     userId: row.user_id,
     tenantId: row.tenant_id,
+    branchId: row.branch_id,
+    parentUserId: row.parent_user_id,
     name: row.name,
     role: row.role,
     permissions: permissionsFor(row.role, row.permissions),
   });
   await next();
 });
+
+/**
+ * Branch isolation:
+ * - Resellers NEVER see the Branch concept at all.
+ * - Employees/Merchants assigned to a branch are scoped to that branchId.
+ */
+export function getBranchScope(user: AuthUser): string | null {
+  if (isResellerRole(user.role)) return null;
+  return user.branchId;
+}
+
+export function sanitizeForReseller<T extends Record<string, unknown>>(user: AuthUser, row: T): T {
+  if (!isResellerRole(user.role)) return row;
+  const copy = { ...row };
+  delete copy["branchId"];
+  delete copy["branch_id"];
+  delete copy["branchName"];
+  delete copy["branch_name"];
+  return copy;
+}
 
 export const requirePermission = (perm: Permission) =>
   createMiddleware<AppEnv>(async (c, next) => {

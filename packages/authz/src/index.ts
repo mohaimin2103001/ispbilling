@@ -11,6 +11,7 @@ export const PERMISSIONS = [
   "clients.password.reveal",
   "clients.session_clear",
   "clients.lock",
+  "clients.block",
   "packages.view",
   "packages.manage",
   "billing.view",
@@ -54,7 +55,7 @@ export const PERMISSIONS = [
 export type Permission = (typeof PERMISSIONS)[number];
 
 /** Never grantable to anyone but the Merchant owner. */
-export const NON_DELEGABLE: ReadonlySet<Permission> = new Set<Permission>(["backup.restore", "settings.manage"]);
+export const NON_DELEGABLE: ReadonlySet<Permission> = new Set<Permission>(["backup.restore", "settings.manage", "clients.block"]);
 
 export type Role = "merchant" | "manager" | "collector" | "technician" | "support" | "reseller" | "sub_reseller" | "retailer";
 
@@ -115,7 +116,11 @@ export function validateGrant(
 export function clampLimit(requested: number, parentLimit: number, absoluteMax: number): number {
   return Math.max(0, Math.min(requested, parentLimit, absoluteMax));
 }
-export const RESELLER_LIMITS = { freeLinesMax: 5, extendDaysMax: 3 } as const;
+export const RESELLER_LIMITS = { freeLinesMax: 5, extendDaysMax: 10 } as const;
+
+export function isResellerRole(role: string): boolean {
+  return role === "reseller" || role === "sub_reseller" || role === "retailer";
+}
 
 /**
  * List Access: without clients.list a user may only run a search query, with a minimum length

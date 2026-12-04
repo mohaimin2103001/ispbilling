@@ -12,6 +12,8 @@ export interface Deps {
 export interface AuthUser {
   userId: string;
   tenantId: string;
+  branchId: string | null;
+  parentUserId: string | null;
   name: string;
   role: string;
   permissions: ReadonlySet<Permission>;

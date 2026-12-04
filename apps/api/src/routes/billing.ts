@@ -1,11 +1,19 @@
-import { collectPayment, tenantTx } from "@isp/db";
-import { takaToPaisa } from "@isp/domain";
+import { isResellerRole } from "@isp/authz";
+import {
+  appendActivity,
+  changeClientBillingCycle,
+  collectPayment,
+  collectPaymentV2,
+  enqueue,
+  tenantTx,
+} from "@isp/db";
+import { dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { requirePermission } from "../middleware.js";
+import { getBranchScope, requirePermission } from "../middleware.js";
 
 export const billing = new Hono<AppEnv>();
 
@@ -56,29 +64,355 @@ billing.post(
 
 billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
   const user = c.get("user");
+  const branchScope = getBranchScope(user);
+  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const from = c.req.query("from") ?? dhakaToday();
+  const to = c.req.query("to") ?? dhakaToday();
+  const routerId = c.req.query("router_id") ?? null;
+
   const stats = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    // "Today" is the Asia/Dhaka calendar day.
-    const [t] = await tx<{ today: string; clients: string; active: string; expired: string; due: string }[]>`
+    const [t] = await tx<{
+      today: string;
+      range_total: string;
+      clients: string;
+      billing_clients: string;
+      active: string;
+      online: string;
+      offline: string;
+      expired: string;
+      due_clients: string;
+      due: string;
+      unmatched: string;
+      expiring_today_paid: string;
+      expiring_today_unpaid: string;
+      sms_balance: string;
+    }[]>`
       SELECT
-        (SELECT COALESCE(SUM(amount_paisa),0) FROM payments
-           WHERE (received_at AT TIME ZONE 'Asia/Dhaka')::date = (now() AT TIME ZONE 'Asia/Dhaka')::date) AS today,
-        (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS clients,
-        (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL AND status = 'active') AS active,
-        (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL AND status = 'expired') AS expired,
-        (SELECT COALESCE(SUM(due_paisa),0) FROM clients WHERE deleted_at IS NULL) AS due`;
+        (SELECT COALESCE(SUM(p.amount_paisa), 0) FROM payments p
+           JOIN clients cl ON cl.id = p.client_id
+           WHERE (p.received_at AT TIME ZONE 'Asia/Dhaka')::date = (now() AT TIME ZONE 'Asia/Dhaka')::date
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS today,
+        (SELECT COALESCE(SUM(p.amount_paisa), 0) FROM payments p
+           JOIN clients cl ON cl.id = p.client_id
+           WHERE (p.received_at AT TIME ZONE 'Asia/Dhaka')::date BETWEEN ${from}::date AND ${to}::date
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS range_total,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS clients,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.is_inactive = false
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS billing_clients,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.status = 'active'
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS active,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.is_online = true
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS online,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.is_online = false AND cl.is_inactive = false
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS offline,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.status = 'expired'
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS expired,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.status IN ('active', 'due') AND cl.due_paisa > 0
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS due_clients,
+        (SELECT COALESCE(SUM(cl.due_paisa), 0) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free'
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS due,
+        (SELECT COUNT(*) FROM incoming_transfers WHERE status = 'unmatched') AS unmatched,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free'
+             AND cl.expires_on = (now() AT TIME ZONE 'Asia/Dhaka')::date AND cl.due_paisa = 0
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS expiring_today_paid,
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free'
+             AND cl.expires_on = (now() AT TIME ZONE 'Asia/Dhaka')::date AND cl.due_paisa > 0
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS expiring_today_unpaid,
+        COALESCE((SELECT balance_paisa FROM sms_wallets WHERE tenant_id = ${user.tenantId}), 0) AS sms_balance`;
+
     const week = await tx<{ day: string; total: string }[]>`
       SELECT to_char(d::date, 'YYYY-MM-DD') AS day,
-             COALESCE((SELECT SUM(amount_paisa) FROM payments p
-                       WHERE (p.received_at AT TIME ZONE 'Asia/Dhaka')::date = d::date), 0) AS total
+             COALESCE((SELECT SUM(p.amount_paisa) FROM payments p
+                       JOIN clients cl ON cl.id = p.client_id
+                       WHERE (p.received_at AT TIME ZONE 'Asia/Dhaka')::date = d::date
+                         AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+                         AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})), 0) AS total
       FROM generate_series((now() AT TIME ZONE 'Asia/Dhaka')::date - 6, (now() AT TIME ZONE 'Asia/Dhaka')::date, '1 day') d`;
-    return { t: t!, week };
+
+    const forecast = await tx<{ day: string; count: string; total_bill: string }[]>`
+      SELECT to_char(d::date, 'YYYY-MM-DD') AS day,
+             COUNT(cl.id) AS count,
+             COALESCE(SUM(pk.price_paisa), 0) AS total_bill
+      FROM generate_series((now() AT TIME ZONE 'Asia/Dhaka')::date, (now() AT TIME ZONE 'Asia/Dhaka')::date + 6, '1 day') d
+      LEFT JOIN clients cl ON cl.deleted_at IS NULL AND cl.client_type <> 'free'
+        AND cl.expires_on = d::date
+        AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
+      LEFT JOIN packages pk ON pk.id = cl.package_id
+      GROUP BY d::date ORDER BY d::date`;
+
+    let routerSync: Record<string, unknown> | null = null;
+    if (routerId) {
+      const [r] = await tx`
+        SELECT id, name, last_sync_at AS "lastSyncAt", last_sync_status AS "lastSyncStatus",
+               total_users AS "totalUsers", online_users AS "onlineUsers", offline_users AS "offlineUsers"
+        FROM routers WHERE id = ${routerId}`;
+      routerSync = r ?? null;
+    }
+
+    return { t: t!, week, forecast, routerSync };
   });
+
   return c.json({
+    role: user.role,
     todayCollectionPaisa: Number(stats.t.today),
+    rangeCollectionPaisa: Number(stats.t.range_total),
     totalClients: Number(stats.t.clients),
+    billingClients: Number(stats.t.billing_clients),
     activeClients: Number(stats.t.active),
+    onlineClients: Number(stats.t.online),
+    offlineClients: Number(stats.t.offline),
     expiredClients: Number(stats.t.expired),
+    dueClients: Number(stats.t.due_clients),
     totalDuePaisa: Number(stats.t.due),
+    smsBalancePaisa: Number(stats.t.sms_balance),
+    routerSync: stats.routerSync,
+    expiryForecast: stats.forecast.map((f) => ({
+      date: f.day,
+      count: Number(f.count),
+      totalBillPaisa: Number(f.total_bill),
+    })),
+    actionCounters: {
+      unmatchedPaymentsWaiting: Number(stats.t.unmatched),
+      expiringTodayPaid: Number(stats.t.expiring_today_paid),
+      expiringTodayUnpaid: Number(stats.t.expiring_today_unpaid),
+    },
     last7Days: stats.week.map((w) => ({ day: w.day, totalPaisa: Number(w.total) })),
   });
 });
+
+billing.post(
+  "/collect-v2",
+  requirePermission("billing.collect"),
+  zValidator("json", z.object({
+    clientId: z.string().uuid(),
+    amountTaka: z.number().positive().max(10_000_000),
+    method: z.enum(["cash", "bkash", "nagad", "rocket", "upay", "bank", "sslcommerz", "shurjopay", "gateway", "other"]),
+    trxId: z.string().trim().min(4).max(64).optional(),
+    discountTaka: z.number().nonnegative().max(1_000_000).optional(),
+    discountType: z.enum(["this_month", "permanent"]).optional(),
+    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  })),
+  async (c) => {
+    const key = c.req.header("idempotency-key");
+    if (!key || key.length < 8) throw new HTTPException(400, { message: "Idempotency-Key header (min 8 chars) is required" });
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    if (b.discountTaka && b.discountTaka > 0 && !user.permissions.has("billing.discount")) {
+      throw new HTTPException(403, { message: "missing permission billing.discount" });
+    }
+    try {
+      const result = await tenantTx(c.get("deps").sql, user, (tx) =>
+        collectPaymentV2(tx, {
+          tenantId: user.tenantId,
+          clientId: b.clientId,
+          amountPaisa: takaToPaisa(b.amountTaka),
+          method: b.method,
+          channel: "manual",
+          collectorId: user.userId,
+          trxId: b.trxId ?? null,
+          discountPaisa: b.discountTaka ? takaToPaisa(b.discountTaka) : 0,
+          discountType: b.discountType ?? "this_month",
+          paymentDate: b.paymentDate ?? dhakaToday(),
+          idempotencyKey: key,
+        }),
+      );
+      return c.json(result, 201);
+    } catch (e) {
+      if (e && typeof e === "object" && "code" in e && e.code === "23505") {
+        throw new HTTPException(409, { message: "this transaction was already recorded" });
+      }
+      throw e;
+    }
+  },
+);
+
+billing.post(
+  "/cycle-change",
+  requirePermission("billing.invoice"),
+  zValidator("json", z.object({
+    clientId: z.string().uuid(),
+    newBillDay: z.number().int().min(1).max(31),
+    waiveGapCharge: z.boolean().default(false),
+    today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    if (b.waiveGapCharge && user.role !== "merchant") {
+      throw new HTTPException(403, { message: "only merchant can waive gap charge" });
+    }
+    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
+      changeClientBillingCycle(tx, {
+        tenantId: user.tenantId,
+        actorId: user.userId,
+        clientId: b.clientId,
+        newBillDay: b.newBillDay,
+        today: b.today ?? dhakaToday(),
+        waiveGapCharge: b.waiveGapCharge,
+      }),
+    );
+    return c.json(res);
+  },
+);
+
+billing.post(
+  "/due-run",
+  requirePermission("billing.invoice"),
+  zValidator("json", z.object({
+    clientId: z.string().uuid(),
+    days: z.number().int().min(1).max(30),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cl] = await tx<{ status: string; is_blocked: boolean }[]>`
+        SELECT status, is_blocked FROM clients WHERE id = ${b.clientId} AND deleted_at IS NULL FOR UPDATE`;
+      if (!cl) throw new HTTPException(404, { message: "client not found" });
+      if (cl.is_blocked) throw new HTTPException(409, { message: "cannot due-run a blocked client" });
+      const reactivate = cl.status === "expired";
+      const [upd] = await tx`
+        UPDATE clients
+        SET due_run_until = (now() AT TIME ZONE 'Asia/Dhaka')::date + ${b.days},
+            status = ${reactivate ? "due" : cl.status},
+            version = version + 1
+        WHERE id = ${b.clientId}
+        RETURNING to_char(due_run_until, 'YYYY-MM-DD') AS "dueRunUntil"`;
+      if (reactivate) await enqueue(tx, user.tenantId, "net.enable", { clientId: b.clientId, reason: "due_run" });
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.due_run", entity: "client", entityId: b.clientId, diff: { days: b.days } });
+      return upd;
+    });
+    return c.json(result);
+  },
+);
+
+billing.post(
+  "/extend-expire",
+  requirePermission("billing.collect"),
+  zValidator("json", z.object({
+    clientId: z.string().uuid(),
+    days: z.number().int().min(1).max(10),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      if (isResellerRole(user.role)) {
+        const [u] = await tx<{ max_extend_days: number }[]>`SELECT max_extend_days FROM users WHERE id = ${user.userId}`;
+        const maxDays = u?.max_extend_days ?? 3;
+        if (b.days > maxDays) throw new HTTPException(403, { message: `extend days exceeds limit (${maxDays})` });
+      }
+      const [cl] = await tx<{ status: string; is_blocked: boolean }[]>`
+        SELECT status, is_blocked FROM clients WHERE id = ${b.clientId} AND deleted_at IS NULL FOR UPDATE`;
+      if (!cl) throw new HTTPException(404, { message: "client not found" });
+      if (cl.is_blocked) throw new HTTPException(409, { message: "cannot extend a blocked client" });
+      const reactivate = cl.status === "expired";
+      const [upd] = await tx`
+        UPDATE clients
+        SET expires_on = GREATEST(COALESCE(expires_on, (now() AT TIME ZONE 'Asia/Dhaka')::date), (now() AT TIME ZONE 'Asia/Dhaka')::date) + ${b.days},
+            status = ${reactivate ? "active" : cl.status},
+            version = version + 1
+        WHERE id = ${b.clientId}
+        RETURNING to_char(expires_on, 'YYYY-MM-DD') AS "expiresOn"`;
+      if (reactivate) await enqueue(tx, user.tenantId, "net.enable", { clientId: b.clientId, reason: "date_extension" });
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.extend_expire", entity: "client", entityId: b.clientId, diff: { days: b.days } });
+      return upd;
+    });
+    return c.json(result);
+  },
+);
+
+billing.post(
+  "/discount",
+  requirePermission("billing.discount"),
+  zValidator("json", z.object({
+    clientId: z.string().uuid(),
+    amountTaka: z.number().positive().max(1_000_000),
+    discountType: z.enum(["permanent", "this_month"]),
+    reason: z.string().max(200).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const amountPaisa = takaToPaisa(b.amountTaka);
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      if (isResellerRole(user.role)) {
+        const [u] = await tx<{ max_discount_paisa: string }[]>`SELECT max_discount_paisa FROM users WHERE id = ${user.userId}`;
+        const cap = Number(u?.max_discount_paisa ?? 0);
+        if (amountPaisa > cap) throw new HTTPException(403, { message: "discount exceeds role cap" });
+      }
+      await tx`
+        INSERT INTO client_discounts (tenant_id, client_id, discount_type, amount_paisa, given_by, reason)
+        VALUES (${user.tenantId}, ${b.clientId}, ${b.discountType}, ${amountPaisa}, ${user.userId}, ${b.reason ?? null})`;
+      if (b.discountType === "permanent") {
+        await tx`UPDATE clients SET discount_paisa = ${amountPaisa}, version = version + 1 WHERE id = ${b.clientId}`;
+      } else {
+        await tx`UPDATE clients SET due_paisa = GREATEST(0, due_paisa - ${amountPaisa}), version = version + 1 WHERE id = ${b.clientId}`;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "billing.discount",
+        entity: "client",
+        entityId: b.clientId,
+        diff: { amountPaisa, discountType: b.discountType },
+      });
+    });
+    return c.json({ ok: true }, 201);
+  },
+);
+
+billing.get("/discounts", requirePermission("billing.view"), async (c) => {
+  const rows = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT d.id, d.client_id AS "clientId", d.discount_type AS "discountType",
+           d.amount_paisa AS "amountPaisa", d.given_by AS "givenBy", u.name AS "givenByName",
+           d.reason, d.created_at AS "createdAt"
+    FROM client_discounts d
+    LEFT JOIN users u ON u.id = d.given_by
+    ORDER BY d.created_at DESC LIMIT 200`);
+  return c.json({ items: rows });
+});
+
+billing.patch(
+  "/settings",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    dueMode: z.union([z.literal(1), z.literal(2)]).optional(),
+    retailerEnabled: z.boolean().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await tx`
+        UPDATE tenants
+        SET due_mode = COALESCE(${b.dueMode ?? null}, due_mode),
+            retailer_enabled = COALESCE(${b.retailerEnabled ?? null}, retailer_enabled)
+        WHERE id = ${user.tenantId}`;
+    });
+    return c.json({ ok: true });
+  },
+);
