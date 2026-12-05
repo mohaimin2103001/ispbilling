@@ -316,10 +316,11 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       await call("POST", `/v1/merchant/clients/${clientId}/push-secret`, { token });
       expect(fake.secrets.find((s) => s.name === "live_test_1")?.disabled).toBe("no");
 
-      // Acceptance 7: Move client to Trash -> secret removed from router and NOT recreated by later syncs
+      // Acceptance 7: Move client to Trash -> secret removed from router immediately and NOT recreated by later syncs
       await call("DELETE", `/v1/merchant/clients/${clientId}`, { token });
+      expect(fake.secrets.some((s) => s.name === "live_test_1")).toBe(false);
       const trashSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
-      expect(trashSync.json.removedTrashedCount).toBe(1);
+      expect(trashSync.status).toBe(200);
       expect(fake.secrets.some((s) => s.name === "live_test_1")).toBe(false);
 
       // Milestone 2: One-click create missing profile (prof-20m) + Bulk Push

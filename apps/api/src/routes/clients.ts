@@ -1,6 +1,6 @@
 import { clientQueryPolicy } from "@isp/authz";
 import { decrypt, encrypt } from "@isp/crypto";
-import { appendActivity, enqueue, setPromiseDate, tenantTx } from "@isp/db";
+import { appendActivity, enqueue, removeClientSecretLive, setPromiseDate, tenantTx } from "@isp/db";
 import { tenantDek } from "../secrets.js";
 import { normalizeBdPhone } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
@@ -134,6 +134,7 @@ clients.delete("/:id", requirePermission("clients.delete"), async (c) => {
     if (r.count) {
       await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.trashed", entity: "client", entityId: id });
       await enqueue(tx, user.tenantId, "net.disable", { clientId: id, reason: "trashed" });
+      try { await removeClientSecretLive(tx, user.tenantId, id, c.get("deps").kek); } catch { /* outbox fallback */ }
     }
     return r.count;
   });

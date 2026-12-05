@@ -231,6 +231,7 @@ clientsV2.post("/:id/block", requirePermission("clients.block"), async (c) => {
       RETURNING status`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
     await enqueue(tx, user.tenantId, "net.disable", { clientId: id, reason: "blocked" });
+    try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, { clearActiveSession: true }); } catch { /* outbox fallback */ }
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.blocked", entity: "client", entityId: id });
   });
   return c.json({ ok: true, status: "blocked" });
@@ -249,7 +250,10 @@ clientsV2.post("/:id/unblock", requirePermission("clients.block"), async (c) => 
       WHERE id = ${id} AND deleted_at IS NULL
       RETURNING is_inactive`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
-    if (!cl.is_inactive) await enqueue(tx, user.tenantId, "net.enable", { clientId: id, reason: "unblocked" });
+    if (!cl.is_inactive) {
+      await enqueue(tx, user.tenantId, "net.enable", { clientId: id, reason: "unblocked" });
+      try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek); } catch { /* outbox fallback */ }
+    }
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.unblocked", entity: "client", entityId: id });
   });
   return c.json({ ok: true });
@@ -269,6 +273,7 @@ clientsV2.post("/:id/inactive", requirePermission("clients.edit"), async (c) => 
         version = version + 1
       WHERE id = ${id}`;
     await enqueue(tx, user.tenantId, "net.disable", { clientId: id, reason: "inactive" });
+    try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, { clearActiveSession: true }); } catch { /* outbox fallback */ }
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.made_inactive", entity: "client", entityId: id });
   });
   return c.json({ ok: true });
@@ -288,6 +293,7 @@ clientsV2.post("/:id/reactivate", requirePermission("clients.edit"), async (c) =
       UPDATE clients SET is_inactive = false, inactive_at = NULL, status = 'active', version = version + 1
       WHERE id = ${id}`;
     await enqueue(tx, user.tenantId, "net.enable", { clientId: id, reason: "reactivated" });
+    try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek); } catch { /* outbox fallback */ }
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.reactivated", entity: "client", entityId: id });
   });
   return c.json({ ok: true });
@@ -313,6 +319,7 @@ clientsV2.post(
         VALUES (${id}, ${user.tenantId}, ${enc})
         ON CONFLICT (client_id) DO UPDATE SET pppoe_password_enc = EXCLUDED.pppoe_password_enc`;
       await enqueue(tx, user.tenantId, "net.update_password", { clientId: id, pppoeUsername: cl.pppoe_username });
+      try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, { clearActiveSession: true }); } catch { /* outbox fallback */ }
       await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.pppoe_password_changed", entity: "client", entityId: id });
     });
     return c.json({ ok: true });

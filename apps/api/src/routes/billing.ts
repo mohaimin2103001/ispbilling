@@ -5,6 +5,7 @@ import {
   collectPayment,
   collectPaymentV2,
   enqueue,
+  pushClientSecretLive,
   tenantTx,
 } from "@isp/db";
 import { addDays, dhakaToday, takaToPaisa } from "@isp/domain";
@@ -246,8 +247,8 @@ billing.post(
       throw new HTTPException(403, { message: "missing permission billing.discount" });
     }
     try {
-      const result = await tenantTx(c.get("deps").sql, user, (tx) =>
-        collectPaymentV2(tx, {
+      const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        const res = await collectPaymentV2(tx, {
           tenantId: user.tenantId,
           clientId: b.clientId,
           amountPaisa: takaToPaisa(b.amountTaka),
@@ -259,8 +260,12 @@ billing.post(
           discountType: b.discountType ?? "this_month",
           paymentDate: b.paymentDate ?? dhakaToday(),
           idempotencyKey: key,
-        }),
-      );
+        });
+        if (res.reactivated) {
+          try { await pushClientSecretLive(tx, user.tenantId, b.clientId, c.get("deps").kek); } catch { /* outbox fallback */ }
+        }
+        return res;
+      });
       return c.json(result, 201);
     } catch (e) {
       if (e && typeof e === "object" && "code" in e && e.code === "23505") {

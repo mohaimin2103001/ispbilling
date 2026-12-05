@@ -25,6 +25,98 @@ export const mikrotik = new Hono<AppEnv>();
 
 /* ───────── Milestone 1: Live RouterOS API Endpoints ───────── */
 
+mikrotik.patch(
+  "/routers/:id",
+  requirePermission("mikrotik.manage"),
+  zValidator("json", z.object({
+    name: z.string().trim().min(1).max(80).optional(),
+    host: z.string().trim().min(3).max(255).optional(),
+    apiPort: z.number().int().min(1).max(65535).optional(),
+    username: z.string().trim().min(1).max(64).optional(),
+    password: z.string().min(1).max(128).optional(),
+    autoHeal: z.boolean().optional(),
+    useTls: z.boolean().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const routerId = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cur] = await tx`SELECT id FROM routers WHERE id = ${routerId}`;
+      if (!cur) throw new HTTPException(404, { message: "router not found" });
+      let pwEnc: Buffer | null = null;
+      if (b.password) {
+        const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+        pwEnc = encrypt(b.password, dek);
+      }
+      await tx`
+        UPDATE routers SET
+          name = COALESCE(${b.name ?? null}, name),
+          host = COALESCE(${b.host ?? null}, host),
+          api_port = COALESCE(${b.apiPort ?? null}, api_port),
+          username = COALESCE(${b.username ?? null}, username),
+          password_enc = COALESCE(${pwEnc}, password_enc),
+          auto_heal = COALESCE(${b.autoHeal ?? null}, auto_heal),
+          use_tls = COALESCE(${b.useTls ?? null}, use_tls)
+        WHERE id = ${routerId}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "router.updated",
+        entity: "router",
+        entityId: routerId,
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+mikrotik.delete("/routers/:id", requirePermission("mikrotik.manage"), async (c) => {
+  const user = c.get("user");
+  const routerId = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await tx`UPDATE clients SET router_id = NULL WHERE router_id = ${routerId}`;
+    await tx`DELETE FROM routers WHERE id = ${routerId}`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "router.deleted",
+      entity: "router",
+      entityId: routerId,
+    });
+  });
+  return c.json({ ok: true });
+});
+
+mikrotik.post("/routers/:id/sync-mac-live", requirePermission("mikrotik.sync"), async (c) => {
+  const user = c.get("user");
+  const routerId = c.req.param("id");
+  const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const macClients = await tx<{ id: string }[]>`
+      SELECT id FROM clients
+      WHERE deleted_at IS NULL AND is_mac_user = true AND (router_id IS NULL OR router_id = ${routerId})`;
+    let pushed = 0;
+    let failed = 0;
+    for (const cl of macClients) {
+      await tx`UPDATE clients SET router_id = ${routerId} WHERE id = ${cl.id} AND router_id IS NULL`;
+      try {
+        const r = await pushClientSecretLive(tx, user.tenantId, cl.id, c.get("deps").kek);
+        if (r.pushed) pushed++;
+        else failed++;
+      } catch {
+        failed++;
+      }
+    }
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "router.sync_mac_live",
+      entity: "router",
+      entityId: routerId,
+      diff: { pushed, failed },
+    });
+    return { pushed, failed };
+  });
+  return c.json(res);
+});
+
 mikrotik.post("/routers/:id/test-live", requirePermission("mikrotik.view"), async (c) => {
   const user = c.get("user");
   const routerId = c.req.param("id");
