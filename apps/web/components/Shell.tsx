@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError, type Me } from "../lib/api";
 import { t, type DictKey, type Lang } from "../lib/i18n";
-import { BrandMark, BrandWordmark } from "./BrandMark";
+import { BrandMark } from "./BrandMark";
 
 const NAV_ITEMS: { key: DictKey; href: string }[] = [
   { key: "dashboard", href: "/" },
@@ -248,9 +248,18 @@ export function Shell({ children }: { children: ReactNode }) {
 
         <div className="main">
           <header className="topbar">
-            <Link href="/" className="topbar-brand">
-              <BrandMark size={30} />
-              <BrandWordmark />
+            <Link href="/" title="Dashboard" className="topbar-brand">
+              {logoUrl && !logoBroken ? (
+                <img
+                  src={logoUrl}
+                  alt={bizName}
+                  onError={() => setLogoBroken(true)}
+                  className="merchant-corner-logo"
+                />
+              ) : (
+                <BrandMark size={32} />
+              )}
+              <span className="topbar-biz-name">{bizName}</span>
             </Link>
 
             <div className="topbar-search">

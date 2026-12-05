@@ -35,7 +35,7 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 | Merchant Profile & 2FA | Separated Personal (masked NID + private doc, OTP mobile/email change, Division/District/Thana) & Business (logo live preview, support info), TOTP 2FA + backup codes, sessions |
 | Settings (lean 6 pages) | Profile, My Package, Invoice (with VAT %), Payment (Online Gateway + Send Money Numbers), Currency & Language, Vendor-configured Extra Services |
 | Reports (Total Collection) | Single Total Collection report with Cash / Gateway / Pay System summary cards, per-employee/provider/number breakdowns, and CSV export |
-| Brand & Logo UI | Inline SVG AutoNovaQ monogram + signal arc in topbar & login page, SVG+PNG favicons, and separate Merchant ISP logo in profile button/dropdown |
+| Brand & Logo UI | Top-left corner logo block (Merchant ISP logo or AutoNovaQ inline SVG fallback + business name) as a Dashboard backlink, large AutoNovaQ mark on login page, SVG+PNG favicons |
 | Multi-tenancy | Postgres Row-Level Security on every tenant table; cross-tenant attack tests over HTTP |
 
 Web panel (static export, demo's emerald theme): login, dashboard, clients (+new), collect bill, unmatched payments,
