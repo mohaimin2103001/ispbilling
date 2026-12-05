@@ -8,6 +8,11 @@ import { requirePermission } from "../middleware.js";
 /* ───────── Trash ───────── */
 export const trash = new Hono<AppEnv>();
 
+trash.get("/", requirePermission("trash.view"), async (c) => {
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => listTrashedClients(tx));
+  return c.json({ items });
+});
+
 trash.get("/clients", requirePermission("trash.view"), async (c) => {
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => listTrashedClients(tx));
   return c.json({ items });

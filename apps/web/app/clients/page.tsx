@@ -10,13 +10,29 @@ interface ClientRow {
   name: string;
   phone: string;
   pppoeUsername: string;
-  status: "active" | "expired" | "disabled" | "left";
+  status: string;
   duePaisa: string | number;
   expiresOn: string | null;
 }
 
-const PILL: Record<ClientRow["status"], string> = { active: "green", expired: "red", disabled: "amber", left: "gray" };
-const LABEL: Record<ClientRow["status"], string> = { active: "Active", expired: "Expired", disabled: "Disabled", left: "Left" };
+const PILL: Record<string, string> = {
+  active: "green",
+  due: "amber",
+  expired: "red",
+  inactive: "gray",
+  blocked: "red",
+  disabled: "amber",
+  left: "gray",
+};
+const LABEL: Record<string, string> = {
+  active: "Active",
+  due: "Due",
+  expired: "Expired",
+  inactive: "Inactive",
+  blocked: "Blocked",
+  disabled: "Disabled",
+  left: "Left",
+};
 
 export default function ClientsPage() {
   const [q, setQ] = useState("");
@@ -72,7 +88,7 @@ export default function ClientsPage() {
                   <td>{c.name}</td>
                   <td>{c.pppoeUsername}</td>
                   <td>{c.phone}</td>
-                  <td><span className={`pill ${PILL[c.status]}`}>{LABEL[c.status]}</span></td>
+                  <td><span className={`pill ${PILL[c.status] ?? "gray"}`}>{LABEL[c.status] ?? c.status}</span></td>
                   <td>{formatBDT(Number(c.duePaisa))}</td>
                   <td>{c.expiresOn ?? "—"}</td>
                 </tr>
