@@ -125,6 +125,7 @@ export async function ingestPaySystemSms(tx: Tx, input: PaySystemSmsInput) {
       amountPaisa: input.amountPaisa,
       method: input.provider as PaymentMethodV2,
       channel: "pay_system",
+      receivingNumber: input.accountNumber,
       trxId: input.trxId,
       paymentDate: input.paymentDate,
       idempotencyKey: `paysys:${input.provider}:${input.trxId}`,

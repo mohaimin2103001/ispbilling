@@ -13,9 +13,9 @@ interface NavEntry {
 const GROUPS: { titleKey: DictKey; items: NavEntry[] }[] = [
   { titleKey: "overview", items: [{ key: "dashboard", href: "/" }, { key: "clients", href: "/clients/" }, { key: "packages" }] },
   { titleKey: "network", items: [{ key: "mikrotik", href: "/mikrotik/" }, { key: "olt" }, { key: "ipLog" }, { key: "bandwidth" }] },
-  { titleKey: "billing", items: [{ key: "collect", href: "/collect/" }, { key: "unmatchedPayments", href: "/payments/" }, { key: "reports" }, { key: "accounts", href: "/accounts/" }] },
+  { titleKey: "billing", items: [{ key: "collect", href: "/collect/" }, { key: "unmatchedPayments", href: "/payments/" }, { key: "reports", href: "/reports/" }, { key: "accounts", href: "/accounts/" }] },
   { titleKey: "supportComms", items: [{ key: "tickets", href: "/tickets/" }, { key: "sms", href: "/sms/" }] },
-  { titleKey: "manage", items: [{ key: "reseller" }, { key: "employees", href: "/employees/" }, { key: "inventory", href: "/inventory/" }, { key: "hrm" }, { key: "activity", href: "/activity/" }, { key: "trash", href: "/trash/" }, { key: "backup" }, { key: "settings" }] },
+  { titleKey: "manage", items: [{ key: "reseller" }, { key: "employees", href: "/employees/" }, { key: "inventory", href: "/inventory/" }, { key: "hrm" }, { key: "activity", href: "/activity/" }, { key: "trash", href: "/trash/" }, { key: "backup" }, { key: "profile", href: "/profile/" }, { key: "settings", href: "/settings/" }] },
 ];
 
 const TITLE_KEYS: Record<string, DictKey> = {
@@ -32,6 +32,9 @@ const TITLE_KEYS: Record<string, DictKey> = {
   "/employees/": "employees",
   "/activity/": "activity",
   "/trash/": "trash",
+  "/reports/": "reports",
+  "/profile/": "profile",
+  "/settings/": "settings",
 };
 
 interface AppShellCtx {

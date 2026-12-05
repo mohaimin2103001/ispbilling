@@ -32,6 +32,9 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 | Dashboard (1) | Role-scoped summary, user-chosen date range chart, clickable cards (Expired vs Due), MikroTik router selector, SMS balance, bn/en & dark/light toggles, Less-Info quick add, Global Search |
 | MikroTik & Sync (4) | Real RouterOS TCP/TLS binary API client, Connection Test (model/version/uptime or exact error), Selective Package Sync, User Sync + Auto-Heal, Bulk Push, MAC users, Built-in RADIUS NAS/CoA |
 | Branch Isolation (6) | Per-employee branch permissions (`employee_branches`), manual branch entry (`POST /v1/merchant/branches/enter`), no branch switcher on dashboard, Resellers never see Branch |
+| Merchant Profile & 2FA | Separated Personal (masked NID + private doc, OTP mobile/email change, Division/District/Thana) & Business (logo live preview, support info), TOTP 2FA + backup codes, sessions |
+| Settings (lean 6 pages) | Profile, My Package, Invoice (with VAT %), Payment (Online Gateway + Send Money Numbers), Currency & Language, Vendor-configured Extra Services |
+| Reports (Total Collection) | Single Total Collection report with Cash / Gateway / Pay System summary cards, per-employee/provider/number breakdowns, and CSV export |
 | Multi-tenancy | Postgres Row-Level Security on every tenant table; cross-tenant attack tests over HTTP |
 
 Web panel (static export, demo's emerald theme): login, dashboard, clients (+new), collect bill, unmatched payments,

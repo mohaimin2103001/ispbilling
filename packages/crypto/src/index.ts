@@ -144,3 +144,5 @@ export function redact<T>(v: T): T {
   for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = SENSITIVE.test(k) ? "[REDACTED]" : redact(val);
   return out as T;
 }
+
+export * from "./totp.js";

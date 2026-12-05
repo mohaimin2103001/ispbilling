@@ -29,6 +29,7 @@ export interface CollectV2Input {
   amountPaisa: number;
   method: PaymentMethodV2;
   channel?: "manual" | "gateway" | "pay_system" | "webhook";
+  receivingNumber?: string | null;
   collectorId?: string | null;
   trxId?: string | null;
   discountPaisa?: number;
@@ -157,9 +158,9 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
   const newStatus = reactivated ? "active" : client.status === "due" && remainingDuePaisa === 0 ? "active" : client.status;
 
   const [pay] = await tx<{ id: string }[]>`
-    INSERT INTO payments (tenant_id, client_id, amount_paisa, method, channel, trx_id, collector_id, discount_paisa, received_at)
+    INSERT INTO payments (tenant_id, client_id, amount_paisa, method, channel, receiving_number, trx_id, collector_id, discount_paisa, received_at)
     VALUES (${p.tenantId}, ${p.clientId}, ${p.amountPaisa}, ${p.method}, ${p.channel ?? "manual"},
-            ${p.trxId ?? null}, ${p.collectorId ?? null}, ${p.discountPaisa ?? 0}, now())
+            ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId ?? null}, ${p.discountPaisa ?? 0}, now())
     RETURNING id`;
 
   await tx`
