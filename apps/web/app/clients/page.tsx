@@ -1,7 +1,7 @@
 "use client";
 import { formatBDT } from "@isp/domain";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDisplayDate, formatStatusLabel } from "../../lib/format";
@@ -47,6 +47,17 @@ export default function ClientsPage() {
   });
   const [rows, setRows] = useState<ClientRow[]>([]);
   const [err, setErr] = useState<string | null>(null);
+
+  // Less Info modal on Clients page
+  const [lessOpen, setLessOpen] = useState(false);
+  const [lessErr, setLessErr] = useState<string | null>(null);
+  const [lessSaving, setLessSaving] = useState(false);
+  const [lessUser, setLessUser] = useState("");
+  const [lessPass, setLessPass] = useState("");
+  const [lessName, setLessName] = useState("");
+  const [lessPhone, setLessPhone] = useState("");
+  const [lessPkg, setLessPkg] = useState("");
+  const [lessExpire, setLessExpire] = useState("");
 
   // 3-Step Add Wizard state
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -136,6 +147,46 @@ export default function ClientsPage() {
     }, 250);
     return () => clearTimeout(timer);
   }, [pppoeUsername, wizardOpen]);
+
+  const openLessModal = () => {
+    setLessErr(null);
+    setLessOpen(true);
+    if (packages.length === 0) {
+      api<{ items: typeof packages }>("/v1/merchant/packages")
+        .then((r) => {
+          setPackages(r.items);
+          if (r.items[0] && !lessPkg) setLessPkg(r.items[0].id);
+        })
+        .catch(() => {});
+    } else if (packages[0] && !lessPkg) {
+      setLessPkg(packages[0].id);
+    }
+  };
+
+  const submitLessInfo = async (e: FormEvent) => {
+    e.preventDefault();
+    setLessSaving(true);
+    setLessErr(null);
+    try {
+      const res = await api<{ id: string }>("/v1/merchant/clients/less-info", {
+        method: "POST",
+        json: {
+          pppoeUsername: lessUser.trim(),
+          pppoePassword: lessPass,
+          name: lessName.trim(),
+          phone: lessPhone.trim(),
+          packageId: lessPkg,
+          expireDate: lessExpire,
+        },
+      });
+      setLessOpen(false);
+      router.push(`/clients/profile/?id=${res.id}`);
+    } catch (ex) {
+      setLessErr(ex instanceof Error ? ex.message : "Failed");
+    } finally {
+      setLessSaving(false);
+    }
+  };
 
   const openWizard = () => {
     setStep(1);
@@ -247,6 +298,7 @@ export default function ClientsPage() {
 
   return (
     <Shell>
+      <h2 style={{ marginBottom: 12 }}>{t(lang, "clients")}</h2>
       <div className="toolbar">
         <input placeholder={t(lang, "globalSearchPlaceholder")} value={q} onChange={(e) => setQ(e.target.value)} />
         <select value={status} onChange={(e) => setStatus(e.target.value)}>
@@ -260,9 +312,14 @@ export default function ClientsPage() {
           <option value="disabled">Disabled</option>
         </select>
         {canCreate && (
-          <button type="button" className="sc-btn primary" style={{ marginLeft: "auto" }} onClick={openWizard}>
-            {t(lang, "addClientBtn")}
-          </button>
+          <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+            <button type="button" className="sc-btn" onClick={openLessModal}>
+              {t(lang, "addLessInfoBtn")}
+            </button>
+            <button type="button" className="sc-btn primary" onClick={openWizard}>
+              {t(lang, "addCustomerBtn")}
+            </button>
+          </div>
         )}
       </div>
 
@@ -288,6 +345,32 @@ export default function ClientsPage() {
               {rows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Less Info Quick-Add Modal */}
+      {lessOpen && (
+        <div className="modal-backdrop" onClick={() => setLessOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginBottom: 12 }}>{t(lang, "lessInfoTitle")}</h3>
+            {lessErr && <div className="error" style={{ marginBottom: 10 }}>{lessErr}</div>}
+            <form className="form" onSubmit={submitLessInfo}>
+              <label>{t(lang, "pppoeUsername")} ★<input required value={lessUser} onChange={(e) => setLessUser(e.target.value)} /></label>
+              <label>{t(lang, "pppoePassword")} ★<input required type="password" value={lessPass} onChange={(e) => setLessPass(e.target.value)} /></label>
+              <label>{t(lang, "fullName")} ★<input required value={lessName} onChange={(e) => setLessName(e.target.value)} /></label>
+              <label>{t(lang, "phone")} ★<input required value={lessPhone} onChange={(e) => setLessPhone(e.target.value)} placeholder="+88017..." /></label>
+              <label>{t(lang, "packageLabel")} ★
+                <select required value={lessPkg} onChange={(e) => setLessPkg(e.target.value)}>
+                  {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatBDT(p.pricePaisa)})</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "expireDate")} ★<input required type="date" value={lessExpire} onChange={(e) => setLessExpire(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 6 }}>
+                <button type="button" className="sc-btn" onClick={() => setLessOpen(false)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary" disabled={lessSaving}>{lessSaving ? t(lang, "saving") : t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
