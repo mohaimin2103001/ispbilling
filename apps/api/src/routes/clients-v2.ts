@@ -1,7 +1,7 @@
 import { isResellerRole } from "@isp/authz";
 import { encrypt } from "@isp/crypto";
 import { appendActivity, createProRataFirstInvoice, enqueue, pushClientSecretLive, tenantTx } from "@isp/db";
-import { dhakaToday } from "@isp/domain";
+import { dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -19,6 +19,181 @@ const TERMINATE_CAUSE_KEY: Record<string, string> = {
   "Session-Timeout": "billing_or_session_timeout",
   "Admin-Reset": "admin_or_auto_expire_reset",
 };
+
+/**
+ * Check duplicate PPPoE username for Step 1 of the 3-step wizard.
+ */
+clientsV2.get("/check-username", requirePermission("clients.create"), async (c) => {
+  const user = c.get("user");
+  const username = (c.req.query("username") ?? "").trim();
+  if (!username) return c.json({ exists: false });
+
+  const [existing] = await tenantTx(c.get("deps").sql, user, (tx) => tx<{
+    id: string;
+    code: string;
+    name: string;
+    pppoe_username: string;
+  }[]>`
+    SELECT id, code, name, pppoe_username
+    FROM clients
+    WHERE pppoe_username = ${username}
+    LIMIT 1`);
+
+  if (!existing) return c.json({ exists: false });
+  return c.json({
+    exists: true,
+    existingClient: {
+      id: existing.id,
+      code: existing.code,
+      name: existing.name,
+      pppoeUsername: existing.pppoe_username,
+    },
+  });
+});
+
+/**
+ * Full 3-Step Client Add Wizard submission (created atomically on Finish).
+ */
+clientsV2.post(
+  "/full",
+  requirePermission("clients.create"),
+  zValidator("json", z.object({
+    // Step 1 (6 required ★ + optional connectionType / routerId)
+    pppoeUsername: z.string().trim().min(2).max(64),
+    pppoePassword: z.string().min(4).max(128),
+    name: z.string().trim().min(1).max(120),
+    phone: z.string().trim().min(10).max(20),
+    packageId: z.string().uuid(),
+    expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    connectionType: z.enum(["pppoe", "mac"]).default("pppoe"),
+    macAddress: z.string().max(32).nullable().optional(),
+    routerId: z.string().uuid().nullable().optional(),
+    // Step 2 (all optional)
+    popId: z.string().uuid().nullable().optional(),
+    zoneId: z.string().uuid().nullable().optional(),
+    areaId: z.string().uuid().nullable().optional(),
+    subArea: z.string().max(120).nullable().optional(),
+    address: z.string().max(300).nullable().optional(),
+    nidNumber: z.string().max(24).nullable().optional(),
+    photoDataUrl: z.string().max(2_000_000).nullable().optional(),
+    nidDocBase64: z.string().max(4_000_000).nullable().optional(),
+    email: z.string().max(120).nullable().optional(),
+    altPhone: z.string().max(20).nullable().optional(),
+    googleMapsLink: z.string().max(300).nullable().optional(),
+    // Step 3 (all optional)
+    billDay: z.number().int().min(1).max(31).optional(),
+    permanentDiscountTaka: z.number().nonnegative().default(0),
+    clientType: z.enum(["regular", "vip", "free"]).default("regular"),
+    resellerId: z.string().uuid().nullable().optional(),
+    onuVendor: z.string().max(64).nullable().optional(),
+    onuMac: z.string().max(32).nullable().optional(),
+    fiberMetersUsed: z.number().int().nonnegative().nullable().optional(),
+    notes: z.string().max(500).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const branchId = getBranchScope(user);
+    const resellerId = isResellerRole(user.role) ? user.userId : (b.resellerId ?? null);
+    const billDay = b.billDay ?? Number(b.expireDate.slice(8, 10));
+
+    let lat: number | null = null;
+    let lng: number | null = null;
+    if (b.googleMapsLink) {
+      const m = b.googleMapsLink.match(/(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/);
+      if (m) {
+        lat = Number(m[1]);
+        lng = Number(m[2]);
+      }
+    }
+
+    const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [dup] = await tx<{ id: string; code: string; name: string }[]>`
+        SELECT id, code, name FROM clients WHERE pppoe_username = ${b.pppoeUsername} LIMIT 1`;
+      if (dup) {
+        throw new HTTPException(409, { message: `pppoeUsername already belongs to ${dup.name} (${dup.code})` });
+      }
+
+      const [pkg] = await tx<{ id: string; mikrotik_profile: string }[]>`
+        SELECT id, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
+      if (!pkg) throw new HTTPException(400, { message: "package not found" });
+
+      const [cnt] = await tx<{ value: string }[]>`
+        INSERT INTO counters (tenant_id, name, value) VALUES (${user.tenantId}, 'client_code', 1)
+        ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
+      const code = `C-${String(Number(cnt!.value)).padStart(5, "0")}`;
+
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+      const nidEnc = b.nidNumber ? encrypt(b.nidNumber, dek) : null;
+      const nidLast4 = b.nidNumber ? b.nidNumber.slice(-4) : null;
+      const nidDocEnc = b.nidDocBase64 ? encrypt(b.nidDocBase64, dek) : null;
+
+      const [cl] = await tx<{ id: string }[]>`
+        INSERT INTO clients (
+          tenant_id, branch_id, reseller_id, router_id, pop_id, zone_id, area_id, sub_area,
+          code, name, phone, alt_phone, email, address, pppoe_username,
+          package_id, bill_day, expires_on, client_type, billing_system, creation_mode,
+          is_mac_user, mac_address, discount_paisa, latitude, longitude,
+          nid_enc, nid_last4, photo_data_url, nid_doc_enc, onu_vendor, onu_mac, fiber_meters_used, notes
+        )
+        VALUES (
+          ${user.tenantId}, ${branchId}, ${resellerId}, ${b.routerId ?? null}, ${b.popId ?? null},
+          ${b.zoneId ?? null}, ${b.areaId ?? null}, ${b.subArea ?? null},
+          ${code}, ${b.name}, ${b.phone}, ${b.altPhone ?? null}, ${b.email ?? null}, ${b.address ?? null},
+          ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate},
+          ${b.clientType}, 'fixed_date', 'full',
+          ${b.connectionType === "mac"}, ${b.macAddress ?? null}, ${takaToPaisa(b.permanentDiscountTaka)},
+          ${lat}, ${lng}, ${nidEnc}, ${nidLast4}, ${b.photoDataUrl ?? null}, ${nidDocEnc},
+          ${b.onuVendor ?? null}, ${b.onuMac ?? null}, ${b.fiberMetersUsed ?? null}, ${b.notes ?? null}
+        )
+        RETURNING id`;
+
+      const enc = encrypt(b.pppoePassword, dek);
+      await tx`
+        INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+        VALUES (${cl!.id}, ${user.tenantId}, ${enc})`;
+
+      // Optional fiber deduction from Inventory if a Fiber item type exists
+      if (b.fiberMetersUsed && b.fiberMetersUsed > 0) {
+        const [fiberType] = await tx<{ id: string }[]>`
+          SELECT id FROM item_types WHERE name ILIKE '%fiber%' LIMIT 1`;
+        if (fiberType) {
+          await tx`
+            INSERT INTO stock_ledger (tenant_id, item_type_id, delta, reason, client_id, actor_id)
+            VALUES (${user.tenantId}, ${fiberType.id}, ${-b.fiberMetersUsed}, 'client_install', ${cl!.id}, ${user.userId})`;
+        }
+      }
+
+      await enqueue(tx, user.tenantId, "net.provision_secret", {
+        clientId: cl!.id,
+        pppoeUsername: b.pppoeUsername,
+        profile: pkg.mikrotik_profile,
+      });
+
+      let livePushed = false;
+      if (b.routerId) {
+        try {
+          const res = await pushClientSecretLive(tx, user.tenantId, cl!.id, c.get("deps").kek);
+          livePushed = res.pushed;
+        } catch {
+          // Router unreachable; outbox job already queued
+        }
+      }
+
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.created_full",
+        entity: "client",
+        entityId: cl!.id,
+        diff: { pppoeUsername: b.pppoeUsername, clientType: b.clientType, livePushed },
+      });
+
+      return { id: cl!.id, code, livePushed };
+    });
+
+    return c.json(created, 201);
+  },
+);
 
 /**
  * Module 3: Add Customer (Less Info) — only 6 required fields:

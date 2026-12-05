@@ -215,6 +215,21 @@ network.post(
   },
 );
 
+network.get("/hierarchy/options", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  const branchScope = getBranchScope(user);
+  const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const pops = await tx`
+      SELECT id, name FROM pops
+      WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
+      ORDER BY name`;
+    const zones = await tx`SELECT id, pop_id AS "popId", name FROM zones ORDER BY name`;
+    const areas = await tx`SELECT id, pop_id AS "popId", zone_id AS "zoneId", name FROM areas ORDER BY name`;
+    return { pops, zones, areas };
+  });
+  return c.json(data);
+});
+
 network.get("/hierarchy/accounting", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);

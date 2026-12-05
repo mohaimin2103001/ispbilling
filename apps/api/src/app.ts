@@ -44,8 +44,8 @@ export function createApp(deps: Deps) {
 
   const merchant = new Hono<AppEnv>();
   merchant.use("*", requireAuth);
-  merchant.route("/clients", clients);
   merchant.route("/clients", clientsV2);
+  merchant.route("/clients", clients);
   merchant.route("/packages", packages);
   merchant.route("/billing", billing);
   merchant.route("/billing", clearedBilling);

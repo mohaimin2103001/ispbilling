@@ -36,6 +36,7 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 | Settings (lean 6 pages) | Profile, My Package, Invoice (with VAT %), Payment (Online Gateway + Send Money Numbers), Currency & Language, Vendor-configured Extra Services |
 | Reports (Total Collection) | Single Total Collection report with Cash / Gateway / Pay System summary cards, per-employee/provider/number breakdowns, and CSV export |
 | Brand & Logo UI | Top-left corner logo block (Merchant ISP logo or AutoNovaQ inline SVG fallback + business name) as a Dashboard backlink, large AutoNovaQ mark on login page, SVG+PNG favicons |
+| Client Add Wizard | Clients page 3-step Add Wizard (User Add with duplicate PPPoE check, User Details, Remaining Details) + Client Profile completeness view; top-bar `+` stays Less Info |
 | Multi-tenancy | Postgres Row-Level Security on every tenant table; cross-tenant attack tests over HTTP |
 
 Web panel (static export, demo's emerald theme): login, dashboard, clients (+new), collect bill, unmatched payments,
