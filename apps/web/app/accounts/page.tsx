@@ -12,6 +12,8 @@ export default function AccountsPage() {
   const summary = useApi<{ incomePaisa: number; expensePaisa: number; netPaisa: number }>(`/v1/merchant/accounts/summary?month=${month}`);
   const exp = useApi<{ totalPaisa: number; byCategory: { category: string; totalPaisa: number }[] }>(`/v1/merchant/accounts/expenses?month=${month}`);
   const cats = useApi<{ items: { id: string; name: string }[] }>("/v1/merchant/accounts/categories");
+  const cashBalances = useApi<{ items: { employeeId: string; fullName: string; givenPaisa: number; collectedPaisa: number; expensePaisa: number; depositedPaisa: number; inHandPaisa: number }[] }>("/v1/merchant/accounts/cash-balances");
+  const deposits = useApi<{ items: { id: string; fullName: string; amountPaisa: number; method: string; status: string; createdAt: string }[] }>("/v1/merchant/accounts/deposits");
   const [msg, setMsg] = useState<string | null>(null);
 
   async function add(e: FormEvent<HTMLFormElement>) {
@@ -55,7 +57,7 @@ export default function AccountsPage() {
         <button className="sc-btn primary" type="submit">সংরক্ষণ</button>
       </form>
       {msg && <div className="error" style={{ marginBottom: 12 }}>{msg}</div>}
-      <div className="table-wrap">
+      <div className="table-wrap" style={{ marginBottom: 16 }}>
         <table>
           <thead><tr><th>খাত</th><th>মোট</th></tr></thead>
           <tbody>
@@ -63,6 +65,58 @@ export default function AccountsPage() {
             {exp.data && exp.data.byCategory.length === 0 && <tr><td colSpan={2} style={{ color: "var(--muted)" }}>এই মাসে কোনো খরচ নেই</td></tr>}
           </tbody>
         </table>
+      </div>
+
+      <div className="card" style={{ marginBottom: 16 }}>
+        <h3>Employee Cash Balance</h3>
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Full Name</th><th>Given by Merchant</th><th>Collected / Recharge</th><th>Expense</th><th>Deposited</th><th>In Hand</th></tr></thead>
+            <tbody>
+              {(cashBalances.data?.items ?? []).map((cb) => (
+                <tr key={cb.employeeId}>
+                  <td>{cb.fullName}</td>
+                  <td>{formatBDT(cb.givenPaisa)}</td>
+                  <td>{formatBDT(cb.collectedPaisa)}</td>
+                  <td>{formatBDT(cb.expensePaisa)}</td>
+                  <td>{formatBDT(cb.depositedPaisa)}</td>
+                  <td><strong>{formatBDT(cb.inHandPaisa)}</strong></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 8 }}>Check: Given + Collected - Expense - Deposited = In Hand</div>
+      </div>
+
+      <div className="card">
+        <h3>Deposit Requests</h3>
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Full Name</th><th>Amount</th><th>Method</th><th>Time</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>
+              {(deposits.data?.items ?? []).map((d) => (
+                <tr key={d.id}>
+                  <td>{d.fullName}</td>
+                  <td>{formatBDT(Number(d.amountPaisa))}</td>
+                  <td>{d.method}</td>
+                  <td>{new Date(d.createdAt).toLocaleTimeString()}</td>
+                  <td><span className={`pill ${d.status === "approved" ? "green" : d.status === "rejected" ? "red" : "amber"}`}>{d.status}</span></td>
+                  <td>
+                    {d.status === "pending" && (
+                      <button type="button" className="sc-btn primary" onClick={async () => {
+                        await api(`/v1/merchant/accounts/deposits/${d.id}/resolve`, { method: "POST", json: { decision: "approve" } });
+                        deposits.reload();
+                        cashBalances.reload();
+                      }}>Approve</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {deposits.data && deposits.data.items.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>No deposit requests.</td></tr>}
+            </tbody>
+          </table>
+        </div>
       </div>
     </Shell>
   );

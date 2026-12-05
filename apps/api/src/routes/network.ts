@@ -42,10 +42,16 @@ network.get("/branches/accessible", async (c) => {
 
   const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
     if (user.role === "merchant") {
-      return tx`SELECT id, name FROM branches ORDER BY name`;
+      return tx`
+        SELECT b.id, b.name, COUNT(cl.id)::int AS "clientCount"
+        FROM branches b
+        LEFT JOIN clients cl ON cl.branch_id = b.id AND cl.deleted_at IS NULL AND cl.is_inactive = false
+        GROUP BY b.id, b.name
+        ORDER BY b.name`;
     }
     return tx`
-      SELECT DISTINCT b.id, b.name
+      SELECT DISTINCT b.id, b.name,
+             (SELECT COUNT(*)::int FROM clients cl WHERE cl.branch_id = b.id AND cl.deleted_at IS NULL AND cl.is_inactive = false) AS "clientCount"
       FROM branches b
       LEFT JOIN employee_branches eb ON eb.branch_id = b.id AND eb.user_id = ${user.userId}
       LEFT JOIN users u ON u.id = ${user.userId}
@@ -69,7 +75,7 @@ network.post(
     if (!token) throw new HTTPException(401, { message: "unauthenticated" });
 
     await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [branch] = await tx<{ id: string }[]>`SELECT id FROM branches WHERE id = ${branchId}`;
+      const [branch] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM branches WHERE id = ${branchId}`;
       if (!branch) throw new HTTPException(404, { message: "branch not found" });
 
       if (user.role !== "merchant") {
@@ -85,6 +91,16 @@ network.post(
       await tx`
         UPDATE sessions SET current_branch_id = ${branchId}
         WHERE token_hash = ${sha256Hex(token)}`;
+      await tx`
+        UPDATE users SET branch_id = ${branchId}
+        WHERE id = ${user.userId}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "branch.switched",
+        entity: "branch",
+        entityId: branchId,
+        diff: { fromBranchId: user.branchId, toBranchId: branchId, toBranchName: branch.name },
+      });
     });
 
     return c.json({ ok: true, branchId });

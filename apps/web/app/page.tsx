@@ -183,36 +183,6 @@ export default function DashboardPage() {
 
   return (
     <Shell>
-      {/* Top shortcut bar: Add User (Less Info), Support Ticket, SMS Balance, Global Search */}
-      <div className="dash-bar">
-        <button type="button" className="sc-btn primary" onClick={openAddModal}>+ {t(lang, "addUser")}</button>
-        <Link className="sc-btn" href="/tickets/">{t(lang, "supportTicket")}</Link>
-        <Link className="sms-pill" href="/sms/">
-          {t(lang, "smsBalance")}: {d ? formatBDT(d.smsBalancePaisa) : "—"}
-        </Link>
-        {me?.role === "merchant" && (
-          <div style={{ marginLeft: "auto", minWidth: 260, flex: "1 1 260px", maxWidth: 400, position: "relative" }}>
-            <input
-              style={{ width: "100%", padding: "8px 14px", borderRadius: 11, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }}
-              placeholder={t(lang, "globalSearchPlaceholder")}
-              value={searchQ}
-              onChange={(e) => setSearchQ(e.target.value)}
-            />
-            {searchHits.length > 0 && (
-              <div className="card" style={{ position: "absolute", top: 44, left: 0, right: 0, zIndex: 40, padding: 8 }}>
-                <div style={{ fontSize: 12, color: "var(--muted)", padding: "4px 8px" }}>{t(lang, "searchResults")}</div>
-                {searchHits.map((h) => (
-                  <div key={h.id} style={{ padding: "6px 8px", borderTop: "1px solid var(--line)", display: "flex", justifyContent: "space-between", fontSize: 13.5 }}>
-                    <span>{h.name} ({h.pppoeUsername})</span>
-                    {h.branchName && <span className="pill gray">{h.branchName}</span>}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
       {err && <div className="error">{t(lang, "loadError")}: {err}</div>}
 
       {d && (

@@ -17,8 +17,10 @@ import { employees } from "./routes/employees.js";
 import { accounts, inventory, sms } from "./routes/ops2.js";
 import { packages } from "./routes/packages.js";
 import { payments } from "./routes/payments.js";
+import { platformOps } from "./routes/platform-ops.js";
 import { profileSettings } from "./routes/profile-settings.js";
 import { reports } from "./routes/reports.js";
+import { resellers } from "./routes/resellers.js";
 import { tickets } from "./routes/tickets.js";
 
 export function createApp(deps: Deps) {
@@ -59,6 +61,8 @@ export function createApp(deps: Deps) {
   merchant.route("/sms", sms);
   merchant.route("/", profileSettings);
   merchant.route("/reports", reports);
+  merchant.route("/resellers", resellers);
+  merchant.route("/", platformOps);
   app.route("/v1/merchant", merchant);
 
   // Machine-to-machine, authenticated by HMAC signature instead of a session.
