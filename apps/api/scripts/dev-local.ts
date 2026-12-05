@@ -2,7 +2,7 @@ import { serve } from "@hono/node-server";
 import { generateKey } from "@isp/crypto";
 import { seedDemoMerchant } from "@isp/db";
 import { startTestDb } from "../../../packages/db/test/harness.js";
-import { createApp } from "./app.js";
+import { createApp } from "../src/app.js";
 
 const kek = generateKey();
 console.log("Starting embedded PostgreSQL & applying migrations...");
