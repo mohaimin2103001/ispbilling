@@ -1,3 +1,4 @@
+import { isResellerRole } from "@isp/authz";
 import { newSessionToken, sha256Hex, verifyPassword } from "@isp/crypto";
 import { tenantTx } from "@isp/db";
 import { zValidator } from "@hono/zod-validator";
@@ -50,10 +51,40 @@ auth.post(
   },
 );
 
-auth.get("/me", requireAuth, (c) => {
+auth.get("/me", requireAuth, async (c) => {
   const u = c.get("user");
-  return c.json({ id: u.userId, tenantId: u.tenantId, name: u.name, role: u.role, permissions: [...u.permissions] });
+  const [prefs] = await tenantTx(c.get("deps").sql, u, (tx) => tx<{ lang: string; theme: string }[]>`
+    SELECT lang, theme FROM users WHERE id = ${u.userId}`);
+  return c.json({
+    id: u.userId,
+    tenantId: u.tenantId,
+    ...(isResellerRole(u.role) ? {} : { branchId: u.branchId }),
+    name: u.name,
+    role: u.role,
+    lang: prefs?.lang ?? "bn",
+    theme: prefs?.theme ?? "dark",
+    permissions: [...u.permissions],
+  });
 });
+
+auth.patch(
+  "/preferences",
+  requireAuth,
+  zValidator("json", z.object({
+    lang: z.enum(["bn", "en"]).optional(),
+    theme: z.enum(["dark", "light"]).optional(),
+  })),
+  async (c) => {
+    const u = c.get("user");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, u, (tx) => tx`
+      UPDATE users
+      SET lang = COALESCE(${b.lang ?? null}, lang),
+          theme = COALESCE(${b.theme ?? null}, theme)
+      WHERE id = ${u.userId}`);
+    return c.json({ ok: true });
+  },
+);
 
 auth.post("/logout", requireAuth, async (c) => {
   const { sql } = c.get("deps");

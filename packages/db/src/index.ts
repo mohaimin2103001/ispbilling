@@ -3,6 +3,8 @@ export * from "./ledger.js";
 export * from "./billing-run.js";
 export * from "./billing-v2.js";
 export * from "./network.js";
+export * from "./routeros-api.js";
+export * from "./mikrotik-service.js";
 export * from "./pay-system.js";
 export * from "./transfers.js";
 export * from "./tickets.js";

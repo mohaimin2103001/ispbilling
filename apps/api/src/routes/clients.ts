@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { requirePermission } from "../middleware.js";
+import { getBranchScope, requirePermission } from "../middleware.js";
 
 export const clients = new Hono<AppEnv>();
 
@@ -18,23 +18,29 @@ const COLUMNS = `id, code, name, phone, address, pppoe_username AS "pppoeUsernam
 
 clients.get("/", requirePermission("clients.view"), zValidator("query", z.object({
   q: z.string().trim().max(100).optional(),
-  status: z.enum(["active", "expired", "disabled", "left"]).optional(),
+  status: z.enum(["active", "expired", "due", "inactive", "blocked", "disabled", "left", "online", "offline"]).optional(),
   due: z.coerce.boolean().optional(),
 })), async (c) => {
   const user = c.get("user");
   const { q, status, due } = c.req.valid("query");
   const policy = clientQueryPolicy({ granted: user.permissions, entitlements: new Set() }, q);
   if (!policy.allowed) throw new HTTPException(403, { message: policy.reason });
+  const branchScope = getBranchScope(user);
 
   const rows = await tenantTx(c.get("deps").sql, user, (tx) =>
     tx.unsafe(
       `SELECT ${COLUMNS} FROM clients
        WHERE deleted_at IS NULL
          AND ($1::text IS NULL OR name ILIKE '%'||$1||'%' OR pppoe_username::text ILIKE '%'||$1||'%' OR phone LIKE '%'||$1||'%' OR address ILIKE '%'||$1||'%')
-         AND ($2::text IS NULL OR status = $2)
+         AND ($2::text IS NULL
+              OR ($2 = 'due' AND status IN ('active', 'due') AND due_paisa > 0 AND client_type <> 'free')
+              OR ($2 = 'online' AND is_online = true)
+              OR ($2 = 'offline' AND is_online = false AND is_inactive = false)
+              OR ($2 NOT IN ('due', 'online', 'offline') AND status = $2))
          AND (NOT $3::boolean OR due_paisa > 0)
+         AND ($5::uuid IS NULL OR branch_id = $5)
        ORDER BY created_at DESC LIMIT $4`,
-      [q ?? null, status ?? null, due ?? false, policy.limit],
+      [q ?? null, status ?? null, due ?? false, policy.limit, branchScope],
     ),
   );
   return c.json({ items: rows, mode: policy.mode });

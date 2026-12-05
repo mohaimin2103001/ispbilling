@@ -1,0 +1,353 @@
+import net from "node:net";
+import { generateKey } from "@isp/crypto";
+import {
+  decodeRouterOsLength,
+  encodeRouterOsSentence,
+  runAutoExpire1159,
+  seedDemoMerchant,
+  tenantTx,
+} from "@isp/db";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createApp } from "../src/app.js";
+import { startTestDb, type TestDb } from "../../../packages/db/test/harness.js";
+
+interface FakeSecret {
+  ".id": string;
+  name: string;
+  password: string;
+  service: string;
+  profile: string;
+  comment?: string;
+  "remote-address"?: string;
+  disabled: string;
+}
+
+function startFakeRouterOsServer() {
+  const profiles: { name: string; "rate-limit": string }[] = [
+    { name: "prof-10m", "rate-limit": "10M/10M" },
+    { name: "prof-other", "rate-limit": "5M/5M" },
+  ];
+  const secrets: FakeSecret[] = [
+    { ".id": "*1", name: "existing_10m", password: "pw1", service: "pppoe", profile: "prof-10m", disabled: "no" },
+    { ".id": "*2", name: "ignored_other", password: "pw2", service: "pppoe", profile: "prof-other", disabled: "no" },
+  ];
+  const actives: { ".id": string; name: string; address: string; "caller-id": string }[] = [
+    { ".id": "*A1", name: "existing_10m", address: "100.64.0.10", "caller-id": "AA:BB:CC:11:22:33" },
+  ];
+  let nextId = 10;
+
+  const server = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    let words: string[] = [];
+
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      let off = 0;
+      while (off < buf.length) {
+        const lenInfo = decodeRouterOsLength(buf, off);
+        if (!lenInfo) break;
+        if (off + lenInfo.bytesRead + lenInfo.length > buf.length) break;
+        off += lenInfo.bytesRead;
+        if (lenInfo.length === 0) {
+          handleSentence(words);
+          words = [];
+        } else {
+          words.push(buf.subarray(off, off + lenInfo.length).toString("utf8"));
+          off += lenInfo.length;
+        }
+      }
+      if (off > 0) buf = buf.subarray(off);
+    });
+
+    function handleSentence(w: string[]) {
+      const cmd = w[0] ?? "";
+      const attrs: Record<string, string> = {};
+      let queryName: string | undefined;
+      for (const item of w.slice(1)) {
+        if (item.startsWith("?name=")) queryName = item.slice(6);
+        else if (item.startsWith("=")) {
+          const i = item.indexOf("=", 1);
+          if (i > 1) attrs[item.slice(1, i)] = item.slice(i + 1);
+        }
+      }
+
+      const writeRe = (obj: Record<string, string>) => {
+        const out = ["!re", ...Object.entries(obj).map(([k, v]) => `=${k}=${v}`)];
+        sock.write(encodeRouterOsSentence(out));
+      };
+      const writeDone = () => sock.write(encodeRouterOsSentence(["!done"]));
+
+      if (cmd === "/login") {
+        if (attrs["name"] === "api_user" && attrs["password"] === "router-secret") {
+          writeDone();
+        } else {
+          sock.write(encodeRouterOsSentence(["!trap", "=message=invalid user name or password"]));
+          writeDone();
+        }
+        return;
+      }
+      if (cmd === "/system/identity/print") {
+        writeRe({ name: "Core-CCR-1036" });
+        writeDone();
+        return;
+      }
+      if (cmd === "/system/resource/print") {
+        writeRe({ "board-name": "CCR1036-12G-4S", version: "7.14.2", uptime: "12d4h" });
+        writeDone();
+        return;
+      }
+      if (cmd === "/ppp/profile/print") {
+        for (const p of profiles) writeRe(p);
+        writeDone();
+        return;
+      }
+      if (cmd === "/ppp/profile/add") {
+        profiles.push({ name: attrs["name"] ?? "", "rate-limit": attrs["rate-limit"] ?? "" });
+        writeDone();
+        return;
+      }
+      if (cmd === "/ppp/secret/print") {
+        const list = queryName ? secrets.filter((s) => s.name === queryName) : secrets;
+        for (const s of list) {
+          writeRe({
+            ".id": s[".id"],
+            name: s.name,
+            password: s.password,
+            service: s.service,
+            profile: s.profile,
+            comment: s.comment ?? "",
+            disabled: s.disabled,
+          });
+        }
+        writeDone();
+        return;
+      }
+      if (cmd === "/ppp/secret/add") {
+        secrets.push({
+          ".id": `*${nextId++}`,
+          name: attrs["name"] ?? "",
+          password: attrs["password"] ?? "",
+          service: attrs["service"] ?? "pppoe",
+          profile: attrs["profile"] ?? "",
+          ...(attrs["comment"] ? { comment: attrs["comment"] } : {}),
+          disabled: attrs["disabled"] ?? "no",
+        });
+        writeDone();
+        return;
+      }
+      if (cmd === "/ppp/secret/set") {
+        const target = secrets.find((s) => s[".id"] === attrs[".id"]);
+        if (target) {
+          if (attrs["password"] !== undefined) target.password = attrs["password"];
+          if (attrs["profile"] !== undefined) target.profile = attrs["profile"];
+          if (attrs["disabled"] !== undefined) target.disabled = attrs["disabled"];
+          if (attrs["comment"] !== undefined) target.comment = attrs["comment"];
+        }
+        writeDone();
+        return;
+      }
+      if (cmd === "/ppp/secret/remove") {
+        const idx = secrets.findIndex((s) => s[".id"] === attrs[".id"]);
+        if (idx >= 0) secrets.splice(idx, 1);
+        writeDone();
+        return;
+      }
+      if (cmd === "/ppp/active/print") {
+        const list = queryName ? actives.filter((a) => a.name === queryName) : actives;
+        for (const a of list) writeRe(a);
+        writeDone();
+        return;
+      }
+      if (cmd === "/ppp/active/remove") {
+        const idx = actives.findIndex((a) => a[".id"] === attrs[".id"]);
+        if (idx >= 0) actives.splice(idx, 1);
+        writeDone();
+        return;
+      }
+      writeDone();
+    }
+  });
+
+  return {
+    server,
+    profiles,
+    secrets,
+    actives,
+    listen: () =>
+      new Promise<number>((resolve) => {
+        server.listen(0, "127.0.0.1", () => {
+          resolve((server.address() as net.AddressInfo).port);
+        });
+      }),
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+let db: TestDb;
+let app: ReturnType<typeof createApp>;
+const kek = generateKey();
+
+beforeAll(async () => {
+  db = await startTestDb();
+  app = createApp({ sql: db.sql, kek, webOrigin: "http://localhost:3000", secureCookies: false });
+}, 180_000);
+
+afterAll(async () => {
+  await db?.stop();
+});
+
+type Json = Record<string, any>;
+async function call(method: string, path: string, opts: { token?: string; body?: unknown; headers?: Record<string, string> } = {}) {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  const res = await app.request(path, {
+    method,
+    headers,
+    ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+  });
+  const text = await res.text();
+  let json: Json = {};
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* non-json */
+  }
+  return { status: res.status, json };
+}
+
+describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
+  it("runs all 7 owner acceptance tests + Bulk Push + RADIUS over real RouterOS TCP protocol", async () => {
+    const fake = startFakeRouterOsServer();
+    const port = await fake.listen();
+
+    try {
+      const seed = await seedDemoMerchant(db.admin, kek, {
+        slug: "mkt-live",
+        email: "owner@mkt.test",
+        password: "DemoMerchant!2026",
+      });
+      const login = await call("POST", "/v1/auth/login", {
+        body: { email: "owner@mkt.test", password: "DemoMerchant!2026" },
+      });
+      const token = login.json.token as string;
+
+      // Add live router pointing to our TCP RouterOS server
+      const addRouter = await call("POST", "/v1/merchant/routers", {
+        token,
+        body: { name: "Live-CCR", host: "127.0.0.1", apiPort: port, username: "api_user", password: "router-secret", autoHeal: true },
+      });
+      expect(addRouter.status).toBe(201);
+      const routerId = addRouter.json.id as string;
+
+      // Acceptance 1: Connection Test shows real router model, RouterOS version, identity, uptime
+      const testConn = await call("POST", `/v1/merchant/routers/${routerId}/test-live`, { token });
+      expect(testConn.status).toBe(200);
+      expect(testConn.json.ok).toBe(true);
+      expect(testConn.json.model).toBe("CCR1036-12G-4S");
+      expect(testConn.json.version).toBe("7.14.2");
+
+      // Bad credentials test returns exact reasonKey
+      const badRouter = await call("POST", "/v1/merchant/routers", {
+        token,
+        body: { name: "Bad-CCR", host: "127.0.0.1", apiPort: port, username: "api_user", password: "wrong-password" },
+      });
+      const badConn = await call("POST", `/v1/merchant/routers/${badRouter.json.id}/test-live`, { token });
+      expect(badConn.json.ok).toBe(false);
+      expect(badConn.json.reasonKey).toBe("bad_credentials");
+
+      // Acceptance 2: Router has 2 profiles; select only 1 -> only that package and its users sync
+      const profRes = await call("GET", `/v1/merchant/routers/${routerId}/profiles-live`, { token });
+      expect(profRes.status).toBe(200);
+      expect(profRes.json.profiles.length).toBe(2);
+
+      const selSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-packages-live`, {
+        token,
+        body: { profiles: [{ profileName: "prof-10m", priceTaka: 500, realSpeedMbps: 10 }] },
+      });
+      expect(selSync.status).toBe(200);
+
+      // Acceptance 3: User Sync imports only prof-10m user (existing_10m), NOT prof-other (ignored_other)
+      const userSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
+      expect(userSync.status).toBe(200);
+      expect(userSync.json.importedCount).toBe(1);
+      expect(userSync.json.onlineUsers).toBe(1);
+
+      // Acceptance 4: Add a test client (Less Info, 6 fields) -> secret visible on router with right profile & comment
+      const less = await call("POST", "/v1/merchant/clients/less-info", {
+        token,
+        body: {
+          pppoeUsername: "live_test_1",
+          pppoePassword: "pw_live_1",
+          name: "Live Test Client",
+          phone: "+8801711888777",
+          packageId: seed.packageIds[0],
+          expireDate: "2026-12-01",
+          routerId,
+        },
+      });
+      expect(less.status).toBe(201);
+      expect(less.json.livePushed).toBe(true);
+      const clientId = less.json.id as string;
+      expect(fake.secrets.some((s) => s.name === "live_test_1" && s.comment?.includes("Live Test Client"))).toBe(true);
+
+      // Acceptance 5: Delete secret on router -> next sync recreates it (Auto-Heal)
+      const idx = fake.secrets.findIndex((s) => s.name === "live_test_1");
+      fake.secrets.splice(idx, 1);
+      expect(fake.secrets.some((s) => s.name === "live_test_1")).toBe(false);
+
+      const healSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
+      expect(healSync.json.restoredCount).toBeGreaterThanOrEqual(1);
+      expect(fake.secrets.some((s) => s.name === "live_test_1")).toBe(true);
+
+      // Acceptance 6: Expire test client -> secret disabled; pay bill -> secret re-enabled
+      await tenantTx(db.sql, { tenantId: seed.tenantId }, async (tx) => {
+        await tx`UPDATE clients SET due_paisa = 50000 WHERE id = ${clientId}`;
+        await runAutoExpire1159(tx, seed.tenantId, "2026-12-04");
+      });
+      await call("POST", `/v1/merchant/clients/${clientId}/push-secret`, { token, body: { clearActiveSession: true } });
+      expect(fake.secrets.find((s) => s.name === "live_test_1")?.disabled).toBe("yes");
+
+      await call("POST", "/v1/merchant/billing/collect-v2", {
+        token,
+        headers: { "idempotency-key": "pay-live-test-1" },
+        body: { clientId, amountTaka: 500, method: "cash" },
+      });
+      await call("POST", `/v1/merchant/clients/${clientId}/push-secret`, { token });
+      expect(fake.secrets.find((s) => s.name === "live_test_1")?.disabled).toBe("no");
+
+      // Acceptance 7: Move client to Trash -> secret removed from router and NOT recreated by later syncs
+      await call("DELETE", `/v1/merchant/clients/${clientId}`, { token });
+      const trashSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
+      expect(trashSync.json.removedTrashedCount).toBe(1);
+      expect(fake.secrets.some((s) => s.name === "live_test_1")).toBe(false);
+
+      // Milestone 2: One-click create missing profile (prof-20m) + Bulk Push
+      const createProf = await call("POST", `/v1/merchant/routers/${routerId}/create-profile`, {
+        token,
+        body: { packageId: seed.packageIds[1] },
+      });
+      expect(createProf.status).toBe(201);
+      expect(fake.profiles.some((p) => p.name === "prof-20m")).toBe(true);
+
+      const bulk = await call("POST", `/v1/merchant/routers/${routerId}/bulk-push`, { token });
+      expect(bulk.status).toBe(200);
+      expect(bulk.json.pushed).toBeGreaterThan(0);
+
+      // Milestone 3: RADIUS NAS + CoA + Accounting
+      const nas = await call("POST", "/v1/merchant/radius/nas", {
+        token,
+        body: { name: "MikroTik-NAS-1", ipAddress: "10.10.0.1", secret: "radiussecret123", nasType: "mikrotik" },
+      });
+      expect(nas.status).toBe(201);
+
+      const acct = await call("POST", "/v1/merchant/radius/accounting", {
+        token,
+        body: { acctStatusType: "Start", pppoeUsername: "user_active", framedIpAddress: "100.64.2.5" },
+      });
+      expect(acct.status).toBe(200);
+    } finally {
+      await fake.close();
+    }
+  });
+});

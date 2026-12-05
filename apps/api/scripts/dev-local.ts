@@ -16,7 +16,7 @@ const seed = await seedDemoMerchant(db.admin, kek, {
 const app = createApp({
   sql: db.sql,
   kek,
-  webOrigin: "http://localhost:8090",
+  webOrigin: process.env.WEB_ORIGIN ?? "http://localhost:3000",
   secureCookies: false,
 });
 

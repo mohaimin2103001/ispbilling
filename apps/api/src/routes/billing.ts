@@ -7,7 +7,7 @@ import {
   enqueue,
   tenantTx,
 } from "@isp/db";
-import { dhakaToday, takaToPaisa } from "@isp/domain";
+import { addDays, dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -66,8 +66,9 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
-  const from = c.req.query("from") ?? dhakaToday();
-  const to = c.req.query("to") ?? dhakaToday();
+  const today = dhakaToday();
+  const from = c.req.query("from") ?? addDays(today, -6);
+  const to = c.req.query("to") ?? today;
   const routerId = c.req.query("router_id") ?? null;
 
   const stats = await tenantTx(c.get("deps").sql, user, async (tx) => {
@@ -150,7 +151,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
                        WHERE (p.received_at AT TIME ZONE 'Asia/Dhaka')::date = d::date
                          AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
                          AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})), 0) AS total
-      FROM generate_series((now() AT TIME ZONE 'Asia/Dhaka')::date - 6, (now() AT TIME ZONE 'Asia/Dhaka')::date, '1 day') d`;
+      FROM generate_series(${from}::date, ${to}::date, '1 day') d`;
 
     const forecast = await tx<{ day: string; count: string; total_bill: string }[]>`
       SELECT to_char(d::date, 'YYYY-MM-DD') AS day,
@@ -164,20 +165,38 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       LEFT JOIN packages pk ON pk.id = cl.package_id
       GROUP BY d::date ORDER BY d::date`;
 
-    let routerSync: Record<string, unknown> | null = null;
-    if (routerId) {
-      const [r] = await tx`
-        SELECT id, name, last_sync_at AS "lastSyncAt", last_sync_status AS "lastSyncStatus",
-               total_users AS "totalUsers", online_users AS "onlineUsers", offline_users AS "offlineUsers"
-        FROM routers WHERE id = ${routerId}`;
-      routerSync = r ?? null;
-    }
+    const routers = await tx<{
+      id: string;
+      name: string;
+      status: string;
+      lastSyncAt: string | null;
+      lastSyncStatus: string;
+      totalUsers: number | null;
+      onlineUsers: number | null;
+      offlineUsers: number | null;
+    }[]>`
+      SELECT id, name, status,
+             last_sync_at AS "lastSyncAt",
+             last_sync_status AS "lastSyncStatus",
+             CASE WHEN last_sync_at IS NULL THEN NULL ELSE total_users END AS "totalUsers",
+             CASE WHEN last_sync_at IS NULL THEN NULL ELSE online_users END AS "onlineUsers",
+             CASE WHEN last_sync_at IS NULL THEN NULL ELSE offline_users END AS "offlineUsers"
+      FROM routers
+      WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
+      ORDER BY name`;
 
-    return { t: t!, week, forecast, routerSync };
+    const routerSync = routerId
+      ? (routers.find((r) => r.id === routerId) ?? null)
+      : (routers[0] ?? null);
+
+    return { t: t!, week, forecast, routers, routerSync };
   });
 
   return c.json({
     role: user.role,
+    ...(isResellerRole(user.role) ? {} : { branchId: user.branchId }),
+    from,
+    to,
     todayCollectionPaisa: Number(stats.t.today),
     rangeCollectionPaisa: Number(stats.t.range_total),
     totalClients: Number(stats.t.clients),
@@ -189,6 +208,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
     dueClients: Number(stats.t.due_clients),
     totalDuePaisa: Number(stats.t.due),
     smsBalancePaisa: Number(stats.t.sms_balance),
+    routers: stats.routers,
     routerSync: stats.routerSync,
     expiryForecast: stats.forecast.map((f) => ({
       date: f.day,
@@ -200,6 +220,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       expiringTodayPaid: Number(stats.t.expiring_today_paid),
       expiringTodayUnpaid: Number(stats.t.expiring_today_unpaid),
     },
+    rangeSeries: stats.week.map((w) => ({ day: w.day, totalPaisa: Number(w.total) })),
     last7Days: stats.week.map((w) => ({ day: w.day, totalPaisa: Number(w.total) })),
   });
 });

@@ -20,7 +20,10 @@ const LABEL: Record<ClientRow["status"], string> = { active: "Active", expired: 
 
 export default function ClientsPage() {
   const [q, setQ] = useState("");
-  const [status, setStatus] = useState("");
+  const [status, setStatus] = useState(() => {
+    if (typeof window === "undefined") return "";
+    return new URLSearchParams(window.location.search).get("status") ?? "";
+  });
   const [rows, setRows] = useState<ClientRow[]>([]);
   const [err, setErr] = useState<string | null>(null);
 
@@ -48,7 +51,10 @@ export default function ClientsPage() {
         <select value={status} onChange={(e) => setStatus(e.target.value)}>
           <option value="">সব</option>
           <option value="active">Active</option>
+          <option value="due">Due</option>
           <option value="expired">Expired</option>
+          <option value="online">Online</option>
+          <option value="offline">Offline</option>
           <option value="disabled">Disabled</option>
         </select>
       </div>

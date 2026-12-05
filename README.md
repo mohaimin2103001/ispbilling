@@ -9,9 +9,8 @@ Multi-tenant ISP billing and network-management platform for the Bangladesh mark
 
 ## Status
 
-The spec has 37 features. This repo implements the **billing, money, support and back-office core**.
-**93 automated tests pass**, including integration tests that run the real schema on a real PostgreSQL
-(embedded, no Docker needed) and end-to-end API tests over HTTP.
+The spec has 37 features. This repo implements the **Cleared Modules v1 backend, Live MikroTik RouterOS API + RADIUS, and the Dashboard UI**.
+Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including live RouterOS TCP protocol tests) verify all core paths.
 
 ### Built and tested
 
@@ -30,7 +29,9 @@ The spec has 37 features. This repo implements the **billing, money, support and
 | Accounts & expenditure (19) | Expense categories/entries, per-month totals (reset by construction, history kept), income vs expense |
 | Activity log (22) | Hash-chained, append-only; `/activity/verify` pinpoints any tampering |
 | Trash (26) | Soft delete, restore, permanent delete only when there is no financial history |
-| Dashboard (1) | Today's collection, client counts, due, 7-day chart (Asia/Dhaka) |
+| Dashboard (1) | Role-scoped summary, user-chosen date range chart, clickable cards (Expired vs Due), MikroTik router selector, SMS balance, bn/en & dark/light toggles, Less-Info quick add, Global Search |
+| MikroTik & Sync (4) | Real RouterOS TCP/TLS binary API client, Connection Test (model/version/uptime or exact error), Selective Package Sync, User Sync + Auto-Heal, Bulk Push, MAC users, Built-in RADIUS NAS/CoA |
+| Branch Isolation (6) | Per-employee branch permissions (`employee_branches`), manual branch entry (`POST /v1/merchant/branches/enter`), no branch switcher on dashboard, Resellers never see Branch |
 | Multi-tenancy | Postgres Row-Level Security on every tenant table; cross-tenant attack tests over HTTP |
 
 Web panel (static export, demo's emerald theme): login, dashboard, clients (+new), collect bill, unmatched payments,

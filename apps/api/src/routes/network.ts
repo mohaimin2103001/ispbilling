@@ -1,36 +1,126 @@
 import { isResellerRole } from "@isp/authz";
-import { encrypt } from "@isp/crypto";
+import { encrypt, sha256Hex } from "@isp/crypto";
 import { appendActivity, runRouterUserSync, syncOltOnus, tenantTx } from "@isp/db";
 import { detectOltVendorProfile, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
+import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, requirePermission, sanitizeForReseller } from "../middleware.js";
+import { getBranchScope, requirePermission, sanitizeForReseller, SESSION_COOKIE } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
 export const network = new Hono<AppEnv>();
 
-/* ───────── Global Search (Merchant) ───────── */
+/* ───────── Global Search (Merchant searches across all branches without switching branch) ───────── */
 network.get("/search", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
   const q = (c.req.query("q") ?? "").trim();
   if (q.length < 2) return c.json({ items: [] });
-  const branchScope = getBranchScope(user);
+  const branchScope = user.role === "merchant" ? null : getBranchScope(user);
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
   const like = `%${q}%`;
 
   const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
-    SELECT id, code, name, phone, pppoe_username AS "pppoeUsername", branch_id AS "branchId", status
-    FROM clients
-    WHERE deleted_at IS NULL
-      AND (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
-      AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
-      AND (name ILIKE ${like} OR pppoe_username::text ILIKE ${like} OR phone ILIKE ${like} OR code ILIKE ${like})
-    ORDER BY name LIMIT 25`);
+    SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername",
+           c.branch_id AS "branchId", b.name AS "branchName", c.status
+    FROM clients c
+    LEFT JOIN branches b ON b.id = c.branch_id
+    WHERE c.deleted_at IS NULL
+      AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
+      AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})
+      AND (c.name ILIKE ${like} OR c.pppoe_username::text ILIKE ${like} OR c.phone ILIKE ${like} OR c.code ILIKE ${like})
+    ORDER BY c.name LIMIT 25`);
   return c.json({ items: rows.map((r) => sanitizeForReseller(user, r)) });
 });
+
+/* ───────── Branch Access & Entry (Backend-Enforced) ───────── */
+network.get("/branches/accessible", async (c) => {
+  const user = c.get("user");
+  if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
+
+  const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    if (user.role === "merchant") {
+      return tx`SELECT id, name FROM branches ORDER BY name`;
+    }
+    return tx`
+      SELECT DISTINCT b.id, b.name
+      FROM branches b
+      LEFT JOIN employee_branches eb ON eb.branch_id = b.id AND eb.user_id = ${user.userId}
+      LEFT JOIN users u ON u.id = ${user.userId}
+      WHERE eb.user_id IS NOT NULL OR u.branch_id = b.id
+      ORDER BY b.name`;
+  });
+
+  return c.json({ currentBranchId: user.branchId, items });
+});
+
+network.post(
+  "/branches/enter",
+  zValidator("json", z.object({ branchId: z.string().uuid() })),
+  async (c) => {
+    const user = c.get("user");
+    if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
+    const { branchId } = c.req.valid("json");
+
+    const header = c.req.header("authorization");
+    const token = header?.startsWith("Bearer ") ? header.slice(7) : getCookie(c, SESSION_COOKIE);
+    if (!token) throw new HTTPException(401, { message: "unauthenticated" });
+
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [branch] = await tx<{ id: string }[]>`SELECT id FROM branches WHERE id = ${branchId}`;
+      if (!branch) throw new HTTPException(404, { message: "branch not found" });
+
+      if (user.role !== "merchant") {
+        const [allowed] = await tx<{ ok: boolean }[]>`
+          SELECT EXISTS (
+            SELECT 1 FROM employee_branches WHERE user_id = ${user.userId} AND branch_id = ${branchId}
+            UNION
+            SELECT 1 FROM users WHERE id = ${user.userId} AND branch_id = ${branchId}
+          ) AS ok`;
+        if (!allowed?.ok) throw new HTTPException(403, { message: "no permission to enter this branch" });
+      }
+
+      await tx`
+        UPDATE sessions SET current_branch_id = ${branchId}
+        WHERE token_hash = ${sha256Hex(token)}`;
+    });
+
+    return c.json({ ok: true, branchId });
+  },
+);
+
+network.put(
+  "/employees/:id/branches",
+  requirePermission("employees.manage"),
+  zValidator("json", z.object({ branchIds: z.array(z.string().uuid()) })),
+  async (c) => {
+    const user = c.get("user");
+    if (user.role !== "merchant") throw new HTTPException(403, { message: "only merchant can assign employee branches" });
+    const employeeId = c.req.param("id");
+    const { branchIds } = c.req.valid("json");
+
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await tx`DELETE FROM employee_branches WHERE user_id = ${employeeId}`;
+      for (const bid of branchIds) {
+        await tx`
+          INSERT INTO employee_branches (tenant_id, user_id, branch_id)
+          VALUES (${user.tenantId}, ${employeeId}, ${bid})
+          ON CONFLICT DO NOTHING`;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "employee.branches_updated",
+        entity: "user",
+        entityId: employeeId,
+        diff: { branchIds },
+      });
+    });
+
+    return c.json({ ok: true, branchIds });
+  },
+);
 
 /* ───────── Module 6: Hierarchy (Branch → POP → Zone → Area → Splitter Box) ───────── */
 network.get("/hierarchy/branches", requirePermission("settings.view"), async (c) => {

@@ -1,6 +1,6 @@
 import { isResellerRole } from "@isp/authz";
 import { encrypt } from "@isp/crypto";
-import { appendActivity, createProRataFirstInvoice, enqueue, tenantTx } from "@isp/db";
+import { appendActivity, createProRataFirstInvoice, enqueue, pushClientSecretLive, tenantTx } from "@isp/db";
 import { dhakaToday } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -35,6 +35,8 @@ clientsV2.post(
     phone: z.string().trim().min(10).max(20),
     packageId: z.string().uuid(),
     expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    routerId: z.string().uuid().optional(),
+    staticIp: z.string().optional(),
     clientType: z.enum(["regular", "free", "vip"]).default("regular"),
     billingSystem: z.enum(["fixed_date", "date_to_date"]).default("fixed_date"),
     proRataFirstBill: z.boolean().default(false),
@@ -58,12 +60,12 @@ clientsV2.post(
 
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
-          tenant_id, branch_id, reseller_id, code, name, phone, pppoe_username,
+          tenant_id, branch_id, reseller_id, router_id, static_ip, code, name, phone, pppoe_username,
           package_id, bill_day, expires_on, client_type, billing_system, creation_mode
         )
         VALUES (
-          ${user.tenantId}, ${branchId}, ${resellerId}, ${code}, ${b.name}, ${b.phone},
-          ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate},
+          ${user.tenantId}, ${branchId}, ${resellerId}, ${b.routerId ?? null}, ${b.staticIp ?? null}::inet,
+          ${code}, ${b.name}, ${b.phone}, ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate},
           ${b.clientType}, ${b.billingSystem}, 'less_info'
         )
         RETURNING id`;
@@ -84,15 +86,25 @@ clientsV2.post(
         profile: pkg.mikrotik_profile,
       });
 
+      let livePushed = false;
+      if (b.routerId) {
+        try {
+          const res = await pushClientSecretLive(tx, user.tenantId, cl!.id, c.get("deps").kek);
+          livePushed = res.pushed;
+        } catch {
+          // Router unreachable at creation time; outbox job already queued
+        }
+      }
+
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "client.created_less_info",
         entity: "client",
         entityId: cl!.id,
-        diff: { pppoeUsername: b.pppoeUsername, clientType: b.clientType },
+        diff: { pppoeUsername: b.pppoeUsername, clientType: b.clientType, livePushed },
       });
 
-      return { id: cl!.id, code };
+      return { id: cl!.id, code, livePushed };
     }).catch((e: unknown) => {
       if (e && typeof e === "object" && "code" in e && e.code === "23505") {
         throw new HTTPException(409, { message: "pppoeUsername already exists" });

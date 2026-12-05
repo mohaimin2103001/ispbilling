@@ -26,7 +26,11 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown;
 
 export interface Me {
   id: string;
+  tenantId: string;
+  branchId?: string | null;
   name: string;
   role: string;
+  lang: "bn" | "en";
+  theme: "dark" | "light";
   permissions: string[];
 }

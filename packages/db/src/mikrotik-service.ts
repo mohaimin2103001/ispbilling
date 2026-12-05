@@ -1,0 +1,564 @@
+import { decrypt, encrypt } from "@isp/crypto";
+import { appendActivity } from "./ledger.js";
+import { RouterOsError, withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
+import { unwrapDekFromMaster } from "./seed-helpers.js";
+import type { Tx } from "./tenant.js";
+
+async function getRouterOpts(tx: Tx, tenantId: string, routerId: string, kek: Buffer): Promise<RouterConnectOpts> {
+  const [r] = await tx<{
+    host: string;
+    api_port: number;
+    username: string;
+    password_enc: Buffer | null;
+    use_tls: boolean;
+  }[]>`
+    SELECT host, api_port, username, password_enc, use_tls
+    FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  if (!r) throw new Error("router not found");
+  if (!r.password_enc) throw new RouterOsError("bad_credentials", "router password not set");
+  const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+  const password = decrypt(r.password_enc, dek).toString("utf8");
+  return { host: r.host, port: r.api_port, username: r.username, password, useTls: r.use_tls };
+}
+
+/**
+ * 1. Connection Test (read-only): returns router identity, model, RouterOS version, uptime,
+ * or exact failure reasonKey (unreachable | wrong_port | bad_credentials | api_disabled).
+ */
+export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerId: string, kek: Buffer) {
+  const opts = await getRouterOpts(tx, tenantId, routerId, kek);
+  try {
+    const info = await withRouterOs(opts, async (api) => {
+      const [idRow] = await api.command(["/system/identity/print"]);
+      const [resRow] = await api.command(["/system/resource/print"]);
+      return {
+        identity: idRow?.["name"] ?? null,
+        model: resRow?.["board-name"] ?? resRow?.["platform"] ?? null,
+        version: resRow?.["version"] ?? null,
+        uptime: resRow?.["uptime"] ?? null,
+      };
+    });
+
+    await tx`
+      UPDATE routers
+      SET status = 'online', identity = ${info.identity}, board_model = ${info.model},
+          routeros_version = ${info.version}, uptime = ${info.uptime},
+          last_seen = now(), last_test_reason = 'ok'
+      WHERE id = ${routerId}`;
+
+    return { ok: true as const, ...info };
+  } catch (e) {
+    const reasonKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
+    const detail = e instanceof Error ? e.message : String(e);
+    await tx`
+      UPDATE routers SET status = 'offline', last_test_reason = ${reasonKey} WHERE id = ${routerId}`;
+    return { ok: false as const, reasonKey, detail };
+  }
+}
+
+/**
+ * 2. Fetch PPP profiles (read-only) + Mismatch Report against software packages.
+ */
+export async function fetchRouterProfilesLive(tx: Tx, tenantId: string, routerId: string, kek: Buffer) {
+  const opts = await getRouterOpts(tx, tenantId, routerId, kek);
+  const routerProfiles = await withRouterOs(opts, (api) => api.command(["/ppp/profile/print"]));
+
+  for (const p of routerProfiles) {
+    const name = p["name"];
+    if (!name) continue;
+    await tx`
+      INSERT INTO router_ppp_profiles (tenant_id, router_id, profile_name, rate_limit, local_address, remote_address, synced_at)
+      VALUES (${tenantId}, ${routerId}, ${name}, ${p["rate-limit"] ?? null}, ${p["local-address"] ?? null}, ${p["remote-address"] ?? null}, now())
+      ON CONFLICT (router_id, profile_name) DO UPDATE SET
+        rate_limit = EXCLUDED.rate_limit, local_address = EXCLUDED.local_address,
+        remote_address = EXCLUDED.remote_address, synced_at = now()`;
+  }
+
+  const swPackages = await tx<{ id: string; name: string; mikrotik_profile: string }[]>`
+    SELECT id, name, mikrotik_profile FROM packages WHERE tenant_id = ${tenantId} AND active = true`;
+
+  const routerSet = new Set(routerProfiles.map((p) => p["name"]).filter((x): x is string => Boolean(x)));
+  const swSet = new Set(swPackages.map((p) => p.mikrotik_profile));
+
+  const matched = swPackages.filter((p) => routerSet.has(p.mikrotik_profile));
+  const missingOnRouter = swPackages.filter((p) => !routerSet.has(p.mikrotik_profile));
+  const missingInSoftware = [...routerSet].filter((name) => !swSet.has(name));
+
+  return {
+    profiles: routerProfiles.map((p) => ({
+      name: p["name"] ?? "",
+      rateLimit: p["rate-limit"] ?? null,
+      localAddress: p["local-address"] ?? null,
+      remoteAddress: p["remote-address"] ?? null,
+    })),
+    mismatchReport: {
+      matched: matched.map((p) => ({ packageId: p.id, packageName: p.name, profileName: p.mikrotik_profile })),
+      missingOnRouter: missingOnRouter.map((p) => ({ packageId: p.id, packageName: p.name, profileName: p.mikrotik_profile })),
+      missingInSoftware,
+    },
+  };
+}
+
+/**
+ * 3. Selective Package Sync: import ONLY selected profiles into software packages.
+ */
+export async function selectivePackageSyncLive(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  actorId: string | null,
+  selected: { profileName: string; pricePaisa: number; realSpeedMbps: number; displaySpeedMbps?: number }[],
+) {
+  const imported: { profileName: string; packageId: string }[] = [];
+  for (const s of selected) {
+    const [pkg] = await tx<{ id: string }[]>`
+      INSERT INTO packages (tenant_id, name, price_paisa, real_speed_mbps, display_speed_mbps, mikrotik_profile)
+      VALUES (${tenantId}, ${s.profileName}, ${s.pricePaisa}, ${s.realSpeedMbps}, ${s.displaySpeedMbps ?? s.realSpeedMbps}, ${s.profileName})
+      ON CONFLICT (tenant_id, name) DO UPDATE SET mikrotik_profile = EXCLUDED.mikrotik_profile
+      RETURNING id`;
+    await tx`
+      INSERT INTO router_ppp_profiles (tenant_id, router_id, profile_name, selected_for_sync, package_id)
+      VALUES (${tenantId}, ${routerId}, ${s.profileName}, true, ${pkg!.id})
+      ON CONFLICT (router_id, profile_name) DO UPDATE SET selected_for_sync = true, package_id = ${pkg!.id}`;
+    imported.push({ profileName: s.profileName, packageId: pkg!.id });
+  }
+  await appendActivity(tx, tenantId, {
+    actorId,
+    action: "router.selective_package_sync",
+    entity: "router",
+    entityId: routerId,
+    diff: { count: imported.length, profiles: imported.map((i) => i.profileName) },
+  });
+  return { imported };
+}
+
+/**
+ * 4. Live User Sync + Auto-Heal + Trash removal + Active Sessions + IP Log feed.
+ */
+export async function syncRouterUsersLive(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  actorId: string | null,
+  kek: Buffer,
+) {
+  const [router] = await tx<{ id: string; branch_id: string | null; pop_id: string | null; auto_heal: boolean }[]>`
+    SELECT id, branch_id, pop_id, auto_heal FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  if (!router) throw new Error("router not found");
+
+  const [run] = await tx<{ id: string }[]>`
+    INSERT INTO router_sync_runs (tenant_id, router_id, kind, status)
+    VALUES (${tenantId}, ${routerId}, 'users', 'running') RETURNING id`;
+
+  try {
+    const opts = await getRouterOpts(tx, tenantId, routerId, kek);
+    const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+
+    const selectedProfiles = await tx<{ profile_name: string; package_id: string }[]>`
+      SELECT profile_name, package_id FROM router_ppp_profiles
+      WHERE router_id = ${routerId} AND selected_for_sync = true AND package_id IS NOT NULL`;
+    const selectedMap = new Map(selectedProfiles.map((p) => [p.profile_name, p.package_id]));
+
+    let importedCount = 0;
+    let restoredCount = 0;
+    let removedTrashedCount = 0;
+    const errors: { pppoeUsername: string; reasonKey: string }[] = [];
+
+    const { secrets, actives } = await withRouterOs(opts, async (api) => {
+      const secrets = await api.command(["/ppp/secret/print"]);
+      const actives = await api.command(["/ppp/active/print"]);
+
+      const activeNames = new Set(actives.map((a) => (a["name"] ?? "").toLowerCase()).filter(Boolean));
+      const secretByName = new Map(secrets.map((s) => [(s["name"] ?? "").toLowerCase(), s]));
+
+      // Load all clients (including trashed so we can remove trashed secrets and NEVER auto-heal them)
+      const allClients = await tx<{
+        id: string;
+        code: string;
+        name: string;
+        pppoe_username: string;
+        status: string;
+        is_blocked: boolean;
+        is_inactive: boolean;
+        static_ip: string | null;
+        deleted_at: Date | null;
+        mikrotik_profile: string;
+        pppoe_password_enc: Buffer | null;
+      }[]>`
+        SELECT c.id, c.code, c.name, c.pppoe_username, c.status, c.is_blocked, c.is_inactive,
+               c.static_ip::text, c.deleted_at, p.mikrotik_profile, cs.pppoe_password_enc
+        FROM clients c
+        JOIN packages p ON p.id = c.package_id
+        LEFT JOIN client_secrets cs ON cs.client_id = c.id
+        WHERE c.tenant_id = ${tenantId} AND (c.router_id IS NULL OR c.router_id = ${routerId})`;
+
+      const billingByName = new Map(allClients.map((c) => [c.pppoe_username.toLowerCase(), c]));
+
+      // A. Pull existing router users of selected packages into software
+      for (const s of secrets) {
+        const uname = s["name"];
+        const prof = s["profile"] ?? "";
+        if (!uname) continue;
+
+        const existing = billingByName.get(uname.toLowerCase());
+        if (existing) {
+          // If trashed in billing, remove from router and NEVER restore
+          if (existing.deleted_at !== null && s[".id"]) {
+            await api.command(["/ppp/secret/remove", `=.id=${s[".id"]}`]);
+            removedTrashedCount++;
+          }
+          continue;
+        }
+
+        // Only import users of selected packages/profiles
+        if (selectedMap.size > 0 && !selectedMap.has(prof)) continue;
+        const pkgId = selectedMap.get(prof);
+        if (!pkgId) {
+          errors.push({ pppoeUsername: uname, reasonKey: "profile_not_selected" });
+          continue;
+        }
+
+        const [cnt] = await tx<{ value: string }[]>`
+          INSERT INTO counters (tenant_id, name, value) VALUES (${tenantId}, 'client_code', 1)
+          ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
+        const code = `C-${String(Number(cnt!.value)).padStart(5, "0")}`;
+        const disabled = s["disabled"] === "true" || s["disabled"] === "yes";
+
+        const isOnlineNow = activeNames.has(uname.toLowerCase());
+        const [cl] = await tx<{ id: string }[]>`
+          INSERT INTO clients (
+            tenant_id, branch_id, pop_id, router_id, code, name, phone,
+            pppoe_username, package_id, bill_day, status, is_online
+          )
+          VALUES (
+            ${tenantId}, ${router.branch_id}, ${router.pop_id}, ${routerId}, ${code},
+            ${s["comment"] || uname}, '+8801700000000', ${uname}, ${pkgId}, 1,
+            ${disabled ? "expired" : "active"}, ${isOnlineNow}
+          )
+          ON CONFLICT (tenant_id, pppoe_username) DO NOTHING
+          RETURNING id`;
+
+        if (cl) {
+          const pwEnc = encrypt(s["password"] ?? "changeme", dek);
+          await tx`
+            INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+            VALUES (${cl.id}, ${tenantId}, ${pwEnc})
+            ON CONFLICT (client_id) DO NOTHING`;
+          importedCount++;
+        }
+      }
+
+      // B. Auto-Heal: non-trashed billing clients missing on router -> recreate
+      if (router.auto_heal) {
+        for (const c of allClients) {
+          if (c.deleted_at !== null) continue; // Trash never auto-restored
+          if (selectedMap.size > 0 && !selectedMap.has(c.mikrotik_profile)) continue;
+          if (secretByName.has(c.pppoe_username.toLowerCase())) continue;
+
+          if (!c.pppoe_password_enc) {
+            errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "missing_encrypted_password" });
+            continue;
+          }
+          const plainPw = decrypt(c.pppoe_password_enc, dek).toString("utf8");
+          const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
+          const cmd = [
+            "/ppp/secret/add",
+            `=name=${c.pppoe_username}`,
+            `=password=${plainPw}`,
+            "=service=pppoe",
+            `=profile=${c.mikrotik_profile}`,
+            `=comment=${c.name} / ${c.code}`,
+            `=disabled=${isDisabled ? "yes" : "no"}`,
+          ];
+          if (c.static_ip) cmd.push(`=remote-address=${c.static_ip}`);
+          await api.command(cmd);
+          restoredCount++;
+
+          await appendActivity(tx, tenantId, {
+            actorId,
+            action: "router.auto_heal_restore",
+            entity: "client",
+            entityId: c.id,
+            diff: { routerId, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile },
+          });
+        }
+      }
+
+      // C. Update online/offline strictly from active sessions + feed IP Log
+      for (const c of allClients) {
+        if (c.deleted_at !== null) continue;
+        const isOnline = activeNames.has(c.pppoe_username.toLowerCase());
+        await tx`UPDATE clients SET is_online = ${isOnline} WHERE id = ${c.id}`;
+      }
+
+      for (const a of actives) {
+        const uname = a["name"];
+        const ip = a["address"];
+        if (!uname || !ip) continue;
+        const cl = billingByName.get(uname.toLowerCase());
+        await tx`
+          INSERT INTO ip_sessions (tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address, started_at)
+          VALUES (${tenantId}, ${routerId}, ${cl?.id ?? null}, ${uname}, ${ip}::inet, ${a["caller-id"] ?? null}, now())`;
+      }
+
+      return { secrets, actives };
+    });
+
+    const [counts] = await tx<{ total: string; online: string }[]>`
+      SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_online = true) AS online
+      FROM clients WHERE tenant_id = ${tenantId} AND deleted_at IS NULL AND (router_id IS NULL OR router_id = ${routerId})`;
+    const totalUsers = Number(counts?.total ?? 0);
+    const onlineUsers = Number(counts?.online ?? 0);
+    const offlineUsers = Math.max(0, totalUsers - onlineUsers);
+
+    await tx`
+      UPDATE router_sync_runs
+      SET status = 'done', total_users = ${totalUsers}, online_users = ${onlineUsers},
+          offline_users = ${offlineUsers}, restored_count = ${restoredCount},
+          errors = ${tx.json(errors as unknown as never)}, finished_at = now()
+      WHERE id = ${run!.id}`;
+
+    await tx`
+      UPDATE routers
+      SET status = 'online', last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL,
+          total_users = ${totalUsers}, online_users = ${onlineUsers}, offline_users = ${offlineUsers}
+      WHERE id = ${routerId}`;
+
+    return {
+      runId: run!.id,
+      status: "done" as const,
+      totalUsers,
+      onlineUsers,
+      offlineUsers,
+      routerSecretCount: secrets.length,
+      routerActiveCount: actives.length,
+      importedCount,
+      restoredCount,
+      removedTrashedCount,
+      errors,
+    };
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    await tx`
+      UPDATE router_sync_runs SET status = 'failed', error_reason = ${reason}, finished_at = now() WHERE id = ${run!.id}`;
+    await tx`
+      UPDATE routers SET last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${reason} WHERE id = ${routerId}`;
+    throw e;
+  }
+}
+
+/**
+ * 5. Push a single client secret (create/update/enable/disable) to its assigned live router.
+ */
+export async function pushClientSecretLive(
+  tx: Tx,
+  tenantId: string,
+  clientId: string,
+  kek: Buffer,
+  opts?: { clearActiveSession?: boolean },
+): Promise<{ pushed: boolean; reasonKey?: string }> {
+  const [c] = await tx<{
+    id: string;
+    code: string;
+    name: string;
+    pppoe_username: string;
+    router_id: string | null;
+    status: string;
+    is_blocked: boolean;
+    is_inactive: boolean;
+    static_ip: string | null;
+    mikrotik_profile: string;
+    pppoe_password_enc: Buffer | null;
+  }[]>`
+    SELECT c.id, c.code, c.name, c.pppoe_username, c.router_id, c.status, c.is_blocked, c.is_inactive,
+           c.static_ip::text, p.mikrotik_profile, cs.pppoe_password_enc
+    FROM clients c
+    JOIN packages p ON p.id = c.package_id
+    LEFT JOIN client_secrets cs ON cs.client_id = c.id
+    WHERE c.id = ${clientId} AND c.tenant_id = ${tenantId} AND c.deleted_at IS NULL`;
+  if (!c || !c.router_id) return { pushed: false, reasonKey: "no_router_assigned" };
+  if (!c.pppoe_password_enc) return { pushed: false, reasonKey: "missing_password" };
+
+  const conn = await getRouterOpts(tx, tenantId, c.router_id, kek);
+  const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+  const plainPw = decrypt(c.pppoe_password_enc, dek).toString("utf8");
+  const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
+
+  await withRouterOs(conn, async (api) => {
+    const existing = await api.command(["/ppp/secret/print", `?name=${c.pppoe_username}`]);
+    if (existing.length > 0 && existing[0]![".id"]) {
+      const cmd = [
+        "/ppp/secret/set",
+        `=.id=${existing[0]![".id"]}`,
+        `=password=${plainPw}`,
+        `=profile=${c.mikrotik_profile}`,
+        `=comment=${c.name} / ${c.code}`,
+        `=disabled=${isDisabled ? "yes" : "no"}`,
+      ];
+      if (c.static_ip) cmd.push(`=remote-address=${c.static_ip}`);
+      await api.command(cmd);
+    } else {
+      const cmd = [
+        "/ppp/secret/add",
+        `=name=${c.pppoe_username}`,
+        `=password=${plainPw}`,
+        "=service=pppoe",
+        `=profile=${c.mikrotik_profile}`,
+        `=comment=${c.name} / ${c.code}`,
+        `=disabled=${isDisabled ? "yes" : "no"}`,
+      ];
+      if (c.static_ip) cmd.push(`=remote-address=${c.static_ip}`);
+      await api.command(cmd);
+    }
+
+    if (opts?.clearActiveSession || isDisabled) {
+      const active = await api.command(["/ppp/active/print", `?name=${c.pppoe_username}`]);
+      for (const a of active) {
+        if (a[".id"]) await api.command(["/ppp/active/remove", `=.id=${a[".id"]}`]);
+      }
+    }
+  });
+
+  return { pushed: true };
+}
+
+/**
+ * Remove a client secret from its router (e.g. when moved to Trash).
+ */
+export async function removeClientSecretLive(tx: Tx, tenantId: string, clientId: string, kek: Buffer) {
+  const [c] = await tx<{ pppoe_username: string; router_id: string | null }[]>`
+    SELECT pppoe_username, router_id FROM clients WHERE id = ${clientId} AND tenant_id = ${tenantId}`;
+  if (!c || !c.router_id) return { removed: false };
+  const conn = await getRouterOpts(tx, tenantId, c.router_id, kek);
+  await withRouterOs(conn, async (api) => {
+    const existing = await api.command(["/ppp/secret/print", `?name=${c.pppoe_username}`]);
+    for (const s of existing) {
+      if (s[".id"]) await api.command(["/ppp/secret/remove", `=.id=${s[".id"]}`]);
+    }
+    const active = await api.command(["/ppp/active/print", `?name=${c.pppoe_username}`]);
+    for (const a of active) {
+      if (a[".id"]) await api.command(["/ppp/active/remove", `=.id=${a[".id"]}`]);
+    }
+  });
+  return { removed: true };
+}
+
+/**
+ * Bulk Push (Case B: software first, router later) with Profile Rule enforcement.
+ */
+export async function bulkPushClientsLive(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  actorId: string | null,
+  kek: Buffer,
+) {
+  const conn = await getRouterOpts(tx, tenantId, routerId, kek);
+  const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+
+  const clients = await tx<{
+    id: string;
+    code: string;
+    name: string;
+    pppoe_username: string;
+    status: string;
+    is_blocked: boolean;
+    is_inactive: boolean;
+    static_ip: string | null;
+    mikrotik_profile: string;
+    pppoe_password_enc: Buffer | null;
+  }[]>`
+    SELECT c.id, c.code, c.name, c.pppoe_username, c.status, c.is_blocked, c.is_inactive,
+           c.static_ip::text, p.mikrotik_profile, cs.pppoe_password_enc
+    FROM clients c
+    JOIN packages p ON p.id = c.package_id
+    LEFT JOIN client_secrets cs ON cs.client_id = c.id
+    WHERE c.tenant_id = ${tenantId} AND c.deleted_at IS NULL AND (c.router_id IS NULL OR c.router_id = ${routerId})`;
+
+  let pushed = 0;
+  let blocked = 0;
+  const blockedPackages = new Set<string>();
+  const errors: { pppoeUsername: string; reasonKey: string }[] = [];
+
+  await withRouterOs(conn, async (api) => {
+    const routerProfiles = await api.command(["/ppp/profile/print"]);
+    const profileSet = new Set(routerProfiles.map((p) => p["name"]).filter(Boolean));
+    const existingSecrets = await api.command(["/ppp/secret/print"]);
+    const secretMap = new Map(existingSecrets.map((s) => [(s["name"] ?? "").toLowerCase(), s]));
+
+    for (const c of clients) {
+      if (!profileSet.has(c.mikrotik_profile)) {
+        blocked++;
+        blockedPackages.add(c.mikrotik_profile);
+        errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "profile_missing_on_router" });
+        continue;
+      }
+      if (!c.pppoe_password_enc) {
+        blocked++;
+        errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "missing_password" });
+        continue;
+      }
+      const plainPw = decrypt(c.pppoe_password_enc, dek).toString("utf8");
+      const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
+      const ex = secretMap.get(c.pppoe_username.toLowerCase());
+      if (ex?.[".id"]) {
+        await api.command([
+          "/ppp/secret/set",
+          `=.id=${ex[".id"]}`,
+          `=password=${plainPw}`,
+          `=profile=${c.mikrotik_profile}`,
+          `=disabled=${isDisabled ? "yes" : "no"}`,
+        ]);
+      } else {
+        const cmd = [
+          "/ppp/secret/add",
+          `=name=${c.pppoe_username}`,
+          `=password=${plainPw}`,
+          "=service=pppoe",
+          `=profile=${c.mikrotik_profile}`,
+          `=comment=${c.name} / ${c.code}`,
+          `=disabled=${isDisabled ? "yes" : "no"}`,
+        ];
+        if (c.static_ip) cmd.push(`=remote-address=${c.static_ip}`);
+        await api.command(cmd);
+      }
+      await tx`UPDATE clients SET router_id = ${routerId} WHERE id = ${c.id} AND router_id IS NULL`;
+      pushed++;
+    }
+  });
+
+  await appendActivity(tx, tenantId, {
+    actorId,
+    action: "router.bulk_push",
+    entity: "router",
+    entityId: routerId,
+    diff: { pushed, blocked, blockedPackages: [...blockedPackages] },
+  });
+
+  return { pushed, blocked, blockedPackages: [...blockedPackages], errors };
+}
+
+/**
+ * One-click create a missing profile on the live router using the software package's speed.
+ */
+export async function createProfileOnRouterLive(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  packageId: string,
+  kek: Buffer,
+) {
+  const [pkg] = await tx<{ mikrotik_profile: string; real_speed_mbps: number }[]>`
+    SELECT mikrotik_profile, real_speed_mbps FROM packages WHERE id = ${packageId} AND tenant_id = ${tenantId}`;
+  if (!pkg) throw new Error("package not found");
+  const conn = await getRouterOpts(tx, tenantId, routerId, kek);
+  const rateLimit = `${pkg.real_speed_mbps}M/${pkg.real_speed_mbps}M`;
+  await withRouterOs(conn, async (api) => {
+    await api.command(["/ppp/profile/add", `=name=${pkg.mikrotik_profile}`, `=rate-limit=${rateLimit}`]);
+  });
+  await tx`
+    INSERT INTO router_ppp_profiles (tenant_id, router_id, profile_name, rate_limit, selected_for_sync, package_id)
+    VALUES (${tenantId}, ${routerId}, ${pkg.mikrotik_profile}, ${rateLimit}, true, ${packageId})
+    ON CONFLICT (router_id, profile_name) DO UPDATE SET selected_for_sync = true, package_id = ${packageId}`;
+  return { profileName: pkg.mikrotik_profile, rateLimit };
+}
