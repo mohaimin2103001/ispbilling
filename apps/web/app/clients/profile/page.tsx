@@ -18,9 +18,12 @@ export default function ClientProfilePage() {
   const { lang } = useAppShell();
   const [data, setData] = useState<ProfileResponse | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [routerWarn, setRouterWarn] = useState(false);
 
   useEffect(() => {
-    const id = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("id") : null;
+    const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const id = params?.get("id") ?? null;
+    if (params?.get("routerWarn") === "1") setRouterWarn(true);
     if (!id) {
       setErr("Missing client id");
       return;
@@ -35,6 +38,7 @@ export default function ClientProfilePage() {
       <div className="dash-bar">
         <Link className="sc-btn" href="/clients/">{t(lang, "backToClients")}</Link>
       </div>
+      {routerWarn && <div className="notice" style={{ marginBottom: 12 }}>{t(lang, "routerWarnMsg")}</div>}
       {err && <div className="error">{err}</div>}
       {data && (
         <>

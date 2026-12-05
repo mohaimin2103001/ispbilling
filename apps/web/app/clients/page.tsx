@@ -91,7 +91,8 @@ export default function ClientsPage() {
   // Step 3
   const [billDay, setBillDay] = useState("");
   const [permanentDiscountTaka, setPermanentDiscountTaka] = useState("0");
-  const [clientType, setClientType] = useState<"regular" | "vip" | "free">("regular");
+  const [vipFlag, setVipFlag] = useState(false);
+  const [freeFlag, setFreeFlag] = useState(false);
   const [resellerId, setResellerId] = useState("");
   const [onuVendor, setOnuVendor] = useState("");
   const [onuMac, setOnuMac] = useState("");
@@ -186,7 +187,8 @@ export default function ClientsPage() {
     setSubmitting(true);
     setWizErr(null);
     try {
-      const res = await api<{ id: string }>("/v1/merchant/clients/full", {
+      const clientType = freeFlag ? "free" : vipFlag ? "vip" : "regular";
+      const res = await api<{ id: string; livePushed?: boolean }>("/v1/merchant/clients/full", {
         method: "POST",
         json: {
           pppoeUsername: pppoeUsername.trim(),
@@ -220,7 +222,8 @@ export default function ClientsPage() {
         },
       });
       setWizardOpen(false);
-      router.push(`/clients/profile/?id=${res.id}`);
+      const warn = routerId && !res.livePushed ? "&routerWarn=1" : "";
+      router.push(`/clients/profile/?id=${res.id}${warn}`);
     } catch (ex) {
       setWizErr(ex instanceof Error ? ex.message : "Failed to create client");
     } finally {
@@ -315,15 +318,17 @@ export default function ClientsPage() {
             </div>
 
             {wizErr && <div className="error" style={{ marginBottom: 12 }}>{wizErr}</div>}
-            {dupOwner && step === 1 && (
-              <div className="error" style={{ marginBottom: 12 }}>
-                {t(lang, "dupUsernameErr")} {dupOwner}
-              </div>
-            )}
 
             {step === 1 && (
               <div className="form" style={{ maxWidth: "100%" }}>
-                <label>{t(lang, "pppoeUsername")} ★<input value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} /></label>
+                <label>{t(lang, "pppoeUsername")} ★
+                  <input value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} />
+                  {dupOwner && (
+                    <span style={{ color: "var(--red)", fontSize: 12.5 }}>
+                      {t(lang, "dupUsernameErr")} {dupOwner}
+                    </span>
+                  )}
+                </label>
                 <label>{t(lang, "pppoePassword")} ★<input type="password" value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} /></label>
                 <label>{t(lang, "fullName")} ★<input value={fullName} onChange={(e) => setFullName(e.target.value)} /></label>
                 <label>{t(lang, "phone")} ★<input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+88017..." /></label>
@@ -402,15 +407,18 @@ export default function ClientsPage() {
 
             {step === 3 && (
               <div className="form" style={{ maxWidth: "100%" }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                   <label>{t(lang, "billDayLabel")}<input type="number" min={1} max={31} value={billDay} onChange={(e) => setBillDay(e.target.value)} /></label>
                   <label>{t(lang, "permDiscountLabel")}<input type="number" min={0} value={permanentDiscountTaka} onChange={(e) => setPermanentDiscountTaka(e.target.value)} /></label>
-                  <label>{t(lang, "clientTypeLabel")}
-                    <select value={clientType} onChange={(e) => setClientType(e.target.value as "regular" | "vip" | "free")}>
-                      <option value="regular">Regular</option>
-                      <option value="vip">VIP</option>
-                      <option value="free">Free</option>
-                    </select>
+                </div>
+                <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <input type="checkbox" checked={vipFlag} onChange={(e) => setVipFlag(e.target.checked)} />
+                    <span>{t(lang, "vipSwitch")}</span>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <input type="checkbox" checked={freeFlag} onChange={(e) => setFreeFlag(e.target.checked)} />
+                    <span>{t(lang, "freeSwitch")}</span>
                   </label>
                 </div>
                 <label>{t(lang, "resellerLabel")}
