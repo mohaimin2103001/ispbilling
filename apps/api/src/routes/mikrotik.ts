@@ -11,6 +11,7 @@ import {
   syncRouterUsersLive,
   tenantTx,
   testLiveRouterConnection,
+  testUnsavedRouterConnection,
 } from "@isp/db";
 import { takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
@@ -24,6 +25,30 @@ import { tenantDek } from "../secrets.js";
 export const mikrotik = new Hono<AppEnv>();
 
 /* ───────── Milestone 1: Live RouterOS API Endpoints ───────── */
+
+mikrotik.post(
+  "/routers/test-connection",
+  requirePermission("mikrotik.view"),
+  zValidator("json", z.object({
+    host: z.string().trim().min(1).max(255),
+    apiPort: z.number().int().min(1).max(65535).default(8728),
+    username: z.string().trim().min(1).max(64),
+    password: z.string().min(1).max(128),
+    useTls: z.boolean().default(false),
+  })),
+  async (c) => {
+    const b = c.req.valid("json");
+    const res = await testUnsavedRouterConnection({
+      host: b.host,
+      port: b.apiPort,
+      username: b.username,
+      password: b.password,
+      useTls: b.useTls,
+      timeoutMs: 3000,
+    });
+    return c.json(res);
+  },
+);
 
 mikrotik.patch(
   "/routers/:id",
@@ -265,6 +290,30 @@ mikrotik.post(
       });
     });
     return c.json({ ok: true });
+  },
+);
+
+mikrotik.post(
+  "/routers/test-connection",
+  requirePermission("mikrotik.view"),
+  zValidator("json", z.object({
+    host: z.string().trim().min(1).max(255),
+    apiPort: z.number().int().min(1).max(65535).default(8728),
+    username: z.string().trim().min(1).max(64),
+    password: z.string().min(1).max(128),
+    useTls: z.boolean().default(false),
+  })),
+  async (c) => {
+    const b = c.req.valid("json");
+    const res = await testUnsavedRouterConnection({
+      host: b.host,
+      port: b.apiPort,
+      username: b.username,
+      password: b.password,
+      useTls: b.useTls,
+      timeoutMs: 3000,
+    });
+    return c.json(res);
   },
 );
 

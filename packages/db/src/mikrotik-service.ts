@@ -21,6 +21,26 @@ async function getRouterOpts(tx: Tx, tenantId: string, routerId: string, kek: Bu
   return { host: r.host, port: r.api_port, username: r.username, password, useTls: r.use_tls };
 }
 
+export async function testUnsavedRouterConnection(opts: RouterConnectOpts) {
+  try {
+    const info = await withRouterOs(opts, async (api) => {
+      const [idRow] = await api.command(["/system/identity/print"]);
+      const [resRow] = await api.command(["/system/resource/print"]);
+      return {
+        identity: idRow?.["name"] ?? null,
+        model: resRow?.["board-name"] ?? resRow?.["platform"] ?? null,
+        version: resRow?.["version"] ?? null,
+        uptime: resRow?.["uptime"] ?? null,
+      };
+    });
+    return { ok: true as const, ...info };
+  } catch (e) {
+    const reasonKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
+    const detail = e instanceof Error ? e.message : String(e);
+    return { ok: false as const, reasonKey, detail };
+  }
+}
+
 /**
  * 1. Connection Test (read-only): returns router identity, model, RouterOS version, uptime,
  * or exact failure reasonKey (unreachable | wrong_port | bad_credentials | api_disabled).

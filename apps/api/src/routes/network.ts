@@ -274,6 +274,7 @@ network.post(
     password: z.string().min(1).max(128),
     popId: z.string().uuid().optional(),
     autoHeal: z.boolean().default(true),
+    status: z.enum(["connected", "failed", "unknown", "online", "offline"]).default("unknown"),
   })),
   async (c) => {
     const user = c.get("user");
@@ -281,10 +282,10 @@ network.post(
     const branchId = getBranchScope(user);
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
-      const [r] = await tx<{ id: string }[]>`
-        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, auto_heal)
-        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.apiPort}, ${b.username}, ${b.autoHeal})
-        RETURNING id`;
+      const [r] = await tx<{ id: string; status: string }[]>`
+        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, auto_heal, status)
+        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.apiPort}, ${b.username}, ${b.autoHeal}, ${b.status})
+        RETURNING id, status`;
       const enc = encrypt(b.password, dek);
       await tx`UPDATE routers SET password_enc = ${enc} WHERE id = ${r!.id}`;
       await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "router.created", entity: "router", entityId: r!.id, diff: { name: b.name, host: b.host } });

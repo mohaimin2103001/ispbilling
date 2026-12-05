@@ -1,7 +1,8 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
-import { Shell } from "../../components/Shell";
+import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { t } from "../../lib/i18n";
 
 interface RouterRow {
   id: string;
@@ -24,6 +25,7 @@ interface ProfileItem {
 }
 
 export default function MikrotikPage() {
+  const { lang } = useAppShell();
   const [routers, setRouters] = useState<RouterRow[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -35,6 +37,9 @@ export default function MikrotikPage() {
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [autoHeal, setAutoHeal] = useState(true);
+  const [testingForm, setTestingForm] = useState(false);
+  const [testedStatus, setTestedStatus] = useState<"unknown" | "connected" | "failed">("unknown");
+  const [formTestResult, setFormTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Live profile selection for a router
   const [activeRouterId, setActiveRouterId] = useState<string | null>(null);
@@ -51,6 +56,47 @@ export default function MikrotikPage() {
     load();
   }, []);
 
+  const reasonText = (reasonKey?: string) => {
+    if (reasonKey === "bad_credentials") return t(lang, "reasonBadCreds");
+    if (reasonKey === "api_disabled") return t(lang, "reasonApiDisabled");
+    if (reasonKey === "wrong_port") return t(lang, "reasonWrongPort");
+    return t(lang, "reasonUnreachable");
+  };
+
+  const testFormConnection = async () => {
+    if (!host.trim() || !username.trim() || !password) return;
+    setTestingForm(true);
+    setFormTestResult(null);
+    try {
+      const res = await api<{ ok: boolean; model?: string | null; version?: string | null; reasonKey?: string }>(
+        "/v1/merchant/routers/test-connection",
+        {
+          method: "POST",
+          json: { host: host.trim(), apiPort: Number(apiPort) || 8728, username: username.trim(), password },
+        },
+      );
+      if (res.ok) {
+        setTestedStatus("connected");
+        const extra = [res.model, res.version ? `RouterOS ${res.version}` : null].filter(Boolean).join(", ");
+        setFormTestResult({
+          ok: true,
+          text: extra ? `${t(lang, "connSuccess")} (${extra})` : t(lang, "connSuccess"),
+        });
+      } else {
+        setTestedStatus("failed");
+        setFormTestResult({
+          ok: false,
+          text: `${t(lang, "connFailed")}: ${reasonText(res.reasonKey)}`,
+        });
+      }
+    } catch {
+      setTestedStatus("failed");
+      setFormTestResult({ ok: false, text: `${t(lang, "connFailed")}: ${t(lang, "reasonUnreachable")}` });
+    } finally {
+      setTestingForm(false);
+    }
+  };
+
   const addRouter = async (e: FormEvent) => {
     e.preventDefault();
     setErr(null);
@@ -58,11 +104,13 @@ export default function MikrotikPage() {
     try {
       await api("/v1/merchant/routers", {
         method: "POST",
-        json: { name, host, apiPort: Number(apiPort), username, password, autoHeal },
+        json: { name, host, apiPort: Number(apiPort), username, password, autoHeal, status: testedStatus },
       });
       setName("");
       setHost("");
       setPassword("");
+      setTestedStatus("unknown");
+      setFormTestResult(null);
       setMsg("Router added with encrypted credentials.");
       load();
     } catch (ex) {
@@ -173,15 +221,23 @@ export default function MikrotikPage() {
         <h3>Add Live MikroTik Router</h3>
         <form onSubmit={addRouter} style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end", marginTop: 10 }}>
           <input required placeholder="Router Name" value={name} onChange={(e) => setName(e.target.value)} style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
-          <input required placeholder="IP / Host" value={host} onChange={(e) => setHost(e.target.value)} style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
-          <input required type="number" placeholder="API Port" value={apiPort} onChange={(e) => setApiPort(e.target.value)} style={{ width: 100, padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
-          <input required placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
-          <input required type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
+          <input required placeholder="IP / Host" value={host} onChange={(e) => { setHost(e.target.value); setTestedStatus("unknown"); }} style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
+          <input required type="number" placeholder="API Port" value={apiPort} onChange={(e) => { setApiPort(e.target.value); setTestedStatus("unknown"); }} style={{ width: 100, padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
+          <input required placeholder="Username" value={username} onChange={(e) => { setUsername(e.target.value); setTestedStatus("unknown"); }} style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
+          <input required type="password" placeholder="Password" value={password} onChange={(e) => { setPassword(e.target.value); setTestedStatus("unknown"); }} style={{ padding: "8px 12px", borderRadius: 9, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
           <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13.5 }}>
             <input type="checkbox" checked={autoHeal} onChange={(e) => setAutoHeal(e.target.checked)} /> Auto-Heal
           </label>
+          <button type="button" className="sc-btn" disabled={testingForm || !host.trim() || !username.trim() || !password} onClick={testFormConnection}>
+            {testingForm ? t(lang, "testingConnection") : t(lang, "testConnectionBtn")}
+          </button>
           <button type="submit" className="sc-btn primary">Add Router</button>
         </form>
+        {formTestResult && (
+          <div className={formTestResult.ok ? "notice" : "error"} style={{ marginTop: 10, ...(formTestResult.ok ? { background: "var(--green-50)", color: "var(--green-700)" } : {}) }}>
+            {formTestResult.text}
+          </div>
+        )}
       </div>
 
       <div className="table-wrap">
