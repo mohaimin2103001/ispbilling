@@ -378,13 +378,15 @@ export default function ClientsPage() {
       {wizardOpen && (
         <div className="modal-backdrop" onClick={closeWizard}>
           <div className="modal-card" style={{ width: "min(640px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-              <h3>{t(lang, "wizardTitle")}</h3>
-              <button type="button" className="sc-btn" onClick={closeWizard}>✕</button>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3 style={{ fontSize: 19 }}>{t(lang, "wizardTitle")}</h3>
+              <button type="button" onClick={closeWizard} title={t(lang, "cancel")} style={{ background: "none", border: 0, fontSize: 22, cursor: "pointer", color: "var(--muted)", lineHeight: 1 }}>
+                &times;
+              </button>
             </div>
 
             {/* Step Indicator */}
-            <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
+            <div className="wiz-steps">
               {[
                 { n: 1 as const, label: t(lang, "step1Title") },
                 { n: 2 as const, label: t(lang, "step2Title") },
@@ -392,10 +394,9 @@ export default function ClientsPage() {
               ].map((s) => (
                 <div
                   key={s.n}
-                  className={`pill ${step === s.n ? "green" : step > s.n ? "amber" : "gray"}`}
-                  style={{ padding: "6px 12px", fontSize: 13 }}
+                  className={`wiz-step-tab ${step === s.n ? "on" : step > s.n ? "done" : ""}`}
                 >
-                  {step > s.n ? "✓ " : ""}{s.label}
+                  {s.label}
                 </div>
               ))}
             </div>
@@ -403,146 +404,218 @@ export default function ClientsPage() {
             {wizErr && <div className="error" style={{ marginBottom: 12 }}>{wizErr}</div>}
 
             {step === 1 && (
-              <div className="form" style={{ maxWidth: "100%" }}>
-                <label>{t(lang, "pppoeUsername")} ★
-                  <input value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} />
+              <div className="wiz-grid" style={{ paddingTop: 6 }}>
+                <label className="wiz-field">
+                  <span>{t(lang, "pppoeUsername")} <span className="wiz-star">*</span></span>
+                  <input value={pppoeUsername} autoComplete="off" onChange={(e) => setPppoeUsername(e.target.value)} />
                   {dupOwner && (
-                    <span style={{ color: "var(--red)", fontSize: 12.5 }}>
-                      {t(lang, "dupUsernameErr")} {dupOwner}
+                    <span style={{ color: "var(--red)", fontSize: 12, fontWeight: 500 }}>
+                      {t(lang, "dupUsernameErr")} <b>{dupOwner}</b>
                     </span>
                   )}
                 </label>
-                <label>{t(lang, "pppoePassword")} ★<input type="password" value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} /></label>
-                <label>{t(lang, "fullName")} ★<input value={fullName} onChange={(e) => setFullName(e.target.value)} /></label>
-                <label>{t(lang, "phone")} ★<input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+88017..." /></label>
-                <label>{t(lang, "packageLabel")} ★
+                <label className="wiz-field">
+                  <span>{t(lang, "pppoePassword")} <span className="wiz-star">*</span></span>
+                  <input type="text" value={pppoePassword} autoComplete="off" onChange={(e) => setPppoePassword(e.target.value)} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "fullName")} <span className="wiz-star">*</span></span>
+                  <input value={fullName} onChange={(e) => setFullName(e.target.value)} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "phone")} <span className="wiz-star">*</span></span>
+                  <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="01XXXXXXXXX" />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "packageLabel")} <span className="wiz-star">*</span></span>
                   <select value={packageId} onChange={(e) => setPackageId(e.target.value)}>
-                    {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatBDT(p.pricePaisa)})</option>)}
+                    <option value="">—</option>
+                    {packages.map((p) => <option key={p.id} value={p.id}>{p.name} — {formatBDT(p.pricePaisa)}</option>)}
                   </select>
                 </label>
-                <label>{t(lang, "expireDate")} ★<input type="date" value={expireDate} onChange={(e) => setExpireDate(e.target.value)} /></label>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                  <label>{t(lang, "connType")}
-                    <select value={connectionType} onChange={(e) => setConnectionType(e.target.value as "pppoe" | "mac")}>
-                      <option value="pppoe">PPPoE</option>
-                      <option value="mac">MAC</option>
-                    </select>
-                  </label>
-                  <label>{t(lang, "mikrotikRouter")}
-                    <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
-                      <option value="">—</option>
-                      {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-                    </select>
-                  </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "expireDate")} <span className="wiz-star">*</span></span>
+                  <input type="date" value={expireDate} onChange={(e) => setExpireDate(e.target.value)} />
+                </label>
+                <div className="wiz-field">
+                  <span>{t(lang, "connType")}</span>
+                  <div className="wiz-radio-row">
+                    <label>
+                      <input type="radio" name="wiz_conntype" checked={connectionType === "pppoe"} onChange={() => setConnectionType("pppoe")} />
+                      PPPoE
+                    </label>
+                    <label>
+                      <input type="radio" name="wiz_conntype" checked={connectionType === "mac"} onChange={() => setConnectionType("mac")} />
+                      MAC
+                    </label>
+                  </div>
                 </div>
+                <label className="wiz-field">
+                  <span>{t(lang, "mikrotikRouter")}</span>
+                  <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
+                    <option value="">—</option>
+                    {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                  </select>
+                </label>
                 {connectionType === "mac" && (
-                  <label>{t(lang, "macAddress")}<input value={macAddress} onChange={(e) => setMacAddress(e.target.value)} placeholder="AA:BB:CC:DD:EE:FF" /></label>
+                  <label className="wiz-field full">
+                    <span>{t(lang, "macAddress")}</span>
+                    <input value={macAddress} onChange={(e) => setMacAddress(e.target.value)} placeholder="AA:BB:CC:DD:EE:FF" />
+                  </label>
                 )}
               </div>
             )}
 
             {step === 2 && (
-              <div className="form" style={{ maxWidth: "100%" }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-                  <label>{t(lang, "popLabel")}
-                    <select value={popId} onChange={(e) => { setPopId(e.target.value); setZoneId(""); setAreaId(""); }}>
-                      <option value="">—</option>
-                      {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                    </select>
-                  </label>
-                  <label>{t(lang, "zoneLabel")}
-                    <select value={zoneId} onChange={(e) => { setZoneId(e.target.value); setAreaId(""); }}>
-                      <option value="">—</option>
-                      {filteredZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-                    </select>
-                  </label>
-                  <label>{t(lang, "areaLabel")}
-                    <select value={areaId} onChange={(e) => setAreaId(e.target.value)}>
-                      <option value="">—</option>
-                      {filteredAreas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                    </select>
-                  </label>
-                </div>
-                <label>{t(lang, "subAreaLabel")}<input value={subArea} onChange={(e) => setSubArea(e.target.value)} /></label>
-                <label>{t(lang, "addressLabel")}<input value={address} onChange={(e) => setAddress(e.target.value)} /></label>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                  <label>{t(lang, "emailLabel")}<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
-                  <label>{t(lang, "altPhoneLabel")}<input value={altPhone} onChange={(e) => setAltPhone(e.target.value)} /></label>
-                </div>
-                <label>{t(lang, "nidNumberLabel")}<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} /></label>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                  <label>{t(lang, "photoUploadLabel")}
-                    <input type="file" accept="image/*" onChange={(e) => {
-                      const f = e.target.files?.[0]; if (!f) return;
-                      const r = new FileReader(); r.onload = () => setPhotoDataUrl(String(r.result ?? "")); r.readAsDataURL(f);
-                    }} />
-                  </label>
-                  <label>{t(lang, "nidDocLabel")}
-                    <input type="file" accept="image/*,.pdf" onChange={(e) => {
-                      const f = e.target.files?.[0]; if (!f) return;
-                      const r = new FileReader(); r.onload = () => setNidDocBase64(String(r.result ?? "")); r.readAsDataURL(f);
-                    }} />
-                  </label>
-                </div>
-                <label>{t(lang, "mapsLinkLabel")}<input value={googleMapsLink} onChange={(e) => setGoogleMapsLink(e.target.value)} placeholder="https://www.google.com/maps?q=24.37,88.60" /></label>
+              <div className="wiz-grid" style={{ paddingTop: 6 }}>
+                <label className="wiz-field">
+                  <span>{t(lang, "popLabel")}</span>
+                  <select value={popId} onChange={(e) => { setPopId(e.target.value); setZoneId(""); setAreaId(""); }}>
+                    <option value="">—</option>
+                    {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "zoneLabel")}</span>
+                  <select value={zoneId} onChange={(e) => { setZoneId(e.target.value); setAreaId(""); }}>
+                    <option value="">—</option>
+                    {filteredZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                  </select>
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "areaLabel")}</span>
+                  <select value={areaId} onChange={(e) => setAreaId(e.target.value)}>
+                    <option value="">—</option>
+                    {filteredAreas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  </select>
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "subAreaLabel")}</span>
+                  <input value={subArea} onChange={(e) => setSubArea(e.target.value)} />
+                </label>
+                <label className="wiz-field full">
+                  <span>{t(lang, "addressLabel")}</span>
+                  <input value={address} onChange={(e) => setAddress(e.target.value)} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "nidNumberLabel")}</span>
+                  <input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "emailLabel")}</span>
+                  <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "photoUploadLabel")}</span>
+                  <input type="file" accept="image/*" onChange={(e) => {
+                    const f = e.target.files?.[0]; if (!f) return;
+                    const r = new FileReader(); r.onload = () => setPhotoDataUrl(String(r.result ?? "")); r.readAsDataURL(f);
+                  }} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "nidDocLabel")}</span>
+                  <input type="file" accept="image/*,.pdf" onChange={(e) => {
+                    const f = e.target.files?.[0]; if (!f) return;
+                    const r = new FileReader(); r.onload = () => setNidDocBase64(String(r.result ?? "")); r.readAsDataURL(f);
+                  }} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "altPhoneLabel")}</span>
+                  <input value={altPhone} onChange={(e) => setAltPhone(e.target.value)} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "mapsLinkLabel")}</span>
+                  <input value={googleMapsLink} onChange={(e) => setGoogleMapsLink(e.target.value)} placeholder="https://www.google.com/maps?q=24.37,88.60" />
+                </label>
               </div>
             )}
 
             {step === 3 && (
-              <div className="form" style={{ maxWidth: "100%" }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label>{t(lang, "billDayLabel")}<input type="number" min={1} max={31} value={billDay} onChange={(e) => setBillDay(e.target.value)} /></label>
-                  <label>{t(lang, "permDiscountLabel")}<input type="number" min={0} value={permanentDiscountTaka} onChange={(e) => setPermanentDiscountTaka(e.target.value)} /></label>
+              <div className="wiz-grid" style={{ paddingTop: 6 }}>
+                <label className="wiz-field">
+                  <span>{t(lang, "billDayLabel")}</span>
+                  <input type="number" min={1} max={31} placeholder="1–31" value={billDay} onChange={(e) => setBillDay(e.target.value)} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "permDiscountLabel")}</span>
+                  <input type="number" min={0} value={permanentDiscountTaka} onChange={(e) => setPermanentDiscountTaka(e.target.value)} />
+                </label>
+                <div className="wiz-field">
+                  <span>{t(lang, "vipSwitch")}</span>
+                  <div className="wiz-radio-row">
+                    <label>
+                      <input type="radio" name="wiz_vip" checked={!vipFlag} onChange={() => setVipFlag(false)} />
+                      No
+                    </label>
+                    <label>
+                      <input type="radio" name="wiz_vip" checked={vipFlag} onChange={() => setVipFlag(true)} />
+                      Yes
+                    </label>
+                  </div>
                 </div>
-                <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <input type="checkbox" checked={vipFlag} onChange={(e) => setVipFlag(e.target.checked)} />
-                    <span>{t(lang, "vipSwitch")}</span>
-                  </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <input type="checkbox" checked={freeFlag} onChange={(e) => setFreeFlag(e.target.checked)} />
-                    <span>{t(lang, "freeSwitch")}</span>
-                  </label>
+                <div className="wiz-field">
+                  <span>{t(lang, "freeSwitch")}</span>
+                  <div className="wiz-radio-row">
+                    <label>
+                      <input type="radio" name="wiz_free" checked={!freeFlag} onChange={() => setFreeFlag(false)} />
+                      No
+                    </label>
+                    <label>
+                      <input type="radio" name="wiz_free" checked={freeFlag} onChange={() => setFreeFlag(true)} />
+                      Yes
+                    </label>
+                  </div>
                 </div>
-                <label>{t(lang, "resellerLabel")}
+                <label className="wiz-field">
+                  <span>{t(lang, "resellerLabel")}</span>
                   <select value={resellerId} onChange={(e) => setResellerId(e.target.value)}>
                     <option value="">—</option>
                     {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
                   </select>
                 </label>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-                  <label>{t(lang, "onuVendorLabel")}<input value={onuVendor} onChange={(e) => setOnuVendor(e.target.value)} /></label>
-                  <label>{t(lang, "onuMacLabel")}<input value={onuMac} onChange={(e) => setOnuMac(e.target.value)} /></label>
-                  <label>{t(lang, "fiberMetersLabel")}<input type="number" min={0} value={fiberMetersUsed} onChange={(e) => setFiberMetersUsed(e.target.value)} /></label>
-                </div>
-                <label>{t(lang, "notesLabel")}<textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} /></label>
+                <label className="wiz-field">
+                  <span>{t(lang, "onuVendorLabel")}</span>
+                  <input value={onuVendor} onChange={(e) => setOnuVendor(e.target.value)} />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "onuMacLabel")}</span>
+                  <input value={onuMac} onChange={(e) => setOnuMac(e.target.value)} placeholder="AA:BB:CC:DD:EE:FF" />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "fiberMetersLabel")}</span>
+                  <input type="number" min={0} value={fiberMetersUsed} onChange={(e) => setFiberMetersUsed(e.target.value)} />
+                </label>
+                <label className="wiz-field full">
+                  <span>{t(lang, "notesLabel")}</span>
+                  <textarea rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} />
+                </label>
               </div>
             )}
 
-            <div style={{ display: "flex", justifyContent: "space-between", marginTop: 18, gap: 10 }}>
-              <button type="button" className="sc-btn" onClick={closeWizard}>{t(lang, "cancel")}</button>
-              <div style={{ display: "flex", gap: 8 }}>
-                {step > 1 && (
-                  <button type="button" className="sc-btn" onClick={() => setStep((step - 1) as 1 | 2)}>
-                    {t(lang, "backBtn")}
-                  </button>
-                )}
-                {step === 1 && (
-                  <button type="button" className="sc-btn primary" disabled={!step1Valid} onClick={nextFromStep1}>
-                    {t(lang, "nextBtn")}
-                  </button>
-                )}
-                {step === 2 && (
-                  <button type="button" className="sc-btn primary" onClick={() => setStep(3)}>
-                    {t(lang, "nextBtn")}
-                  </button>
-                )}
-                {step === 3 && (
-                  <button type="button" className="sc-btn primary" disabled={submitting} onClick={finishWizard}>
-                    {submitting ? t(lang, "saving") : t(lang, "finishBtn")}
-                  </button>
-                )}
-              </div>
+            <div style={{ display: "flex", justifyContent: "space-between", marginTop: 22 }}>
+              <button
+                type="button"
+                className="sc-btn"
+                style={{ visibility: step === 1 ? "hidden" : "visible" }}
+                onClick={() => setStep((step - 1) as 1 | 2)}
+              >
+                {t(lang, "backBtn")}
+              </button>
+              {step === 1 && (
+                <button type="button" className="sc-btn primary" disabled={!step1Valid} onClick={nextFromStep1}>
+                  {t(lang, "nextBtn")}
+                </button>
+              )}
+              {step === 2 && (
+                <button type="button" className="sc-btn primary" onClick={() => setStep(3)}>
+                  {t(lang, "nextBtn")}
+                </button>
+              )}
+              {step === 3 && (
+                <button type="button" className="sc-btn primary" disabled={submitting} onClick={finishWizard}>
+                  {submitting ? t(lang, "saving") : t(lang, "finishBtn")}
+                </button>
+              )}
             </div>
           </div>
         </div>

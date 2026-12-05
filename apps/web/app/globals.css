@@ -114,4 +114,17 @@ td{padding:12px 14px;border-top:1px solid var(--line)}
 .sms-pill{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:11px;background:var(--green-50);border:1px solid var(--line);font-weight:700;font-size:13.5px;color:var(--green-700)}
 .modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:grid;place-items:center;z-index:60;padding:16px}
 .modal-card{width:min(460px,96vw);background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:22px;box-shadow:var(--shadow)}
+.wiz-steps{display:flex;gap:6px;margin:14px 0 10px}
+.wiz-step-tab{flex:1;text-align:center;font-size:13px;font-weight:600;color:var(--muted);padding:9px 6px;border-radius:8px;background:var(--surface2)}
+.wiz-step-tab.on{background:var(--green-600);color:#fff}
+.wiz-step-tab.done{background:var(--green-100);color:var(--green-800)}
+.wiz-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px 16px}
+.wiz-field{display:flex;flex-direction:column;gap:5px;font-size:13px;font-weight:600;color:var(--ink)}
+.wiz-field.full{grid-column:1 / -1}
+.wiz-field input,.wiz-field select,.wiz-field textarea{padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink);font-size:14px;font-family:inherit;width:100%}
+.wiz-star{color:var(--red)}
+.wiz-radio-row{display:flex;gap:18px;align-items:center;padding-top:6px;font-size:14px;font-weight:500}
+.wiz-radio-row label{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.wiz-radio-row input{width:auto}
+@media (max-width:560px){.wiz-grid{grid-template-columns:1fr}}
 .banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-radius:12px;border:1px solid var(--line);background:var(--surface);margin-top:14px}
