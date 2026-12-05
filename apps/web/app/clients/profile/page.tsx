@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
+import { formatDisplayDate, formatStatusLabel } from "../../../lib/format";
 import { t } from "../../../lib/i18n";
 
 interface ProfileResponse {
@@ -46,13 +47,13 @@ export default function ClientProfilePage() {
                 </span>
               )}
             </div>
-            <span className="pill green">{data.client.status}</span>
+            <span className="pill green">{formatStatusLabel(data.client.status)}</span>
           </div>
 
           <div className="card">
             <h3>{data.client.name} ({data.client.code})</h3>
             <p>PPPoE: <code>{data.client.pppoeUsername}</code> · {t(lang, "phone")}: {data.client.phone}</p>
-            <p>{t(lang, "packageLabel")}: <strong>{data.client.packageName}</strong> · {t(lang, "dueCard")}: {formatBDT(Number(data.client.duePaisa ?? 0))}</p>
+            <p>{t(lang, "packageLabel")}: <strong>{data.client.packageName}</strong> · {t(lang, "expireDate")}: <strong>{formatDisplayDate(data.client.expiresOn)}</strong> · {t(lang, "dueCard")}: {formatBDT(Number(data.client.duePaisa ?? 0))}</p>
             <p>Session: <strong>{data.sessionState.state}</strong> {data.googleMapsUrl && <a href={data.googleMapsUrl} target="_blank" rel="noreferrer">Google Maps</a>}</p>
           </div>
         </>

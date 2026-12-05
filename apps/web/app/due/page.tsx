@@ -3,6 +3,7 @@ import { formatBDT } from "@isp/domain";
 import { useEffect, useState } from "react";
 import { Shell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { formatDisplayDate } from "../../lib/format";
 
 export default function DuePage() {
   const [items, setItems] = useState<{ id: string; code: string; name: string; phone: string; pppoeUsername: string; duePaisa: number; overdueDays: number; ageingBucket: string; promiseUntil: string | null }[]>([]);
@@ -24,7 +25,7 @@ export default function DuePage() {
                   <td>{c.code}</td><td>{c.name}</td><td>{c.pppoeUsername}</td><td>{c.phone}</td>
                   <td>{formatBDT(Number(c.duePaisa))}</td><td>{c.overdueDays}</td>
                   <td><span className="pill amber">{c.ageingBucket}</span></td>
-                  <td>{c.promiseUntil ?? "—"}</td>
+                  <td>{formatDisplayDate(c.promiseUntil)}</td>
                 </tr>
               ))}
               {items.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>No due clients.</td></tr>}

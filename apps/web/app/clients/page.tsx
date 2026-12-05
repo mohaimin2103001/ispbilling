@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { formatDisplayDate, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
 interface ClientRow {
@@ -31,7 +32,7 @@ const LABEL: Record<string, string> = {
   due: "Due",
   expired: "Expired",
   inactive: "Inactive",
-  blocked: "Blocked",
+  blocked: "Locked",
   disabled: "Disabled",
   left: "Left",
 };
@@ -71,6 +72,8 @@ export default function ClientsPage() {
   const [connectionType, setConnectionType] = useState<"pppoe" | "mac">("pppoe");
   const [macAddress, setMacAddress] = useState("");
   const [routerId, setRouterId] = useState("");
+  const [checkingUser, setCheckingUser] = useState(false);
+  const [dupOwner, setDupOwner] = useState<string | null>(null);
 
   // Step 2
   const [popId, setPopId] = useState("");
@@ -111,6 +114,27 @@ export default function ClientsPage() {
     }, 250);
     return () => clearTimeout(timer);
   }, [q, status]);
+
+  useEffect(() => {
+    if (!wizardOpen) return;
+    const uname = pppoeUsername.trim();
+    if (uname.length < 2) {
+      setDupOwner(null);
+      return;
+    }
+    setCheckingUser(true);
+    const timer = setTimeout(() => {
+      api<{ exists: boolean; existingClient?: { name: string; code: string } }>(
+        `/v1/merchant/clients/check-username?username=${encodeURIComponent(uname)}`,
+      )
+        .then((res) => {
+          setDupOwner(res.exists && res.existingClient ? `${res.existingClient.name} (${res.existingClient.code})` : null);
+        })
+        .catch(() => setDupOwner(null))
+        .finally(() => setCheckingUser(false));
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [pppoeUsername, wizardOpen]);
 
   const openWizard = () => {
     setStep(1);
@@ -204,6 +228,16 @@ export default function ClientsPage() {
     }
   };
 
+  const step1Valid =
+    pppoeUsername.trim().length >= 2 &&
+    pppoePassword.length >= 4 &&
+    fullName.trim().length >= 1 &&
+    phone.trim().length >= 10 &&
+    Boolean(packageId) &&
+    Boolean(expireDate) &&
+    !checkingUser &&
+    !dupOwner;
+
   const canCreate = me?.permissions.includes("clients.create");
   const filteredZones = popId ? zones.filter((z) => z.popId === popId) : zones;
   const filteredAreas = zoneId ? areas.filter((a) => a.zoneId === zoneId) : popId ? areas.filter((a) => a.popId === popId) : areas;
@@ -219,10 +253,11 @@ export default function ClientsPage() {
           <option value="expired">Expired</option>
           <option value="online">Online</option>
           <option value="offline">Offline</option>
+          <option value="blocked">Locked</option>
           <option value="disabled">Disabled</option>
         </select>
         {canCreate && (
-          <button type="button" className="sc-btn primary" onClick={openWizard}>
+          <button type="button" className="sc-btn primary" style={{ marginLeft: "auto" }} onClick={openWizard}>
             {t(lang, "addClientBtn")}
           </button>
         )}
@@ -242,9 +277,9 @@ export default function ClientsPage() {
                   <td>{c.name}</td>
                   <td>{c.pppoeUsername}</td>
                   <td>{c.phone}</td>
-                  <td><span className={`pill ${PILL[c.status] ?? "gray"}`}>{LABEL[c.status] ?? c.status}</span></td>
+                  <td><span className={`pill ${PILL[c.status] ?? "gray"}`}>{LABEL[c.status] ?? formatStatusLabel(c.status)}</span></td>
                   <td>{formatBDT(Number(c.duePaisa))}</td>
-                  <td>{c.expiresOn ?? "—"}</td>
+                  <td>{formatDisplayDate(c.expiresOn)}</td>
                 </tr>
               ))}
               {rows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
@@ -280,6 +315,11 @@ export default function ClientsPage() {
             </div>
 
             {wizErr && <div className="error" style={{ marginBottom: 12 }}>{wizErr}</div>}
+            {dupOwner && step === 1 && (
+              <div className="error" style={{ marginBottom: 12 }}>
+                {t(lang, "dupUsernameErr")} {dupOwner}
+              </div>
+            )}
 
             {step === 1 && (
               <div className="form" style={{ maxWidth: "100%" }}>
@@ -397,7 +437,7 @@ export default function ClientsPage() {
                   </button>
                 )}
                 {step === 1 && (
-                  <button type="button" className="sc-btn primary" onClick={nextFromStep1}>
+                  <button type="button" className="sc-btn primary" disabled={!step1Valid} onClick={nextFromStep1}>
                     {t(lang, "nextBtn")}
                   </button>
                 )}

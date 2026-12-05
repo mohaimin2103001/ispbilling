@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { Shell, useAppShell } from "../components/Shell";
 import { api } from "../lib/api";
+import { formatDisplayDate, formatStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 
 interface RouterSummary {
@@ -324,7 +325,7 @@ export default function DashboardPage() {
                 <tbody>
                   {d.expiryForecast.map((f) => (
                     <tr key={f.date}>
-                      <td>{f.date}</td>
+                      <td>{formatDisplayDate(f.date)}</td>
                       <td>{f.count}</td>
                       <td>{formatBDT(f.totalBillPaisa)}</td>
                     </tr>
@@ -343,7 +344,7 @@ export default function DashboardPage() {
                   <thead><tr><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "statusCol")}</th></tr></thead>
                   <tbody>
                     {recentClients.map((c) => (
-                      <tr key={c.id}><td>{c.name}</td><td>{c.pppoeUsername}</td><td><span className="pill gray">{c.status}</span></td></tr>
+                      <tr key={c.id}><td>{c.name}</td><td>{c.pppoeUsername}</td><td><span className="pill gray">{formatStatusLabel(c.status)}</span></td></tr>
                     ))}
                     {recentClients.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
