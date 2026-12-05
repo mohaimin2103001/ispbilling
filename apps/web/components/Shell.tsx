@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError, type Me } from "../lib/api";
 import { t, type DictKey, type Lang } from "../lib/i18n";
+import { BrandMark, BrandWordmark } from "./BrandMark";
 
 const NAV_ITEMS: { key: DictKey; href: string }[] = [
   { key: "dashboard", href: "/" },
@@ -73,6 +74,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const [currentBranchId, setCurrentBranchId] = useState<string | null>(null);
   const [bizName, setBizName] = useState("AutoNovaQ ISP");
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
+  const [logoBroken, setLogoBroken] = useState(false);
   const [planSub, setPlanSub] = useState("Starter");
 
   // Popovers & Less-Info modal
@@ -126,7 +128,10 @@ export function Shell({ children }: { children: ReactNode }) {
     api<{ profile: { companyName: string; logoDataUrl: string | null; planName: string }; usedClients: number; effectiveClientLimit: number }>("/v1/merchant/profile")
       .then((p) => {
         if (p.profile.companyName) setBizName(p.profile.companyName);
-        if (p.profile.logoDataUrl) setLogoUrl(p.profile.logoDataUrl);
+        if (p.profile.logoDataUrl) {
+          setLogoUrl(p.profile.logoDataUrl);
+          setLogoBroken(false);
+        }
         setPlanSub(`${p.profile.planName} · ${p.usedClients} / ${p.effectiveClientLimit} users`);
       })
       .catch(() => {});
@@ -243,7 +248,10 @@ export function Shell({ children }: { children: ReactNode }) {
 
         <div className="main">
           <header className="topbar">
-            <Link href="/" className="topbar-brand">{t(lang, "appName")}</Link>
+            <Link href="/" className="topbar-brand">
+              <BrandMark size={30} />
+              <BrandWordmark />
+            </Link>
 
             <div className="topbar-search">
               <input
@@ -294,7 +302,9 @@ export function Shell({ children }: { children: ReactNode }) {
               <div style={{ position: "relative" }}>
                 <button type="button" className="profile-btn" onClick={() => { setMenuOpen(!menuOpen); setNotifOpen(false); }}>
                   <div className="avatar-circle">
-                    {logoUrl ? <img src={logoUrl} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : initials}
+                    {logoUrl && !logoBroken ? (
+                      <img src={logoUrl} alt="" onError={() => setLogoBroken(true)} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                    ) : initials}
                   </div>
                   <div style={{ lineHeight: 1.15 }}>
                     <div style={{ fontSize: 13, fontWeight: 700 }}>{me?.role === "merchant" ? bizName : (me?.name ?? "…")}</div>
@@ -306,7 +316,11 @@ export function Shell({ children }: { children: ReactNode }) {
                 {menuOpen && (
                   <div className="profile-menu">
                     <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 10px", background: "rgba(255,255,255,.06)", borderRadius: 10, marginBottom: 10 }}>
-                      <div className="avatar-circle">{initials}</div>
+                      <div className="avatar-circle">
+                        {logoUrl && !logoBroken ? (
+                          <img src={logoUrl} alt="" onError={() => setLogoBroken(true)} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                        ) : initials}
+                      </div>
                       <div>
                         <div style={{ fontWeight: 700, fontSize: 14 }}>{bizName}</div>
                         {!isReseller && <div style={{ fontSize: 12, color: "#9db8ae" }}>{t(lang, "currentBranch")}: {currentBranchName}</div>}

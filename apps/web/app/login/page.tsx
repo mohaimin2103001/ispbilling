@@ -1,6 +1,7 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
+import { BrandMark, BrandWordmark } from "../../components/BrandMark";
 import { api } from "../../lib/api";
 
 export default function LoginPage() {
@@ -25,6 +26,10 @@ export default function LoginPage() {
 
   return (
     <div className="login-wrap">
+      <div className="login-brand">
+        <BrandMark size={64} />
+        <BrandWordmark large />
+      </div>
       <form className="login-card" onSubmit={onSubmit}>
         <h2>লগইন</h2>
         <p style={{ color: "var(--muted)", margin: 0 }}>ISP Billing প্যানেলে প্রবেশ করুন</p>
