@@ -14,6 +14,7 @@ const NAV_ITEMS: { key: DictKey; href: string }[] = [
   { key: "mikrotik", href: "/mikrotik/" },
   { key: "onlineOfflineNav", href: "/online/" },
   { key: "olt", href: "/olt/" },
+  { key: "networkDiagramNav", href: "/network-diagram/" },
   { key: "popZoneArea", href: "/hierarchy/" },
   { key: "ipLog", href: "/ip-logs/" },
   { key: "collect", href: "/collect/" },

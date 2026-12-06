@@ -807,3 +807,195 @@ network.get("/ip-logs/client/:clientId", requirePermission("iplog.view"), async 
     FROM ip_sessions WHERE client_id = ${clientId} ORDER BY started_at DESC LIMIT 100`);
   return c.json({ items });
 });
+
+/* ───────── Feature 36: Auto Network Diagram (MikroTik -> OLT -> PON -> ONU) ───────── */
+network.get("/network-diagram", requirePermission("olt.view"), async (c) => {
+  const user = c.get("user");
+  const branchId = user.role === "merchant" ? (c.req.query("branchId") || null) : getBranchScope(user);
+
+  const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const routers = await tx<{
+      id: string;
+      name: string;
+      boardModel: string | null;
+      status: string;
+      branchId: string | null;
+    }[]>`
+      SELECT id, name, board_model AS "boardModel", status, branch_id AS "branchId"
+      FROM routers
+      WHERE (${branchId}::uuid IS NULL OR branch_id = ${branchId})
+      ORDER BY name ASC`;
+
+    const olts = await tx<{
+      id: string;
+      name: string;
+      host: string;
+      routerId: string | null;
+      uplinkPort: string | null;
+      brand: string;
+      ponType: "epon" | "gpon" | "generic";
+      status: string;
+      branchId: string | null;
+    }[]>`
+      SELECT id, name, host, router_id AS "routerId", uplink_port AS "uplinkPort",
+             brand, pon_type AS "ponType", status, branch_id AS "branchId"
+      FROM olts
+      WHERE (${branchId}::uuid IS NULL OR branch_id = ${branchId})
+      ORDER BY created_at ASC`;
+
+    const ponAggs = await tx<{
+      oltId: string;
+      ponPort: string;
+      onlineCount: number;
+      totalCount: number;
+    }[]>`
+      SELECT olt_id AS "oltId", pon_port AS "ponPort",
+             COUNT(*) FILTER (WHERE status = 'online')::int AS "onlineCount",
+             COUNT(*)::int AS "totalCount"
+      FROM olt_onus
+      GROUP BY olt_id, pon_port
+      ORDER BY pon_port ASC`;
+
+    const alerts = await tx<{
+      id: string;
+      oltId: string;
+      onuId: string | null;
+      alertType: string;
+      messageKey: string;
+      createdAt: string;
+    }[]>`
+      SELECT id, olt_id AS "oltId", onu_id AS "onuId", alert_type AS "alertType",
+             message_key AS "messageKey", created_at AS "createdAt"
+      FROM olt_alerts
+      WHERE acknowledged = false AND alert_type IN ('fiber_cut', 'olt_down')
+      ORDER BY created_at DESC LIMIT 30`;
+
+    const ponByOlt = new Map<string, { ponPort: string; onlineCount: number; totalCount: number; capacity: number }[]>();
+    for (const p of ponAggs) {
+      const olt = olts.find((o) => o.id === p.oltId);
+      const cap = olt?.ponType === "gpon" ? 128 : 64;
+      const arr = ponByOlt.get(p.oltId) ?? [];
+      arr.push({ ponPort: p.ponPort, onlineCount: p.onlineCount, totalCount: p.totalCount, capacity: cap });
+      ponByOlt.set(p.oltId, arr);
+    }
+
+    const enrichedOlts = olts.map((o) => {
+      const ponPorts = ponByOlt.get(o.id) ?? [];
+      return {
+        ...o,
+        ponPorts,
+        onlineOnus: ponPorts.reduce((s, p) => s + p.onlineCount, 0),
+        totalOnus: ponPorts.reduce((s, p) => s + p.totalCount, 0),
+      };
+    });
+
+    const enrichedRouters = routers.map((r) => {
+      const rOlts = enrichedOlts.filter((o) => o.routerId === r.id);
+      const onlineOnus = rOlts.reduce((s, o) => s + o.onlineOnus, 0);
+      const totalOnus = rOlts.reduce((s, o) => s + o.totalOnus, 0);
+      return {
+        ...r,
+        oltCount: rOlts.length,
+        onlineOnus,
+        offlineOnus: Math.max(0, totalOnus - onlineOnus),
+      };
+    });
+
+    return { routers: enrichedRouters, olts: enrichedOlts, alerts };
+  });
+
+  return c.json(data);
+});
+
+network.patch(
+  "/network-diagram/connections",
+  requirePermission("olt.manage"),
+  zValidator("json", z.object({
+    routerId: z.string().uuid(),
+    links: z.array(z.object({
+      oltId: z.string().uuid(),
+      uplinkPort: z.string().trim().max(64).nullable(),
+    })).min(1).max(100),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      for (const l of b.links) {
+        await tx`
+          UPDATE olts
+          SET router_id = ${b.routerId}, uplink_port = ${l.uplinkPort || null}
+          WHERE id = ${l.oltId}`;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "network.connections_updated",
+        entity: "router",
+        entityId: b.routerId,
+        diff: { count: b.links.length },
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+network.get("/network-diagram/search", requirePermission("olt.view"), async (c) => {
+  const q = (c.req.query("q") ?? "").trim();
+  if (!q) return c.json({ kind: "not_found" });
+
+  const hit = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
+    // 1. Exact or partial PPPoE username match
+    const [onu] = await tx<{
+      onuId: string;
+      oltId: string;
+      routerId: string | null;
+      ponPort: string;
+      status: string;
+      clientId: string;
+      pppoeUsername: string;
+    }[]>`
+      SELECT u.id AS "onuId", u.olt_id AS "oltId", o.router_id AS "routerId",
+             u.pon_port AS "ponPort", u.status, cl.id AS "clientId",
+             cl.pppoe_username::text AS "pppoeUsername"
+      FROM olt_onus u
+      JOIN olts o ON o.id = u.olt_id
+      JOIN clients cl ON cl.id = u.client_id
+      WHERE cl.deleted_at IS NULL
+        AND LOWER(cl.pppoe_username::text) = LOWER(${q})
+      LIMIT 1`;
+    if (onu) return { kind: "pppoe" as const, ...onu };
+
+    // 2. OLT name search
+    const [olt] = await tx<{ oltId: string; routerId: string | null; name: string }[]>`
+      SELECT id AS "oltId", router_id AS "routerId", name
+      FROM olts
+      WHERE name ILIKE ${`%${q}%`}
+      ORDER BY created_at ASC LIMIT 1`;
+    if (olt) return { kind: "olt" as const, ...olt };
+
+    // 3. Partial PPPoE fallback
+    const [onuPart] = await tx<{
+      onuId: string;
+      oltId: string;
+      routerId: string | null;
+      ponPort: string;
+      status: string;
+      clientId: string;
+      pppoeUsername: string;
+    }[]>`
+      SELECT u.id AS "onuId", u.olt_id AS "oltId", o.router_id AS "routerId",
+             u.pon_port AS "ponPort", u.status, cl.id AS "clientId",
+             cl.pppoe_username::text AS "pppoeUsername"
+      FROM olt_onus u
+      JOIN olts o ON o.id = u.olt_id
+      JOIN clients cl ON cl.id = u.client_id
+      WHERE cl.deleted_at IS NULL
+        AND cl.pppoe_username::text ILIKE ${`%${q}%`}
+      ORDER BY u.updated_at DESC LIMIT 1`;
+    if (onuPart) return { kind: "pppoe" as const, ...onuPart };
+
+    return { kind: "not_found" as const };
+  });
+
+  return c.json(hit);
+});
