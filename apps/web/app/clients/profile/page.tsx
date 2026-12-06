@@ -1,12 +1,11 @@
 "use client";
-import { formatBDT } from "@isp/domain";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { DateInput } from "../../../components/DateInput";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
-import { formatDisplayDate, formatStatusLabel } from "../../../lib/format";
+import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../../lib/format";
 import { t, type Lang } from "../../../lib/i18n";
 
 interface PaymentItem {
@@ -26,6 +25,23 @@ interface NoteItem {
   body: string;
   createdByName: string | null;
   createdAt: string;
+}
+
+interface ActivityItem {
+  id: string;
+  seq: number;
+  action: string;
+  diff?: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+interface IpLogItem {
+  id: string;
+  assignedIp: string | null;
+  macAddress: string | null;
+  startedAt: string;
+  endedAt: string | null;
+  terminateCause: string | null;
 }
 
 interface ProfileResponse {
@@ -52,6 +68,7 @@ interface ProfileResponse {
     lifetimeDownloadBytes: number;
   };
   clientNotes: NoteItem[];
+  activities?: ActivityItem[];
   money: { billPaisa: number; duePaisa: number; advancePaisa: number };
   googleMapsUrl: string | null;
   sessionState: { state: string; lastLogoutAt?: string | null; terminateCause?: string | null; probableReasonKey?: string };
@@ -95,9 +112,24 @@ export default function ClientProfilePage() {
   // Modals / Forms
   const [activeModal, setActiveModal] = useState<
     null | "recharge" | "due" | "advance" | "discount" | "transfer" | "replace" | "receipt"
+    | "extend" | "package" | "password" | "cycle" | "location" | "sms"
   >(null);
   const [receiptPay, setReceiptPay] = useState<PaymentItem | null>(null);
   const [replacePay, setReplacePay] = useState<PaymentItem | null>(null);
+
+  // Extended states for remaining 23 actions & logs
+  const [packages, setPackages] = useState<{ id: string; name: string; pricePaisa: number }[]>([]);
+  const [ipLogs, setIpLogs] = useState<IpLogItem[]>([]);
+  const [extendDays, setExtendDays] = useState("3");
+  const [newPkgId, setNewPkgId] = useState("");
+  const [waiveDiff, setWaiveDiff] = useState(false);
+  const [revealedPass, setRevealedPass] = useState<string | null>(null);
+  const [newPppoePass, setNewPppoePass] = useState("");
+  const [cycleDay, setCycleDay] = useState("1");
+  const [editAddr, setEditAddr] = useState("");
+  const [editLat, setEditLat] = useState("");
+  const [editLng, setEditLng] = useState("");
+  const [smsBody, setSmsBody] = useState("");
 
   // Recharge / Due / Advance / Discount states
   const [amt, setAmt] = useState("");
@@ -127,11 +159,15 @@ export default function ClientProfilePage() {
     api<ProfileResponse>(`/v1/merchant/clients/${id}/profile`)
       .then((res) => { setData(res); setErr(null); })
       .catch((e: Error) => setErr(e.message));
+    api<{ items: IpLogItem[] }>(`/v1/merchant/ip-logs/client/${id}`)
+      .then((r) => setIpLogs(r.items))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
     const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
     const id = params?.get("id") ?? null;
+    const act = params?.get("action");
     if (params?.get("routerWarn") === "1") setRouterWarn(true);
     if (!id) {
       setErr(t(lang, "missingClientIdErr"));
@@ -141,6 +177,12 @@ export default function ClientProfilePage() {
     load(id);
     api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items)).catch(() => {});
     api<{ zones: typeof zones }>("/v1/merchant/hierarchy/options").then((r) => setZones(r.zones)).catch(() => {});
+    api<{ items: typeof packages }>("/v1/merchant/packages").then((r) => setPackages(r.items)).catch(() => {});
+    if (act === "due" || act === "advance" || act === "discount" || act === "transfer" || act === "extend" || act === "package" || act === "password" || act === "cycle" || act === "location" || act === "sms") {
+      setActiveModal(act);
+    } else if (act === "ip" || act === "activity" || act === "payments") {
+      setTimeout(() => document.getElementById(`section-${act}`)?.scrollIntoView({ behavior: "smooth" }), 300);
+    }
   }, [load, lang]);
 
   useEffect(() => {
@@ -188,6 +230,17 @@ export default function ClientProfilePage() {
 
   const maxDiscCap = Number((me as { maxDiscountPaisa?: number } | null)?.maxDiscountPaisa ?? 0);
   const totalUsage = data ? data.usage.lifetimeBytes : 0;
+  const dayLeft = data?.client?.expiresOn
+    ? Math.floor((new Date(`${String(data.client.expiresOn).slice(0, 10)}T00:00:00Z`).getTime() - new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`).getTime()) / 86400000)
+    : null;
+  const quickPost = async (url: string, label: string, body?: unknown, method: "POST" | "DELETE" = "POST") => {
+    try {
+      await api(url, { method, ...(body !== undefined ? { json: body } : {}) });
+      setNotice(`${label} ✓`);
+      if (method === "DELETE") { router.push("/clients/"); return; }
+      if (clientId) load(clientId);
+    } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+  };
 
   return (
     <Shell>
@@ -212,7 +265,7 @@ export default function ClientProfilePage() {
             <div>
               <strong>{data.client.name} ({data.client.code})</strong> · PPPoE: <code>{data.client.pppoeUsername}</code> · {t(lang, "phone")}: {data.client.phone}
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
-                {t(lang, "completenessLabel")}: {data.completeness.completenessPercent}%
+                {t(lang, "completenessLabel")}: {formatNum(data.completeness.completenessPercent, lang)}%
                 {data.completeness.missingFields.length > 0 && ` · ${t(lang, "missingLabel")}: ${data.completeness.missingFields.join(", ")}`}
               </div>
             </div>
@@ -223,16 +276,23 @@ export default function ClientProfilePage() {
           <div className="stats" style={{ marginBottom: 16 }}>
             <div className="stat">
               <div className="k">{t(lang, "billBucketLabel")}</div>
-              <div className="v">{formatBDT(data.money.billPaisa)}</div>
-              <div className="sub">{data.client.packageName} · {t(lang, "expireDate")}: {formatDisplayDate(data.client.expiresOn, lang)}</div>
+              <div className="v">{formatMoney(data.money.billPaisa, lang)}</div>
+              <div className="sub">
+                {data.client.packageName} · {t(lang, "expireDate")}: {formatDisplayDate(data.client.expiresOn, lang)}
+                {dayLeft !== null && (
+                  <span style={{ marginLeft: 8, color: dayLeft < 0 ? "var(--red)" : "var(--muted)", fontWeight: 600 }}>
+                    ({t(lang, "dayLeftCol")}: {formatNum(dayLeft, lang)})
+                  </span>
+                )}
+              </div>
             </div>
             <div className="stat">
               <div className="k">{t(lang, "advanceBucketLabel")}</div>
-              <div className="v" style={{ color: "var(--green-600)" }}>{formatBDT(data.money.advancePaisa)}</div>
+              <div className="v" style={{ color: "var(--green-600)" }}>{formatMoney(data.money.advancePaisa, lang)}</div>
             </div>
             <div className="stat">
               <div className="k">{t(lang, "dueBucketLabel")}</div>
-              <div className="v" style={{ color: "var(--red)" }}>{formatBDT(data.money.duePaisa)}</div>
+              <div className="v" style={{ color: "var(--red)" }}>{formatMoney(data.money.duePaisa, lang)}</div>
             </div>
           </div>
 
@@ -246,13 +306,24 @@ export default function ClientProfilePage() {
             <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.advancePaisa / 100)); setErr(null); setActiveModal("advance"); }}>{t(lang, "advanceApplyTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => { setAmt(""); setErr(null); setActiveModal("discount"); }}>{t(lang, "discountTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => { setTargetResellerId(""); setTargetZoneId(""); setTransferReason(""); setErr(null); setActiveModal("transfer"); }}>{t(lang, "transferTitle")}</button>
-            <button type="button" className="sc-btn" onClick={async () => {
-              try {
-                await api(`/v1/merchant/clients/${clientId}/${data.client.status === "blocked" ? "unlock" : "lock"}`, { method: "POST" });
-                load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-            }}>{data.client.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOnBtn"), { enabled: true })}>{t(lang, "lineOnBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOffBtn"), { enabled: false })}>{t(lang, "lineOffBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/${data.client.status === "blocked" ? "unlock" : "lock"}`, data.client.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn"))}>
+              {data.client.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")}
+            </button>
+            <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/${data.client.status === "inactive" ? "reactivate" : "inactive"}`, data.client.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn"))}>
+              {data.client.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")}
+            </button>
+            <button type="button" className="sc-btn" onClick={() => { setErr(null); setActiveModal("extend"); }}>{t(lang, "extendExpireBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setNewPkgId(String(data.client.packageId ?? "")); setWaiveDiff(false); setErr(null); setActiveModal("package"); }}>{t(lang, "packageChangeBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => quickPost("/v1/merchant/online/session-clear", t(lang, "sessionClearBtn"), { clientId })}>{t(lang, "sessionClearBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/push-secret`, t(lang, "mikrotikResyncBtn"))}>{t(lang, "mikrotikResyncBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setRevealedPass(null); setNewPppoePass(""); setErr(null); setActiveModal("password"); }}>{t(lang, "pppoePassBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setCycleDay(String(data.client.billDay ?? 1)); setWaiveDiff(false); setErr(null); setActiveModal("cycle"); }}>{t(lang, "billCycleBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setEditAddr(String(data.client.address ?? "")); setEditLat(data.client.latitude != null ? String(data.client.latitude) : ""); setEditLng(data.client.longitude != null ? String(data.client.longitude) : ""); setErr(null); setActiveModal("location"); }}>{t(lang, "editLocationBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setSmsBody(""); setErr(null); setActiveModal("sms"); }}>{t(lang, "sendSmsTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${clientId}&clientName=${encodeURIComponent(data.client.name)}&pppoe=${encodeURIComponent(data.client.pppoeUsername)}`)}>{t(lang, "createTicketBtn")}</button>
+            <button type="button" className="sc-btn" style={{ color: "var(--red)" }} onClick={() => { if (window.confirm(t(lang, "confirmTrashMsg"))) quickPost(`/v1/merchant/clients/${clientId}`, t(lang, "trashBtn"), undefined, "DELETE"); }}>{t(lang, "trashBtn")}</button>
           </div>
 
           <div className="grid-2">
@@ -343,7 +414,7 @@ export default function ClientProfilePage() {
           </div>
 
           {/* Payment History with Received By, Receipt & Replace */}
-          <div className="card" style={{ marginTop: 16 }}>
+          <div id="section-payments" className="card" style={{ marginTop: 16 }}>
             <h3>{t(lang, "paymentHistoryTitle")}</h3>
             <div className="table-wrap" style={{ marginTop: 10 }}>
               <table>
@@ -360,7 +431,7 @@ export default function ClientProfilePage() {
                   {data.payments.map((p) => (
                     <tr key={p.id}>
                       <td>{new Date(p.receivedAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
-                      <td>{formatBDT(Number(p.amountPaisa))}</td>
+                      <td>{formatMoney(Number(p.amountPaisa), lang)}</td>
                       <td>{p.method}</td>
                       <td>{p.receivedBy ? `${p.receivedBy.name} (${p.receivedBy.role} · ${p.receivedBy.panel})` : "—"}</td>
                       <td style={{ display: "flex", gap: 6 }}>
@@ -401,6 +472,51 @@ export default function ClientProfilePage() {
                 </div>
               ))}
               {data.clientNotes.length === 0 && <div style={{ color: "var(--muted)", fontSize: 13 }}>{t(lang, "noData")}</div>}
+            </div>
+          </div>
+
+          {/* Session / IP Log & Client Activity History */}
+          <div className="grid-2" style={{ marginTop: 16 }}>
+            <div id="section-ip" className="card">
+              <h3>{t(lang, "ipLogBtn")}</h3>
+              <div className="table-wrap" style={{ marginTop: 10 }}>
+                <table>
+                  <thead>
+                    <tr><th>IP</th><th>MAC</th><th>{t(lang, "dateCol")}</th><th>{t(lang, "lastLogoutReasonLabel")}</th></tr>
+                  </thead>
+                  <tbody>
+                    {ipLogs.map((s) => (
+                      <tr key={s.id}>
+                        <td><code>{s.assignedIp ?? "—"}</code></td>
+                        <td><code>{s.macAddress ?? "—"}</code></td>
+                        <td style={{ fontSize: 12 }}>{new Date(s.startedAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
+                        <td>{fmtLogoutReason(s.terminateCause, lang)}</td>
+                      </tr>
+                    ))}
+                    {ipLogs.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="section-activity" className="card">
+              <h3>{t(lang, "activityHistoryTitle")}</h3>
+              <div className="table-wrap" style={{ marginTop: 10 }}>
+                <table>
+                  <thead>
+                    <tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "actionsCol")}</th></tr>
+                  </thead>
+                  <tbody>
+                    {(data.activities ?? []).map((a) => (
+                      <tr key={a.id}>
+                        <td style={{ fontSize: 12 }}>{new Date(a.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
+                        <td><code>{a.action}</code></td>
+                      </tr>
+                    ))}
+                    {(data.activities ?? []).length === 0 && <tr><td colSpan={2} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         </>
@@ -512,7 +628,7 @@ export default function ClientProfilePage() {
         <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3>{t(lang, "discountTitle")}</h3>
-            <p style={{ fontSize: 13, color: "var(--muted)" }}>{t(lang, "yourDiscountCapLabel")}: {formatBDT(maxDiscCap)}</p>
+            <p style={{ fontSize: 13, color: "var(--muted)" }}>{t(lang, "yourDiscountCapLabel")}: {formatMoney(maxDiscCap, lang)}</p>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
@@ -593,7 +709,7 @@ export default function ClientProfilePage() {
               <div className="card">
                 <div className="label">{t(lang, "wrongClientLabel")}</div>
                 <strong>{data.client.name}</strong>
-                <div>{formatBDT(Number(replacePay.amountPaisa))} · {replacePay.method}</div>
+                <div>{formatMoney(Number(replacePay.amountPaisa), lang)} · {replacePay.method}</div>
               </div>
               <div className="card">
                 <div className="label">{t(lang, "correctClientLabel")}</div>
@@ -633,13 +749,172 @@ export default function ClientProfilePage() {
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3>{t(lang, "receiptBtn")}</h3>
             <p><strong>{data.client.name}</strong> ({data.client.code})</p>
-            <p>{t(lang, "amountTakaLabel")}: <strong>{formatBDT(Number(receiptPay.amountPaisa))}</strong></p>
+            <p>{t(lang, "amountTakaLabel")}: <strong>{formatMoney(Number(receiptPay.amountPaisa), lang)}</strong></p>
             <p>{t(lang, "methodCol")}: {receiptPay.method} {receiptPay.trxId ? `· ${receiptPay.trxId}` : ""}</p>
             <p>{t(lang, "receivedByCol")}: {receiptPay.receivedBy ? `${receiptPay.receivedBy.name} (${receiptPay.receivedBy.role} · ${receiptPay.receivedBy.panel})` : "—"}</p>
             <p>{t(lang, "dateCol")}: {new Date(receiptPay.receivedAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</p>
             <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 10 }}>
               <button type="button" className="sc-btn primary" onClick={() => setActiveModal(null)}>{t(lang, "closeBtn")}</button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Expire Extension Modal */}
+      {activeModal === "extend" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "extendExpireBtn")}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              await quickPost("/v1/merchant/billing/extend-expire", t(lang, "extendExpireBtn"), { clientId, days: Number(extendDays) });
+              setActiveModal(null);
+            }}>
+              <label>{t(lang, "daysLabel")}<input type="number" min={1} max={10} required value={extendDays} onChange={(e) => setExtendDays(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "confirmActionBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Package Change Modal */}
+      {activeModal === "package" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "packageChangeBtn")}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              await quickPost(`/v1/merchant/clients/${clientId}/package-change`, t(lang, "packageChangeBtn"), { packageId: newPkgId, waiveDifference: waiveDiff });
+              setActiveModal(null);
+            }}>
+              <label>{t(lang, "packageLabel")}
+                <select required value={newPkgId} onChange={(e) => setNewPkgId(e.target.value)}>
+                  <option value="">{t(lang, "selectShort")}</option>
+                  {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatMoney(p.pricePaisa, lang)})</option>)}
+                </select>
+              </label>
+              {me?.role === "merchant" && (
+                <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <input type="checkbox" checked={waiveDiff} onChange={(e) => setWaiveDiff(e.target.checked)} />
+                  <span>{t(lang, "waiveDiffLabel")}</span>
+                </label>
+              )}
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary" disabled={!newPkgId}>{t(lang, "confirmActionBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* PPPoE Password Reveal & Change Modal */}
+      {activeModal === "password" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "pppoePassBtn")}: {data.client.pppoeUsername}</h3>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
+              <code>{revealedPass ?? "••••••"}</code>
+              <button type="button" className="sc-btn" onClick={async () => {
+                try {
+                  const res = await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" });
+                  setRevealedPass(res.password);
+                } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              }}>{t(lang, "revealPassBtn")}</button>
+            </div>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              await quickPost(`/v1/merchant/clients/${clientId}/pppoe-password`, t(lang, "changePassBtn"), { newPassword: newPppoePass });
+              setActiveModal(null);
+            }}>
+              <label>{t(lang, "newPasswordLabel")}<input required minLength={4} value={newPppoePass} onChange={(e) => setNewPppoePass(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "changePassBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bill Cycle / Date Change Modal */}
+      {activeModal === "cycle" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "billCycleBtn")}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              await quickPost("/v1/merchant/billing/cycle-change", t(lang, "billCycleBtn"), { clientId, newBillDay: Number(cycleDay), waiveGapCharge: waiveDiff });
+              setActiveModal(null);
+            }}>
+              <label>{t(lang, "dayOfMonthLabel")}<input type="number" min={1} max={28} required value={cycleDay} onChange={(e) => setCycleDay(e.target.value)} /></label>
+              {me?.role === "merchant" && (
+                <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <input type="checkbox" checked={waiveDiff} onChange={(e) => setWaiveDiff(e.target.checked)} />
+                  <span>{t(lang, "waiveDiffLabel")}</span>
+                </label>
+              )}
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Location Modal */}
+      {activeModal === "location" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "editLocationBtn")}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api(`/v1/merchant/clients/${clientId}`, {
+                  method: "PATCH",
+                  json: {
+                    address: editAddr || null,
+                    latitude: editLat ? Number(editLat) : null,
+                    longitude: editLng ? Number(editLng) : null,
+                  },
+                });
+                setActiveModal(null);
+                setNotice(`${t(lang, "editLocationBtn")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "addressLabel")}<input value={editAddr} onChange={(e) => setEditAddr(e.target.value)} /></label>
+              <label>{t(lang, "latitudeLabel")}<input type="number" step="any" value={editLat} onChange={(e) => setEditLat(e.target.value)} /></label>
+              <label>{t(lang, "longitudeLabel")}<input type="number" step="any" value={editLng} onChange={(e) => setEditLng(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Send SMS Modal */}
+      {activeModal === "sms" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "sendSmsTitle")}: {data.client.phone}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              await quickPost("/v1/merchant/sms/send", t(lang, "sendSmsTitle"), { to: data.client.phone, body: smsBody.trim(), clientId });
+              setActiveModal(null);
+            }}>
+              <label>{t(lang, "smsMessageLabel")}<textarea rows={3} required value={smsBody} onChange={(e) => setSmsBody(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "sendSms")}</button>
+              </div>
+            </form>
           </div>
         </div>
       )}

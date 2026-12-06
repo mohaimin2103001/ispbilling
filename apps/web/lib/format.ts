@@ -1,3 +1,4 @@
+import { formatBDT } from "@isp/domain";
 import type { Lang } from "./i18n";
 
 const MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -6,6 +7,15 @@ const BN_DIGITS = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮"
 
 export function toBanglaDigits(input: string | number): string {
   return String(input).replace(/\d/g, (d) => BN_DIGITS[Number(d)] ?? d);
+}
+
+export function formatMoney(paisa: number | string, lang: Lang = "en"): string {
+  const s = formatBDT(Number(paisa || 0));
+  return lang === "bn" ? toBanglaDigits(s) : s;
+}
+
+export function formatNum(n: number | string, lang: Lang = "en"): string {
+  return lang === "bn" ? toBanglaDigits(n) : String(n);
 }
 
 /** Format YYYY-MM-DD or ISO timestamp as "10 Dec 2026" (or Bangla equivalent). */

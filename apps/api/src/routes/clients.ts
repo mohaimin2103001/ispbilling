@@ -13,44 +13,75 @@ import { getBranchScope, requirePermission } from "../middleware.js";
 export const clients = new Hono<AppEnv>();
 
 // Lists NEVER include secrets. Password is only available through the audited reveal endpoint.
-const COLUMNS = `id, code, name, phone, address, pppoe_username AS "pppoeUsername", package_id AS "packageId",
-  bill_day AS "billDay", status, due_paisa AS "duePaisa", advance_paisa AS "advancePaisa", expires_on AS "expiresOn", version`;
+const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "pppoeUsername",
+  c.package_id AS "packageId", p.name AS "packageName", p.price_paisa AS "packagePricePaisa",
+  c.discount_paisa AS "discountPaisa", GREATEST(0, p.price_paisa - c.discount_paisa) AS "billPaisa",
+  c.zone_id AS "zoneId", z.name AS "zoneName",
+  c.reseller_id AS "resellerId", u.name AS "resellerName",
+  c.bill_day AS "billDay", c.status, c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
+  to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
+  (c.expires_on - (now() AT TIME ZONE 'Asia/Dhaka')::date)::int AS "dayLeft",
+  c.version`;
+
+const CLIENT_FROM = `FROM clients c
+  JOIN packages p ON p.id = c.package_id
+  LEFT JOIN zones z ON z.id = c.zone_id
+  LEFT JOIN users u ON u.id = c.reseller_id`;
 
 clients.get("/", requirePermission("clients.view"), zValidator("query", z.object({
   q: z.string().trim().max(100).optional(),
   status: z.enum(["active", "expired", "due", "inactive", "blocked", "disabled", "left", "online", "offline"]).optional(),
   due: z.coerce.boolean().optional(),
+  zoneId: z.string().uuid().optional(),
+  packageId: z.string().uuid().optional(),
+  resellerId: z.string().uuid().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).optional(),
 })), async (c) => {
   const user = c.get("user");
-  const { q, status, due } = c.req.valid("query");
+  const { q, status, due, zoneId, packageId, resellerId, page, pageSize } = c.req.valid("query");
   const policy = clientQueryPolicy({ granted: user.permissions, entitlements: new Set() }, q);
   if (!policy.allowed) throw new HTTPException(403, { message: policy.reason });
   const branchScope = getBranchScope(user);
+  const limit = Math.min(pageSize ?? policy.limit, policy.limit);
+  const offset = (page - 1) * limit;
 
-  const rows = await tenantTx(c.get("deps").sql, user, (tx) =>
-    tx.unsafe(
-      `SELECT ${COLUMNS} FROM clients
-       WHERE deleted_at IS NULL
-         AND approval_status = 'approved'
-         AND ($1::text IS NULL OR name ILIKE '%'||$1||'%' OR pppoe_username::text ILIKE '%'||$1||'%' OR phone LIKE '%'||$1||'%' OR address ILIKE '%'||$1||'%')
+  const { rows, total } = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const whereSql = `
+       WHERE c.deleted_at IS NULL
+         AND c.approval_status = 'approved'
+         AND ($1::text IS NULL OR c.name ILIKE '%'||$1||'%' OR c.pppoe_username::text ILIKE '%'||$1||'%' OR c.phone LIKE '%'||$1||'%' OR c.address ILIKE '%'||$1||'%')
          AND ($2::text IS NULL
-              OR ($2 = 'due' AND status IN ('active', 'due') AND due_paisa > 0 AND client_type <> 'free')
-              OR ($2 = 'online' AND is_online = true)
-              OR ($2 = 'offline' AND is_online = false AND is_inactive = false)
-              OR ($2 NOT IN ('due', 'online', 'offline') AND status = $2))
-         AND (NOT $3::boolean OR due_paisa > 0)
-         AND ($5::uuid IS NULL OR branch_id = $5)
-       ORDER BY created_at DESC LIMIT $4`,
-      [q ?? null, status ?? null, due ?? false, policy.limit, branchScope],
-    ),
-  );
-  return c.json({ items: rows, mode: policy.mode });
+              OR ($2 = 'due' AND c.status IN ('active', 'due') AND c.due_paisa > 0 AND c.client_type <> 'free')
+              OR ($2 = 'online' AND c.is_online = true)
+              OR ($2 = 'offline' AND c.is_online = false AND c.is_inactive = false)
+              OR ($2 NOT IN ('due', 'online', 'offline') AND c.status = $2))
+         AND (NOT $3::boolean OR c.due_paisa > 0)
+         AND ($4::uuid IS NULL OR c.branch_id = $4)
+         AND ($5::uuid IS NULL OR c.zone_id = $5)
+         AND ($6::uuid IS NULL OR c.package_id = $6)
+         AND ($7::uuid IS NULL OR c.reseller_id = $7)`;
+    const params = [q ?? null, status ?? null, due ?? false, branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null];
+    const [cnt] = await tx.unsafe<{ total: string }[]>(
+      `SELECT COUNT(*) AS total FROM clients c ${whereSql}`,
+      params,
+    );
+    const items = await tx.unsafe(
+      `SELECT ${COLUMNS}
+       ${CLIENT_FROM}
+       ${whereSql}
+       ORDER BY c.created_at DESC LIMIT $8 OFFSET $9`,
+      [...params, limit, offset],
+    );
+    return { rows: items, total: Number(cnt?.total ?? 0) };
+  });
+  return c.json({ items: rows, mode: policy.mode, total, page, totalPages: Math.max(1, Math.ceil(total / limit)) });
 });
 
 clients.get("/:id", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
   const [row] = await tenantTx(c.get("deps").sql, user, (tx) =>
-    tx.unsafe(`SELECT ${COLUMNS} FROM clients WHERE id = $1 AND deleted_at IS NULL`, [c.req.param("id")]),
+    tx.unsafe(`SELECT ${COLUMNS} ${CLIENT_FROM} WHERE c.id = $1 AND c.deleted_at IS NULL`, [c.req.param("id")]),
   );
   if (!row) throw new HTTPException(404, { message: "client not found" });
   return c.json(row);

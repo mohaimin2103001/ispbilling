@@ -978,6 +978,7 @@ const BulkActionEnum = z.enum([
   "package_change",
   "zone_transfer",
   "pop_transfer",
+  "box_assign",
   "reseller_assign",
   "line_enable",
   "line_disable",
@@ -1034,6 +1035,7 @@ clientsV2.post(
     packageId: z.string().uuid().optional(),
     zoneId: z.string().uuid().optional(),
     popId: z.string().uuid().optional(),
+    boxId: z.string().uuid().optional(),
     resellerId: z.string().uuid().nullable().optional(),
     templateCode: z.string().optional(),
   })),
@@ -1095,6 +1097,8 @@ clientsV2.post(
             await tx`UPDATE clients SET zone_id = ${b.zoneId}, version = version + 1 WHERE id = ${cid}`;
           } else if (b.action === "pop_transfer" && b.popId) {
             await tx`UPDATE clients SET pop_id = ${b.popId}, version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "box_assign" && b.boxId) {
+            await tx`UPDATE clients SET splitter_box_id = ${b.boxId}, version = version + 1 WHERE id = ${cid}`;
           } else if (b.action === "reseller_assign") {
             await tx`UPDATE clients SET reseller_id = ${b.resellerId ?? null}, version = version + 1 WHERE id = ${cid}`;
           } else if (b.action === "line_disable") {
@@ -1302,5 +1306,91 @@ clientsV2.patch(
       });
     });
     return c.json({ ok: true });
+  },
+);
+
+clientsV2.post(
+  "/:id/line",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({ enabled: z.boolean() })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const { enabled } = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cl] = await tx<{ is_blocked: boolean; status: string }[]>`
+        SELECT is_blocked, status FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      if (!cl) throw new HTTPException(404, { message: "client not found" });
+      if (cl.is_blocked) throw new HTTPException(409, { message: "locked client cannot change line state" });
+
+      const nextStatus = enabled ? "active" : "expired";
+      await tx`UPDATE clients SET status = ${nextStatus}, version = version + 1 WHERE id = ${id}`;
+      await enqueue(tx, user.tenantId, enabled ? "net.enable" : "net.disable", { clientId: id, reason: "manual_line_toggle" });
+      try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, { clearActiveSession: !enabled }); } catch { /* outbox */ }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: enabled ? "client.line_enabled" : "client.line_disabled",
+        entity: "client",
+        entityId: id,
+        diff: { from: cl.status, to: nextStatus },
+      });
+    });
+    return c.json({ ok: true, enabled });
+  },
+);
+
+clientsV2.post(
+  "/:id/package-change",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    packageId: z.string().uuid(),
+    waiveDifference: z.boolean().default(false),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    if (b.waiveDifference && user.role !== "merchant") {
+      throw new HTTPException(403, { message: "only merchant can waive upgrade charge" });
+    }
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cl] = await tx<{
+        package_id: string;
+        old_price: string;
+        bill_day: number;
+        expires_on: string | null;
+      }[]>`
+        SELECT c.package_id, p.price_paisa AS old_price, c.bill_day,
+               to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on
+        FROM clients c JOIN packages p ON p.id = c.package_id
+        WHERE c.id = ${id} AND c.deleted_at IS NULL FOR UPDATE`;
+      if (!cl) throw new HTTPException(404, { message: "client not found" });
+
+      const [newPkg] = await tx<{ id: string; price_paisa: string }[]>`
+        SELECT id, price_paisa FROM packages WHERE id = ${b.packageId}`;
+      if (!newPkg) throw new HTTPException(404, { message: "package not found" });
+
+      const diffMonthly = Number(newPkg.price_paisa) - Number(cl.old_price);
+      let proRataDiffPaisa = 0;
+      if (diffMonthly > 0 && !b.waiveDifference) {
+        const today = dhakaToday();
+        const remDays = cl.expires_on && cl.expires_on > today
+          ? Math.min(30, Math.round((new Date(cl.expires_on).getTime() - new Date(today).getTime()) / 86_400_000))
+          : 0;
+        proRataDiffPaisa = Math.round((diffMonthly * remDays) / 30);
+      }
+
+      await tx`UPDATE clients SET package_id = ${b.packageId}, version = version + 1 WHERE id = ${id}`;
+      try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, { clearActiveSession: true }); } catch { /* outbox */ }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.package_changed",
+        entity: "client",
+        entityId: id,
+        diff: { fromPackageId: cl.package_id, toPackageId: b.packageId, proRataDiffPaisa, waived: b.waiveDifference },
+      });
+      return { ok: true, proRataDiffPaisa };
+    });
+    return c.json(res);
   },
 );

@@ -225,7 +225,8 @@ network.get("/hierarchy/options", requirePermission("clients.view"), async (c) =
       ORDER BY name`;
     const zones = await tx`SELECT id, pop_id AS "popId", name FROM zones ORDER BY name`;
     const areas = await tx`SELECT id, pop_id AS "popId", zone_id AS "zoneId", name FROM areas ORDER BY name`;
-    return { pops, zones, areas };
+    const boxes = await tx`SELECT id, pop_id AS "popId", area_id AS "areaId", name FROM splitter_boxes ORDER BY name`;
+    return { pops, zones, areas, boxes };
   });
   return c.json(data);
 });
