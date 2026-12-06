@@ -157,10 +157,29 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
   const reactivated = client.status === "expired" && !client.is_blocked && (monthsExtended > 0 || remainingDuePaisa === 0);
   const newStatus = reactivated ? "active" : client.status === "due" && remainingDuePaisa === 0 ? "active" : client.status;
 
+  let recvName: string | null = null;
+  let recvRole: string | null = null;
+  let recvPanel: string | null = null;
+  if (p.collectorId) {
+    const [u] = await tx<{ name: string; role: string }[]>`
+      SELECT name, role FROM users WHERE id = ${p.collectorId}`;
+    if (u) {
+      recvName = u.name;
+      recvRole = u.role;
+      recvPanel = u.role === "reseller" || u.role === "sub_reseller" ? "reseller" : "merchant";
+    }
+  }
+
   const [pay] = await tx<{ id: string }[]>`
-    INSERT INTO payments (tenant_id, client_id, amount_paisa, method, channel, receiving_number, trx_id, collector_id, discount_paisa, received_at)
-    VALUES (${p.tenantId}, ${p.clientId}, ${p.amountPaisa}, ${p.method}, ${p.channel ?? "manual"},
-            ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId ?? null}, ${p.discountPaisa ?? 0}, now())
+    INSERT INTO payments (
+      tenant_id, client_id, amount_paisa, method, channel, receiving_number, trx_id,
+      collector_id, received_by_name, received_by_role, received_by_panel, discount_paisa, received_at
+    )
+    VALUES (
+      ${p.tenantId}, ${p.clientId}, ${p.amountPaisa}, ${p.method}, ${p.channel ?? "manual"},
+      ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId ?? null},
+      ${recvName}, ${recvRole}, ${recvPanel}, ${p.discountPaisa ?? 0}, now()
+    )
     RETURNING id`;
 
   await tx`
@@ -312,6 +331,7 @@ export async function runAutoExpire1159(tx: Tx, tenantId: string, today: DateStr
       AND is_blocked = false
       AND is_inactive = false
       AND no_expire = false
+      AND approval_status = 'approved'
       AND client_type = 'regular'
       AND status IN ('active', 'due')
       AND due_paisa > 0

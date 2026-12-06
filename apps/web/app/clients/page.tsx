@@ -2,6 +2,7 @@
 import { formatBDT } from "@isp/domain";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
+import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDisplayDate, formatStatusLabel } from "../../lib/format";
@@ -302,14 +303,14 @@ export default function ClientsPage() {
       <div className="toolbar">
         <input placeholder={t(lang, "globalSearchPlaceholder")} value={q} onChange={(e) => setQ(e.target.value)} />
         <select value={status} onChange={(e) => setStatus(e.target.value)}>
-          <option value="">All</option>
-          <option value="active">Active</option>
-          <option value="due">Due</option>
-          <option value="expired">Expired</option>
-          <option value="online">Online</option>
-          <option value="offline">Offline</option>
-          <option value="blocked">Locked</option>
-          <option value="disabled">Disabled</option>
+          <option value="">{t(lang, "allStatus")}</option>
+          <option value="active">{formatStatusLabel("active", lang)}</option>
+          <option value="due">{formatStatusLabel("due", lang)}</option>
+          <option value="expired">{formatStatusLabel("expired", lang)}</option>
+          <option value="online">{formatStatusLabel("online", lang)}</option>
+          <option value="offline">{formatStatusLabel("offline", lang)}</option>
+          <option value="blocked">{formatStatusLabel("blocked", lang)}</option>
+          <option value="disabled">{formatStatusLabel("disabled", lang)}</option>
         </select>
         {canCreate && (
           <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
@@ -328,7 +329,7 @@ export default function ClientsPage() {
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>Code</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "dueCard")}</th><th>{t(lang, "expireDate")}</th></tr>
+              <tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "dueCard")}</th><th>{t(lang, "expireDate")}</th></tr>
             </thead>
             <tbody>
               {rows.map((c) => (
@@ -337,9 +338,9 @@ export default function ClientsPage() {
                   <td>{c.name}</td>
                   <td>{c.pppoeUsername}</td>
                   <td>{c.phone}</td>
-                  <td><span className={`pill ${PILL[c.status] ?? "gray"}`}>{LABEL[c.status] ?? formatStatusLabel(c.status)}</span></td>
+                  <td><span className={`pill ${PILL[c.status] ?? "gray"}`}>{formatStatusLabel(c.status, lang)}</span></td>
                   <td>{formatBDT(Number(c.duePaisa))}</td>
-                  <td>{formatDisplayDate(c.expiresOn)}</td>
+                  <td>{formatDisplayDate(c.expiresOn, lang)}</td>
                 </tr>
               ))}
               {rows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
@@ -364,7 +365,7 @@ export default function ClientsPage() {
                   {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatBDT(p.pricePaisa)})</option>)}
                 </select>
               </label>
-              <label>{t(lang, "expireDate")} ★<input required type="date" value={lessExpire} onChange={(e) => setLessExpire(e.target.value)} /></label>
+              <label>{t(lang, "expireDate")} ★<DateInput required value={lessExpire} onChange={setLessExpire} /></label>
               <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 6 }}>
                 <button type="button" className="sc-btn" onClick={() => setLessOpen(false)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary" disabled={lessSaving}>{lessSaving ? t(lang, "saving") : t(lang, "save")}</button>
@@ -435,7 +436,7 @@ export default function ClientsPage() {
                 </label>
                 <label className="wiz-field">
                   <span>{t(lang, "expireDate")} <span className="wiz-star">*</span></span>
-                  <input type="date" value={expireDate} onChange={(e) => setExpireDate(e.target.value)} />
+                  <DateInput value={expireDate} onChange={setExpireDate} />
                 </label>
                 <div className="wiz-field">
                   <span>{t(lang, "connType")}</span>
@@ -545,11 +546,11 @@ export default function ClientsPage() {
                   <div className="wiz-radio-row">
                     <label>
                       <input type="radio" name="wiz_vip" checked={!vipFlag} onChange={() => setVipFlag(false)} />
-                      No
+                      {t(lang, "noLabel")}
                     </label>
                     <label>
                       <input type="radio" name="wiz_vip" checked={vipFlag} onChange={() => setVipFlag(true)} />
-                      Yes
+                      {t(lang, "yesLabel")}
                     </label>
                   </div>
                 </div>
@@ -558,11 +559,11 @@ export default function ClientsPage() {
                   <div className="wiz-radio-row">
                     <label>
                       <input type="radio" name="wiz_free" checked={!freeFlag} onChange={() => setFreeFlag(false)} />
-                      No
+                      {t(lang, "noLabel")}
                     </label>
                     <label>
                       <input type="radio" name="wiz_free" checked={freeFlag} onChange={() => setFreeFlag(true)} />
-                      Yes
+                      {t(lang, "yesLabel")}
                     </label>
                   </div>
                 </div>

@@ -25,7 +25,7 @@ export default function ClientProfilePage() {
     const id = params?.get("id") ?? null;
     if (params?.get("routerWarn") === "1") setRouterWarn(true);
     if (!id) {
-      setErr("Missing client id");
+      setErr(t(lang, "missingClientIdErr"));
       return;
     }
     api<ProfileResponse>(`/v1/merchant/clients/${id}/profile`)
@@ -51,14 +51,14 @@ export default function ClientProfilePage() {
                 </span>
               )}
             </div>
-            <span className="pill green">{formatStatusLabel(data.client.status)}</span>
+            <span className="pill green">{formatStatusLabel(data.client.status, lang)}</span>
           </div>
 
           <div className="card">
             <h3>{data.client.name} ({data.client.code})</h3>
             <p>PPPoE: <code>{data.client.pppoeUsername}</code> · {t(lang, "phone")}: {data.client.phone}</p>
-            <p>{t(lang, "packageLabel")}: <strong>{data.client.packageName}</strong> · {t(lang, "expireDate")}: <strong>{formatDisplayDate(data.client.expiresOn)}</strong> · {t(lang, "dueCard")}: {formatBDT(Number(data.client.duePaisa ?? 0))}</p>
-            <p>Session: <strong>{data.sessionState.state}</strong> {data.googleMapsUrl && <a href={data.googleMapsUrl} target="_blank" rel="noreferrer">Google Maps</a>}</p>
+            <p>{t(lang, "packageLabel")}: <strong>{data.client.packageName}</strong> · {t(lang, "expireDate")}: <strong>{formatDisplayDate(data.client.expiresOn, lang)}</strong> · {t(lang, "dueCard")}: {formatBDT(Number(data.client.duePaisa ?? 0))}</p>
+            <p>{t(lang, "sessionLabel")}: <strong>{formatStatusLabel(data.sessionState.state, lang)}</strong> {data.googleMapsUrl && <a href={data.googleMapsUrl} target="_blank" rel="noreferrer">{t(lang, "googleMapsLabel")}</a>}</p>
           </div>
         </>
       )}

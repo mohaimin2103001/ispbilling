@@ -1,10 +1,12 @@
 "use client";
 import { formatBDT } from "@isp/domain";
 import { useEffect, useState, type FormEvent } from "react";
-import { Shell } from "../../components/Shell";
+import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { t } from "../../lib/i18n";
 
 export default function ResellersPage() {
+  const { lang } = useAppShell();
   const [items, setItems] = useState<{ id: string; name: string; email: string; role: string; billingModel: string; clientCount: number; balancePaisa: number; panelStatus: string }[]>([]);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -22,7 +24,7 @@ export default function ResellersPage() {
       setName(""); setEmail(""); setPassword("");
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "Failed");
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
     }
   };
 
@@ -30,17 +32,17 @@ export default function ResellersPage() {
     <Shell>
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
       <div className="card" style={{ marginBottom: 16 }}>
-        <h3>Add Reseller</h3>
+        <h3>{t(lang, "addResellerTitle")}</h3>
         <form onSubmit={add} className="toolbar" style={{ marginTop: 10 }}>
-          <input required placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-          <input required type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} />
-          <input required type="password" minLength={10} placeholder="Password (10+ chars)" value={password} onChange={(e) => setPassword(e.target.value)} />
-          <button type="submit" className="sc-btn primary">Create Reseller</button>
+          <input required placeholder={t(lang, "nameCol")} value={name} onChange={(e) => setName(e.target.value)} />
+          <input required type="email" placeholder={t(lang, "emailInputLabel")} value={email} onChange={(e) => setEmail(e.target.value)} />
+          <input required type="password" minLength={10} placeholder={t(lang, "password10PlusPlaceholder")} value={password} onChange={(e) => setPassword(e.target.value)} />
+          <button type="submit" className="sc-btn primary">{t(lang, "createResellerBtn")}</button>
         </form>
       </div>
       <div className="table-wrap">
         <table>
-          <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Billing</th><th>Clients</th><th>Balance</th><th>Panel</th></tr></thead>
+          <thead><tr><th>{t(lang, "nameCol")}</th><th>{t(lang, "emailInputLabel")}</th><th>{t(lang, "roleLabel")}</th><th>{t(lang, "billingCol")}</th><th>{t(lang, "clientsCountCol")}</th><th>{t(lang, "balanceCol")}</th><th>{t(lang, "panelCol")}</th></tr></thead>
           <tbody>
             {items.map((r) => (
               <tr key={r.id}>
@@ -54,7 +56,7 @@ export default function ResellersPage() {
                 </td>
               </tr>
             ))}
-            {items.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>No resellers yet.</td></tr>}
+            {items.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noResellersYet")}</td></tr>}
           </tbody>
         </table>
       </div>

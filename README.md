@@ -37,6 +37,9 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 | Reports (Total Collection) | Single Total Collection report with Cash / Gateway / Pay System summary cards, per-employee/provider/number breakdowns, and CSV export |
 | Brand & Logo UI | Top-left corner logo block (Merchant ISP logo or AutoNovaQ inline SVG fallback + business name) as a Dashboard backlink, large AutoNovaQ mark on login page, SVG+PNG favicons |
 | Client Add Wizard | Clients page 3-step Add Wizard (User Add with duplicate PPPoE check, User Details, Remaining Details) + Client Profile completeness view; top-bar `+` stays Less Info |
+| Online / Offline (Live) | 30s background RouterOS `/ppp/active/print` poller with `open_sessions`, `ip_sessions` history, `bandwidth_daily_aggregates`, Unknown status on unreachable routers, duplicate login detection, Disconnect & Session Clear with Activity Log |
+| Client Section Backend (Parts 1–4) | Less Info & Wizard with router-failure warning, Lock/Unlock rules (Merchant/Reseller/Sub-Reseller, Employee blocked), Bulk Actions preview/run/jobs, Pending Import Approval, Bulk Data Excel update, `received_by` snapshots, full Profile payload |
+| Full i18n & DD/MM/YYYY | Central `i18n.ts` dictionary covering all 28 pages & popups in Bangla and English; `<DateInput>` component displays `DD/MM/YYYY` across all date inputs |
 | Multi-tenancy | Postgres Row-Level Security on every tenant table; cross-tenant attack tests over HTTP |
 
 Web panel (static export, demo's emerald theme): login, dashboard, clients (+new), collect bill, unmatched payments,

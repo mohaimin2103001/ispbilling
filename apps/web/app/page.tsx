@@ -3,6 +3,7 @@ import { formatBDT } from "@isp/domain";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
+import { DateInput } from "../components/DateInput";
 import { Shell, useAppShell } from "../components/Shell";
 import { api } from "../lib/api";
 import { formatDisplayDate, formatStatusLabel } from "../lib/format";
@@ -244,13 +245,13 @@ export default function DashboardPage() {
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                  <label style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                    {t(lang, "fromDate")}{" "}
-                    <input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} style={{ padding: "4px 8px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
+                  <label style={{ fontSize: 12.5, color: "var(--muted)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {t(lang, "fromDate")}
+                    <DateInput value={fromDate} onChange={setFromDate} style={{ width: 145, padding: "4px 8px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
                   </label>
-                  <label style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                    {t(lang, "toDate")}{" "}
-                    <input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} style={{ padding: "4px 8px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
+                  <label style={{ fontSize: 12.5, color: "var(--muted)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {t(lang, "toDate")}
+                    <DateInput value={toDate} onChange={setToDate} style={{ width: 145, padding: "4px 8px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
                   </label>
                 </div>
               </div>
@@ -325,7 +326,7 @@ export default function DashboardPage() {
                 <tbody>
                   {d.expiryForecast.map((f) => (
                     <tr key={f.date}>
-                      <td>{formatDisplayDate(f.date)}</td>
+                      <td>{formatDisplayDate(f.date, lang)}</td>
                       <td>{f.count}</td>
                       <td>{formatBDT(f.totalBillPaisa)}</td>
                     </tr>
@@ -344,7 +345,7 @@ export default function DashboardPage() {
                   <thead><tr><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "statusCol")}</th></tr></thead>
                   <tbody>
                     {recentClients.map((c) => (
-                      <tr key={c.id}><td>{c.name}</td><td>{c.pppoeUsername}</td><td><span className="pill gray">{formatStatusLabel(c.status)}</span></td></tr>
+                      <tr key={c.id}><td>{c.name}</td><td>{c.pppoeUsername}</td><td><span className="pill gray">{formatStatusLabel(c.status, lang)}</span></td></tr>
                     ))}
                     {recentClients.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
@@ -359,7 +360,7 @@ export default function DashboardPage() {
                   <thead><tr><th>{t(lang, "subjectCol")}</th><th>{t(lang, "priorityCol")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
                   <tbody>
                     {openTickets.map((tk) => (
-                      <tr key={tk.id}><td>{tk.subject}</td><td>{tk.priority}</td><td><span className="pill amber">{tk.status}</span></td></tr>
+                      <tr key={tk.id}><td>{tk.subject}</td><td>{tk.priority}</td><td><span className="pill amber">{formatStatusLabel(tk.status, lang)}</span></td></tr>
                     ))}
                     {openTickets.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
@@ -386,7 +387,7 @@ export default function DashboardPage() {
                   {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatBDT(p.pricePaisa)})</option>)}
                 </select>
               </label>
-              <label>{t(lang, "expireDate")}<input required type="date" value={expireDate} onChange={(e) => setExpireDate(e.target.value)} /></label>
+              <label>{t(lang, "expireDate")}<DateInput required value={expireDate} onChange={setExpireDate} /></label>
               <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 6 }}>
                 <button type="button" className="sc-btn" onClick={() => setShowAddUser(false)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary" disabled={saving}>{saving ? t(lang, "saving") : t(lang, "save")}</button>

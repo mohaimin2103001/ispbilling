@@ -1,13 +1,25 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { BrandMark, BrandWordmark } from "../../components/BrandMark";
 import { api } from "../../lib/api";
+import { t, type Lang } from "../../lib/i18n";
 
 export default function LoginPage() {
   const router = useRouter();
+  const [lang, setLang] = useState<Lang>("en");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const saved = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
+    if (saved === "bn" || saved === "en") setLang(saved);
+  }, []);
+
+  const switchLang = (next: Lang) => {
+    setLang(next);
+    if (typeof window !== "undefined") localStorage.setItem("isp_lang", next);
+  };
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -26,19 +38,25 @@ export default function LoginPage() {
 
   return (
     <div className="login-wrap">
+      <div style={{ position: "fixed", top: 16, right: 16 }}>
+        <div className="lang-pill">
+          <button type="button" className={lang === "en" ? "active" : ""} onClick={() => switchLang("en")}>EN</button>
+          <button type="button" className={lang === "bn" ? "active" : ""} onClick={() => switchLang("bn")}>বাংলা</button>
+        </div>
+      </div>
       <div className="login-brand">
         <BrandMark size={64} />
         <BrandWordmark large />
       </div>
       <form className="login-card" onSubmit={onSubmit}>
-        <h2>লগইন</h2>
-        <p style={{ color: "var(--muted)", margin: 0 }}>ISP Billing প্যানেলে প্রবেশ করুন</p>
-        <label htmlFor="email">ইমেইল</label>
+        <h2>{t(lang, "loginTitle")}</h2>
+        <p style={{ color: "var(--muted)", margin: 0 }}>{t(lang, "loginSubtitle")}</p>
+        <label htmlFor="email">{t(lang, "emailInputLabel")}</label>
         <input id="email" name="email" type="email" autoComplete="username" required />
-        <label htmlFor="password">পাসওয়ার্ড</label>
+        <label htmlFor="password">{t(lang, "passwordInputLabel")}</label>
         <input id="password" name="password" type="password" autoComplete="current-password" required />
         {err && <div className="error" style={{ marginTop: 14 }}>{err}</div>}
-        <button type="submit" disabled={busy}>{busy ? "…" : "প্রবেশ করুন"}</button>
+        <button type="submit" disabled={busy}>{busy ? t(lang, "signingInBtn") : t(lang, "signInBtn")}</button>
       </form>
     </div>
   );

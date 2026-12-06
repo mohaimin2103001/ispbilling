@@ -586,7 +586,7 @@ network.get("/ip-logs/reverse", requirePermission("iplog.view"), async (c) => {
   if (!ip || !at) throw new HTTPException(400, { message: "ip and at query params are required" });
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
     SELECT s.id, s.client_id AS "clientId", s.pppoe_username AS "pppoeUsername",
-           s.assigned_ip::text AS "assignedIp", s.mac_address AS "macAddress",
+           host(s.assigned_ip) AS "assignedIp", s.mac_address AS "macAddress",
            s.started_at AS "startedAt", s.ended_at AS "endedAt",
            cl.name AS "clientName", cl.phone AS "clientPhone"
     FROM ip_sessions s
@@ -594,14 +594,23 @@ network.get("/ip-logs/reverse", requirePermission("iplog.view"), async (c) => {
     WHERE s.assigned_ip = ${ip}::inet
       AND s.started_at <= ${at}::timestamptz
       AND (s.ended_at IS NULL OR s.ended_at >= ${at}::timestamptz)
-    ORDER BY s.started_at DESC`);
+    UNION ALL
+    SELECT o.id, o.client_id AS "clientId", o.pppoe_username AS "pppoeUsername",
+           host(o.assigned_ip) AS "assignedIp", o.mac_address AS "macAddress",
+           o.started_at AS "startedAt", NULL::timestamptz AS "endedAt",
+           cl.name AS "clientName", cl.phone AS "clientPhone"
+    FROM open_sessions o
+    LEFT JOIN clients cl ON cl.id = o.client_id
+    WHERE o.assigned_ip = ${ip}::inet
+      AND o.started_at <= ${at}::timestamptz
+    ORDER BY "startedAt" DESC`);
   return c.json({ items });
 });
 
 network.get("/ip-logs/client/:clientId", requirePermission("iplog.view"), async (c) => {
   const clientId = c.req.param("clientId");
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT id, assigned_ip::text AS "assignedIp", mac_address AS "macAddress",
+    SELECT id, host(assigned_ip) AS "assignedIp", mac_address AS "macAddress",
            started_at AS "startedAt", ended_at AS "endedAt", terminate_cause AS "terminateCause"
     FROM ip_sessions WHERE client_id = ${clientId} ORDER BY started_at DESC LIMIT 100`);
   return c.json({ items });

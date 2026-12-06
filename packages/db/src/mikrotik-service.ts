@@ -248,12 +248,12 @@ export async function syncRouterUsersLive(
         const [cl] = await tx<{ id: string }[]>`
           INSERT INTO clients (
             tenant_id, branch_id, pop_id, router_id, code, name, phone,
-            pppoe_username, package_id, bill_day, status, is_online
+            pppoe_username, package_id, bill_day, status, is_online, approval_status, no_expire
           )
           VALUES (
             ${tenantId}, ${router.branch_id}, ${router.pop_id}, ${routerId}, ${code},
             ${s["comment"] || uname}, '+8801700000000', ${uname}, ${pkgId}, 1,
-            ${disabled ? "expired" : "active"}, ${isOnlineNow}
+            ${disabled ? "expired" : "active"}, ${isOnlineNow}, 'pending', true
           )
           ON CONFLICT (tenant_id, pppoe_username) DO NOTHING
           RETURNING id`;

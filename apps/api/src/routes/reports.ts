@@ -110,11 +110,17 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       receivingNumber: string | null;
       trxId: string | null;
       collectorName: string | null;
+      receivedByName: string | null;
+      receivedByRole: string | null;
+      receivedByPanel: string | null;
     }[]>`
       SELECT p.id, p.received_at AS "receivedAt", cl.name AS "clientName",
              cl.pppoe_username AS "pppoeUsername", p.amount_paisa AS "amountPaisa",
              p.channel AS source, p.method, p.receiving_number AS "receivingNumber",
-             p.trx_id AS "trxId", u.name AS "collectorName"
+             p.trx_id AS "trxId", COALESCE(p.received_by_name, u.name) AS "collectorName",
+             COALESCE(p.received_by_name, u.name) AS "receivedByName",
+             COALESCE(p.received_by_role, u.role) AS "receivedByRole",
+             COALESCE(p.received_by_panel, CASE WHEN u.role IN ('reseller', 'sub_reseller') THEN 'reseller' ELSE 'merchant' END) AS "receivedByPanel"
       FROM payments p
       JOIN clients cl ON cl.id = p.client_id
       LEFT JOIN users u ON u.id = p.collector_id
@@ -138,7 +144,13 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
         totalPaisa: Number(r["totalPaisa"]),
         matchedCount: Number(r["matchedCount"]),
       })),
-      transactions: transactions.map((t) => ({ ...t, amountPaisa: Number(t.amountPaisa) })),
+      transactions: transactions.map((t) => ({
+        ...t,
+        amountPaisa: Number(t.amountPaisa),
+        receivedBy: t.receivedByName
+          ? { name: t.receivedByName, role: t.receivedByRole, panel: t.receivedByPanel }
+          : null,
+      })),
     };
   });
 

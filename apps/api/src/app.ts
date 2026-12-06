@@ -12,6 +12,7 @@ import { clientsV2 } from "./routes/clients-v2.js";
 import { hooks } from "./routes/hooks.js";
 import { mikrotik } from "./routes/mikrotik.js";
 import { network } from "./routes/network.js";
+import { online } from "./routes/online.js";
 import { activity, trash } from "./routes/ops.js";
 import { employees } from "./routes/employees.js";
 import { accounts, inventory, sms } from "./routes/ops2.js";
@@ -50,6 +51,7 @@ export function createApp(deps: Deps) {
   merchant.route("/billing", billing);
   merchant.route("/billing", clearedBilling);
   merchant.route("/", mikrotik);
+  merchant.route("/online", online);
   merchant.route("/", network);
   merchant.route("/payments", payments);
   merchant.route("/tickets", tickets);

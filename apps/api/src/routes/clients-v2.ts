@@ -1,7 +1,7 @@
 import { isResellerRole } from "@isp/authz";
 import { encrypt } from "@isp/crypto";
-import { appendActivity, createProRataFirstInvoice, enqueue, pushClientSecretLive, tenantTx } from "@isp/db";
-import { dhakaToday, takaToPaisa } from "@isp/domain";
+import { appendActivity, collectPaymentV2, createProRataFirstInvoice, enqueue, pushClientSecretLive, tenantTx } from "@isp/db";
+import { computeFixedDateRenewal, dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -188,7 +188,12 @@ clientsV2.post(
         diff: { pppoeUsername: b.pppoeUsername, clientType: b.clientType, livePushed },
       });
 
-      return { id: cl!.id, code, livePushed };
+      return {
+        id: cl!.id,
+        code,
+        livePushed,
+        ...(b.routerId && !livePushed ? { warning: "Client saved, but the router entry failed." } : {}),
+      };
     });
 
     return c.json(created, 201);
@@ -279,7 +284,12 @@ clientsV2.post(
         diff: { pppoeUsername: b.pppoeUsername, clientType: b.clientType, livePushed },
       });
 
-      return { id: cl!.id, code, livePushed };
+      return {
+        id: cl!.id,
+        code,
+        livePushed,
+        ...(b.routerId && !livePushed ? { warning: "Client saved, but the router entry failed." } : {}),
+      };
     }).catch((e: unknown) => {
       if (e && typeof e === "object" && "code" in e && e.code === "23505") {
         throw new HTTPException(409, { message: "pppoeUsername already exists" });
@@ -314,6 +324,11 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
              c.is_mac_user AS "isMacUser", c.mac_address AS "macAddress",
              c.is_online AS "isOnline", c.last_logout_at AS "lastLogoutAt",
              c.last_terminate_cause AS "lastTerminateCause",
+             c.photo_data_url AS "photoDataUrl",
+             (c.nid_doc_enc IS NOT NULL) AS "hasNidDoc",
+             c.trade_license_doc_base64 AS "tradeLicenseDocBase64",
+             c.router_id AS "routerId",
+             r.name AS "routerName",
              c.latitude, c.longitude,
              to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
              to_char(c.due_run_until, 'YYYY-MM-DD') AS "dueRunUntil",
@@ -321,22 +336,72 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
              p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps"
       FROM clients c
       JOIN packages p ON p.id = c.package_id
+      LEFT JOIN routers r ON r.id = c.router_id
       WHERE c.id = ${id} AND c.deleted_at IS NULL
         AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
         AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
 
-    const [onu] = await tx`
-      SELECT id, olt_id AS "oltId", pon_port AS "ponPort", onu_index AS "onuIndex",
-             mac_address AS "macAddress", serial_number AS "serialNumber",
-             status, rx_power_dbm AS "rxPowerDbm", tx_power_dbm AS "txPowerDbm",
-             weak_signal AS "weakSignal"
-      FROM olt_onus WHERE client_id = ${id} LIMIT 1`;
+    const [onu] = await tx<{
+      id: string;
+      oltId: string;
+      oltName: string | null;
+      ponPort: string | null;
+      onuIndex: number | null;
+      macAddress: string | null;
+      serialNumber: string | null;
+      status: string;
+      rxPowerDbm: number | null;
+      txPowerDbm: number | null;
+      weakSignal: boolean;
+    }[]>`
+      SELECT o.id, o.olt_id AS "oltId", olt.name AS "oltName", o.pon_port AS "ponPort", o.onu_index AS "onuIndex",
+             o.mac_address AS "macAddress", o.serial_number AS "serialNumber",
+             o.status, o.rx_power_dbm AS "rxPowerDbm", o.tx_power_dbm AS "txPowerDbm",
+             o.weak_signal AS "weakSignal"
+      FROM olt_onus o
+      LEFT JOIN olts olt ON olt.id = o.olt_id
+      WHERE o.client_id = ${id} LIMIT 1`;
 
-    const payments = await tx`
-      SELECT id, amount_paisa AS "amountPaisa", method, channel, trx_id AS "trxId",
-             discount_paisa AS "discountPaisa", received_at AS "receivedAt"
-      FROM payments WHERE client_id = ${id} ORDER BY received_at DESC LIMIT 20`;
+    const payments = await tx<{
+      id: string;
+      amountPaisa: string;
+      method: string;
+      channel: string;
+      trxId: string | null;
+      discountPaisa: string;
+      receivedAt: string;
+      receivedByName: string | null;
+      receivedByRole: string | null;
+      receivedByPanel: string | null;
+    }[]>`
+      SELECT p.id, p.amount_paisa AS "amountPaisa", p.method, p.channel, p.trx_id AS "trxId",
+             p.discount_paisa AS "discountPaisa", p.received_at AS "receivedAt",
+             COALESCE(p.received_by_name, u.name) AS "receivedByName",
+             COALESCE(p.received_by_role, u.role) AS "receivedByRole",
+             COALESCE(p.received_by_panel, CASE WHEN u.role IN ('reseller', 'sub_reseller') THEN 'reseller' ELSE 'merchant' END) AS "receivedByPanel"
+      FROM payments p
+      LEFT JOIN users u ON u.id = p.collector_id
+      WHERE p.client_id = ${id}
+      ORDER BY p.received_at DESC LIMIT 20`;
+
+    const [usageRow] = await tx<{
+      this_month_bytes: string;
+      last_month_bytes: string;
+      lifetime_bytes: string;
+    }[]>`
+      SELECT
+        COALESCE(SUM(upload_bytes + download_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date)), 0) AS this_month_bytes,
+        COALESCE(SUM(upload_bytes + download_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date - interval '1 month')), 0) AS last_month_bytes,
+        COALESCE(SUM(upload_bytes + download_bytes), 0) AS lifetime_bytes
+      FROM bandwidth_daily_aggregates
+      WHERE client_id = ${id}`;
+
+    const [curInv] = await tx<{ due_paisa: string }[]>`
+      SELECT COALESCE(due_paisa, 0) AS due_paisa FROM invoices
+      WHERE client_id = ${id} AND date_trunc('month', period) = date_trunc('month', current_date)
+        AND status IN ('open', 'partial')
+      ORDER BY period DESC LIMIT 1`;
 
     const activities = await tx`
       SELECT id, seq, actor_id AS "actorId", action, diff, created_at AS "createdAt"
@@ -354,7 +419,30 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
            AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
          ORDER BY code ASC LIMIT 1) AS next_id`;
 
-    return { cl, onu: onu ?? null, payments, activities, nav: { prevId: nav?.prev_id ?? null, nextId: nav?.next_id ?? null } };
+    return {
+      cl,
+      onu: onu ?? null,
+      payments: payments.map((p) => ({
+        id: p.id,
+        amountPaisa: p.amountPaisa,
+        method: p.method,
+        channel: p.channel,
+        trxId: p.trxId,
+        discountPaisa: p.discountPaisa,
+        receivedAt: p.receivedAt,
+        receivedBy: p.receivedByName
+          ? { name: p.receivedByName, role: p.receivedByRole, panel: p.receivedByPanel }
+          : null,
+      })),
+      usage: {
+        thisMonthBytes: Number(usageRow?.this_month_bytes ?? 0),
+        lastMonthBytes: Number(usageRow?.last_month_bytes ?? 0),
+        lifetimeBytes: Number(usageRow?.lifetime_bytes ?? 0),
+      },
+      billPaisa: Number(curInv?.due_paisa ?? 0),
+      activities,
+      nav: { prevId: nav?.prev_id ?? null, nextId: nav?.next_id ?? null },
+    };
   });
 
   // Completeness indicator
@@ -380,9 +468,33 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         probableReasonKey: terminateCause ? (TERMINATE_CAUSE_KEY[terminateCause] ?? "unknown") : "unknown",
       };
 
+  const rxDbm = data.onu?.rxPowerDbm != null ? Number(data.onu.rxPowerDbm) : null;
+  const documents = {
+    photo: Boolean(data.cl["photoDataUrl"]),
+    nid: Boolean(data.cl["hasNidDoc"]),
+    tradeLicense: Boolean(data.cl["tradeLicenseDocBase64"]),
+  };
+  const connectionPath = {
+    routerName: (data.cl["routerName"] as string | null) ?? null,
+    oltName: data.onu?.oltName ?? null,
+    ponPort: data.onu?.ponPort ?? null,
+    onuSerial: data.onu?.serialNumber ?? data.onu?.macAddress ?? null,
+    rxPowerDbm: rxDbm,
+    signalStatus: rxDbm === null ? "unknown" : rxDbm < -27 ? "weak" : "ok",
+  };
+  const money = {
+    billPaisa: data.billPaisa,
+    duePaisa: Number(data.cl["duePaisa"] ?? 0),
+    advancePaisa: Number(data.cl["advancePaisa"] ?? 0),
+  };
+
   return c.json({
     client: sanitizeForReseller(user, data.cl),
     completeness: { missingFields, completenessPercent },
+    documents,
+    connectionPath,
+    usage: data.usage,
+    money,
     googleMapsUrl,
     sessionState,
     onu: data.onu,
@@ -654,3 +766,362 @@ clientsV2.post(
     return c.json(result, 201);
   },
 );
+
+/**
+ * Part 3 — Lock / Unlock rule:
+ * Merchant, Reseller and Sub-Reseller can Lock and Unlock their OWN clients.
+ * An Employee can NEVER Lock/Unlock. No hierarchy block on Unlock.
+ */
+function assertCanLockUnlock(role: string) {
+  if (role !== "merchant" && role !== "reseller" && role !== "sub_reseller") {
+    throw new HTTPException(403, { message: "employees cannot lock or unlock clients" });
+  }
+}
+
+clientsV2.post("/:id/lock", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  assertCanLockUnlock(user.role);
+  const id = c.req.param("id");
+  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cl] = await tx<{ id: string }[]>`
+      UPDATE clients
+      SET is_blocked = true, blocked_at = now(), blocked_by = ${user.userId},
+          status = 'blocked', version = version + 1
+      WHERE id = ${id} AND deleted_at IS NULL
+        AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
+      RETURNING id`;
+    if (!cl) throw new HTTPException(404, { message: "client not found" });
+    await enqueue(tx, user.tenantId, "net.disable", { clientId: id, reason: "locked" });
+    try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, { clearActiveSession: true }); } catch { /* outbox */ }
+    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.locked", entity: "client", entityId: id });
+  });
+  return c.json({ ok: true, status: "blocked" });
+});
+
+clientsV2.post("/:id/unlock", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  assertCanLockUnlock(user.role);
+  const id = c.req.param("id");
+  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cl] = await tx<{ is_inactive: boolean }[]>`
+      UPDATE clients
+      SET is_blocked = false, blocked_at = NULL, blocked_by = NULL,
+          status = CASE WHEN is_inactive THEN 'inactive' ELSE 'active' END,
+          version = version + 1
+      WHERE id = ${id} AND deleted_at IS NULL
+        AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
+      RETURNING is_inactive`;
+    if (!cl) throw new HTTPException(404, { message: "client not found" });
+    if (!cl.is_inactive) {
+      await enqueue(tx, user.tenantId, "net.enable", { clientId: id, reason: "unlocked" });
+      try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek); } catch { /* outbox */ }
+    }
+    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.unlocked", entity: "client", entityId: id });
+  });
+  return c.json({ ok: true });
+});
+
+/**
+ * Part 4.1 — Pending-approval MikroTik imports (Super Admin / Merchant only).
+ */
+clientsV2.get("/pending-imports", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant") throw new HTTPException(403, { message: "only super admin can view pending imports" });
+  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+    SELECT c.id, c.code, c.name, c.pppoe_username AS "pppoeUsername", c.phone,
+           c.status, p.name AS "packageName", c.created_at AS "createdAt"
+    FROM clients c
+    JOIN packages p ON p.id = c.package_id
+    WHERE c.deleted_at IS NULL AND c.approval_status = 'pending'
+    ORDER BY c.created_at DESC`);
+  return c.json({ items });
+});
+
+clientsV2.post(
+  "/approve-imports",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({ clientIds: z.array(z.string().uuid()).min(1).max(500) })),
+  async (c) => {
+    const user = c.get("user");
+    if (user.role !== "merchant") throw new HTTPException(403, { message: "only super admin can approve imports" });
+    const { clientIds } = c.req.valid("json");
+    const today = dhakaToday();
+    const billDay = Number(today.slice(8, 10));
+    const firstExpire = computeFixedDateRenewal(billDay, today, null, 1);
+
+    const approved = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const rows = await tx<{ id: string }[]>`
+        UPDATE clients
+        SET approval_status = 'approved',
+            approved_at = now(),
+            approved_by = ${user.userId},
+            no_expire = false,
+            bill_day = ${billDay},
+            expires_on = COALESCE(expires_on, ${firstExpire}::date),
+            version = version + 1
+        WHERE id = ANY(${clientIds}::uuid[])
+          AND deleted_at IS NULL
+          AND approval_status = 'pending'
+        RETURNING id`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "clients.imports_approved",
+        entity: "client",
+        diff: { approvedCount: rows.length, firstExpire },
+      });
+      return rows.length;
+    });
+
+    return c.json({ ok: true, approvedCount: approved, expiresOn: firstExpire });
+  },
+);
+
+/**
+ * Part 4.2 — Bulk Data (Excel) update matched by PPPoE Username.
+ * Rows that match nobody are reported in `unmatched`, never silently dropped.
+ */
+clientsV2.post(
+  "/bulk-data",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    rows: z.array(z.object({
+      pppoeUsername: z.string().trim().min(1),
+      name: z.string().trim().min(1).max(120).optional(),
+      phone: z.string().trim().min(6).max(30).optional(),
+      address: z.string().max(300).optional(),
+      billDay: z.number().int().min(1).max(31).optional(),
+      expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    })).min(1).max(2000),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const { rows } = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      let updatedCount = 0;
+      const unmatched: { pppoeUsername: string; reason: string }[] = [];
+      for (const r of rows) {
+        const [cl] = await tx<{ id: string }[]>`
+          SELECT id FROM clients
+          WHERE LOWER(pppoe_username::text) = LOWER(${r.pppoeUsername}) AND deleted_at IS NULL`;
+        if (!cl) {
+          unmatched.push({ pppoeUsername: r.pppoeUsername, reason: "pppoe_username_not_found" });
+          continue;
+        }
+        await tx`
+          UPDATE clients
+          SET name = COALESCE(${r.name ?? null}, name),
+              phone = COALESCE(${r.phone ?? null}, phone),
+              address = COALESCE(${r.address ?? null}, address),
+              bill_day = COALESCE(${r.billDay ?? null}, bill_day),
+              expires_on = COALESCE(${r.expireDate ?? null}::date, expires_on),
+              version = version + 1
+          WHERE id = ${cl.id}`;
+        updatedCount++;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "clients.bulk_data_update",
+        entity: "client",
+        diff: { total: rows.length, updatedCount, unmatchedCount: unmatched.length },
+      });
+      return { updatedCount, unmatched };
+    });
+    return c.json(res);
+  },
+);
+
+/**
+ * Part 3 — Bulk Actions: preview -> confirm -> run -> summary report + Activity Log.
+ */
+const BulkActionEnum = z.enum([
+  "expire_update",
+  "bill_date_change",
+  "bulk_recharge",
+  "package_change",
+  "zone_transfer",
+  "pop_transfer",
+  "reseller_assign",
+  "line_enable",
+  "line_disable",
+  "make_inactive",
+  "mikrotik_resync",
+  "sms",
+  "export_csv",
+  "trash",
+]);
+
+clientsV2.post(
+  "/bulk/preview",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    action: BulkActionEnum,
+    clientIds: z.array(z.string().uuid()).min(1).max(2000),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const { action, clientIds } = c.req.valid("json");
+    const preview = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const cls = await tx<{ id: string; price_paisa: string; discount_paisa: string }[]>`
+        SELECT c.id, p.price_paisa, c.discount_paisa
+        FROM clients c
+        JOIN packages p ON p.id = c.package_id
+        WHERE c.id = ANY(${clientIds}::uuid[]) AND c.deleted_at IS NULL`;
+      const grandTotalPaisa =
+        action === "bulk_recharge"
+          ? cls.reduce((sum, r) => sum + Math.max(0, Number(r.price_paisa) - Number(r.discount_paisa)), 0)
+          : 0;
+      const [wallet] = await tx<{ balance_paisa: string }[]>`
+        SELECT balance_paisa FROM sms_wallets WHERE tenant_id = ${user.tenantId}`;
+      const smsUnitPaisa = 35; // ৳0.35 per SMS
+      return {
+        action,
+        totalSelected: cls.length,
+        grandTotalPaisa,
+        estimatedSmsCostPaisa: action === "sms" ? cls.length * smsUnitPaisa : 0,
+        smsWalletBalancePaisa: Number(wallet?.balance_paisa ?? 0),
+      };
+    });
+    return c.json(preview);
+  },
+);
+
+clientsV2.post(
+  "/bulk/run",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    action: BulkActionEnum,
+    clientIds: z.array(z.string().uuid()).min(1).max(2000),
+    expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    billDay: z.number().int().min(1).max(31).optional(),
+    packageId: z.string().uuid().optional(),
+    zoneId: z.string().uuid().optional(),
+    popId: z.string().uuid().optional(),
+    resellerId: z.string().uuid().nullable().optional(),
+    templateCode: z.string().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const today = dhakaToday();
+
+    const summary = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      let succeededCount = 0;
+      const failures: { clientId: string; reason: string }[] = [];
+      const [job] = await tx<{ id: string }[]>`
+        INSERT INTO bulk_jobs (tenant_id, actor_id, action, total_count, status)
+        VALUES (${user.tenantId}, ${user.userId}, ${b.action}, ${b.clientIds.length}, 'running')
+        RETURNING id`;
+
+      for (const cid of b.clientIds) {
+        try {
+          const [cl] = await tx<{
+            id: string;
+            is_blocked: boolean;
+            price_paisa: string;
+            discount_paisa: string;
+          }[]>`
+            SELECT c.id, c.is_blocked, p.price_paisa, c.discount_paisa
+            FROM clients c
+            JOIN packages p ON p.id = c.package_id
+            WHERE c.id = ${cid} AND c.deleted_at IS NULL`;
+          if (!cl) {
+            failures.push({ clientId: cid, reason: "client_not_found" });
+            continue;
+          }
+          if (cl.is_blocked && (b.action === "line_enable" || b.action === "line_disable")) {
+            failures.push({ clientId: cid, reason: "locked_client_skipped" });
+            continue;
+          }
+
+          if (b.action === "expire_update" && b.expireDate) {
+            await tx`UPDATE clients SET expires_on = ${b.expireDate}::date, version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "bill_date_change" && b.billDay) {
+            await tx`UPDATE clients SET bill_day = ${b.billDay}, version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "bulk_recharge") {
+            const payable = Math.max(0, Number(cl.price_paisa) - Number(cl.discount_paisa));
+            if (payable > 0) {
+              await collectPaymentV2(tx, {
+                tenantId: user.tenantId,
+                clientId: cid,
+                amountPaisa: payable,
+                method: "cash",
+                channel: "manual",
+                collectorId: user.userId,
+                idempotencyKey: `bulk:${job!.id}:${cid}`,
+                paymentDate: today,
+              });
+            }
+          } else if (b.action === "package_change" && b.packageId) {
+            await tx`UPDATE clients SET package_id = ${b.packageId}, version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "zone_transfer" && b.zoneId) {
+            await tx`UPDATE clients SET zone_id = ${b.zoneId}, version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "pop_transfer" && b.popId) {
+            await tx`UPDATE clients SET pop_id = ${b.popId}, version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "reseller_assign") {
+            await tx`UPDATE clients SET reseller_id = ${b.resellerId ?? null}, version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "line_disable") {
+            await tx`UPDATE clients SET status = 'expired', version = version + 1 WHERE id = ${cid}`;
+            await enqueue(tx, user.tenantId, "net.disable", { clientId: cid, reason: "bulk_disable" });
+          } else if (b.action === "line_enable") {
+            await tx`UPDATE clients SET status = 'active', version = version + 1 WHERE id = ${cid}`;
+            await enqueue(tx, user.tenantId, "net.enable", { clientId: cid, reason: "bulk_enable" });
+          } else if (b.action === "make_inactive") {
+            await tx`UPDATE clients SET is_inactive = true, status = 'inactive', version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "mikrotik_resync") {
+            await pushClientSecretLive(tx, user.tenantId, cid, c.get("deps").kek);
+          } else if (b.action === "sms") {
+            await enqueue(tx, user.tenantId, "notify.sms", { clientId: cid, template: b.templateCode ?? "bulk_notice" });
+          } else if (b.action === "trash") {
+            await tx`UPDATE clients SET deleted_at = now(), version = version + 1 WHERE id = ${cid}`;
+          }
+          succeededCount++;
+        } catch (e) {
+          failures.push({ clientId: cid, reason: e instanceof Error ? e.message : "failed" });
+        }
+      }
+
+      await tx`
+        UPDATE bulk_jobs
+        SET processed_count = ${b.clientIds.length},
+            succeeded_count = ${succeededCount},
+            failed_count = ${failures.length},
+            status = 'done',
+            failures = ${tx.json(failures as unknown as never)},
+            finished_at = now()
+        WHERE id = ${job!.id}`;
+
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: `clients.bulk_${b.action}`,
+        entity: "client",
+        diff: { jobId: job!.id, total: b.clientIds.length, succeededCount, failedCount: failures.length },
+      });
+
+      return {
+        jobId: job!.id,
+        action: b.action,
+        totalCount: b.clientIds.length,
+        succeededCount,
+        failedCount: failures.length,
+        failures,
+      };
+    });
+
+    return c.json(summary);
+  },
+);
+
+clientsV2.get("/bulk/jobs/:jobId", requirePermission("clients.view"), async (c) => {
+  const jobId = c.req.param("jobId");
+  const [job] = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT id, action, total_count AS "totalCount", processed_count AS "processedCount",
+           succeeded_count AS "succeededCount", failed_count AS "failedCount",
+           status, failures, created_at AS "createdAt", finished_at AS "finishedAt"
+    FROM bulk_jobs WHERE id = ${jobId}`);
+  if (!job) throw new HTTPException(404, { message: "bulk job not found" });
+  return c.json(job);
+});

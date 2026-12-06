@@ -1,8 +1,10 @@
 "use client";
 import { formatBDT } from "@isp/domain";
 import { useEffect, useState, type FormEvent } from "react";
-import { Shell } from "../../components/Shell";
+import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { formatDisplayDate, formatStatusLabel } from "../../lib/format";
+import { t } from "../../lib/i18n";
 
 const BD_GEO: Record<string, Record<string, string[]>> = {
   Dhaka: { Dhaka: ["Dhanmondi", "Mirpur", "Uttara", "Gulshan"], Gazipur: ["Gazipur Sadar", "Tongi"] },
@@ -39,6 +41,7 @@ interface ProfilePayload {
 }
 
 export default function ProfilePage() {
+  const { lang } = useAppShell();
   const [data, setData] = useState<ProfilePayload | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -218,22 +221,22 @@ export default function ProfilePage() {
                       {Object.keys(BD_GEO).map((d) => <option key={d} value={d}>{d}</option>)}
                     </select>
                   </label>
-                  <label>District
+                  <label>{t(lang, "districtLabel")}
                     <select value={district} onChange={(e) => { const ds = e.target.value; setDistrict(ds); setThana(BD_GEO[division]?.[ds]?.[0] ?? ""); }}>
                       {districts.map((ds) => <option key={ds} value={ds}>{ds}</option>)}
                     </select>
                   </label>
-                  <label>Thana
+                  <label>{t(lang, "thanaLabel")}
                     <select value={thana} onChange={(e) => setThana(e.target.value)}>
                       {thanas.map((th) => <option key={th} value={th}>{th}</option>)}
                     </select>
                   </label>
                 </div>
                 <div style={{ fontSize: 13, color: "var(--muted)" }}>
-                  Current NID: {data.profile.nidLast4 ? `****-****-${data.profile.nidLast4}` : "Not set"}
+                  {t(lang, "nidNumberLabel")}: {data.profile.nidLast4 ? `****-****-${data.profile.nidLast4}` : "—"}
                 </div>
-                <label>New NID Number (requires doc upload)<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} placeholder="10-17 digits" /></label>
-                <label>NID Document (private encrypted upload)
+                <label>{t(lang, "nidNumberLabel")}<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} placeholder="10-17" /></label>
+                <label>{t(lang, "nidDocLabel")}
                   <input type="file" accept="image/*,.pdf" onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (!f) return;
@@ -242,44 +245,43 @@ export default function ProfilePage() {
                     r.readAsDataURL(f);
                   }} />
                 </label>
-                <button type="submit" className="sc-btn primary">Save Personal Info</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "savePersonalBtn")}</button>
               </form>
 
               <hr style={{ margin: "16px 0", borderColor: "var(--line)" }} />
-              <h4>Change Mobile / Email (OTP Required)</h4>
+              <h4>{t(lang, "phone")} / {t(lang, "emailInputLabel")} (OTP)</h4>
               <div style={{ fontSize: 13, color: "var(--muted)", marginBottom: 8 }}>
-                Mobile: {data.profile.mobile || "—"} · Email: {data.profile.email || "—"}
+                {t(lang, "phone")}: {data.profile.mobile || "—"} · {t(lang, "emailInputLabel")}: {data.profile.email || "—"}
               </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <select value={otpTargetType} onChange={(e) => setOtpTargetType(e.target.value as "mobile" | "email")}>
-                  <option value="mobile">Mobile</option>
-                  <option value="email">Email</option>
+                  <option value="mobile">{t(lang, "phone")}</option>
+                  <option value="email">{t(lang, "emailInputLabel")}</option>
                 </select>
-                <input placeholder="New mobile or email" value={otpTargetValue} onChange={(e) => setOtpTargetValue(e.target.value)} />
-                <button type="button" className="sc-btn" onClick={requestOtp}>Send OTP</button>
+                <input placeholder={t(lang, "phoneNumberPlaceholder")} value={otpTargetValue} onChange={(e) => setOtpTargetValue(e.target.value)} />
+                <button type="button" className="sc-btn" onClick={requestOtp}>{t(lang, "sendBtn")} OTP</button>
               </div>
               {otpSent && (
                 <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                  <input placeholder="6-digit OTP" value={otpCode} onChange={(e) => setOtpCode(e.target.value)} />
-                  <button type="button" className="sc-btn primary" onClick={verifyOtp}>Verify & Update</button>
+                  <input placeholder="OTP" value={otpCode} onChange={(e) => setOtpCode(e.target.value)} />
+                  <button type="button" className="sc-btn primary" onClick={verifyOtp}>{t(lang, "save")}</button>
                 </div>
               )}
 
               <hr style={{ margin: "16px 0", borderColor: "var(--line)" }} />
-              <h4>Change Password</h4>
+              <h4>{t(lang, "changePasswordTitle")}</h4>
               <form className="form" onSubmit={changePassword}>
-                <input type="password" required placeholder="Current Password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
-                <input type="password" required minLength={10} placeholder="New Password (min 10 chars)" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-                <button type="submit" className="sc-btn">Update Password</button>
+                <input type="password" required placeholder={t(lang, "currentPasswordLabel")} value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
+                <input type="password" required minLength={10} placeholder={t(lang, "newPasswordLabel")} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+                <button type="submit" className="sc-btn">{t(lang, "updatePasswordBtn")}</button>
               </form>
             </div>
 
-            {/* Business Information + Live Preview */}
             <div className="card">
-              <h3>Business Information</h3>
+              <h3>{t(lang, "businessInfoTitle")}</h3>
               <form className="form" onSubmit={saveBusiness} style={{ marginTop: 10 }}>
-                <label>Company / ISP Name<input required value={companyName} onChange={(e) => setCompanyName(e.target.value)} /></label>
-                <label>Logo Upload (Live Preview)
+                <label>{t(lang, "businessNameLabel")}<input required value={companyName} onChange={(e) => setCompanyName(e.target.value)} /></label>
+                <label>{t(lang, "logoUrlLabel")}
                   <input type="file" accept="image/*" onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (!f) return;
@@ -288,12 +290,12 @@ export default function ProfilePage() {
                     r.readAsDataURL(f);
                   }} />
                 </label>
-                <label>Trade Licence<input value={tradeLicence} onChange={(e) => setTradeLicence(e.target.value)} /></label>
-                <label>Business Address<input value={businessAddress} onChange={(e) => setBusinessAddress(e.target.value)} /></label>
-                <label>Support Phone<input value={supportPhone} onChange={(e) => setSupportPhone(e.target.value)} /></label>
-                <label>Support WhatsApp<input value={supportWhatsapp} onChange={(e) => setSupportWhatsapp(e.target.value)} /></label>
-                <label>Support Hours<input value={supportHours} onChange={(e) => setSupportHours(e.target.value)} placeholder="9 AM - 11 PM" /></label>
-                <button type="submit" className="sc-btn primary">Save Business Info</button>
+                <label>{t(lang, "tradeLicenceLabel")}<input value={tradeLicence} onChange={(e) => setTradeLicence(e.target.value)} /></label>
+                <label>{t(lang, "businessAddrLabel")}<input value={businessAddress} onChange={(e) => setBusinessAddress(e.target.value)} /></label>
+                <label>{t(lang, "supportPhoneLabel")}<input value={supportPhone} onChange={(e) => setSupportPhone(e.target.value)} /></label>
+                <label>{t(lang, "supportWhatsappLabel")}<input value={supportWhatsapp} onChange={(e) => setSupportWhatsapp(e.target.value)} /></label>
+                <label>{t(lang, "supportHoursLabel")}<input value={supportHours} onChange={(e) => setSupportHours(e.target.value)} placeholder="9 AM - 11 PM" /></label>
+                <button type="submit" className="sc-btn primary">{t(lang, "saveBusinessBtn")}</button>
               </form>
 
               <div className="card" style={{ marginTop: 16, background: "var(--surface2)" }}>
@@ -313,74 +315,74 @@ export default function ProfilePage() {
           {/* Subscription Card (Read-Only) + Security (2FA, Sessions, Login History) */}
           <div className="grid-2">
             <div className="card">
-              <h3>Subscription (Read-Only)</h3>
-              <p>Plan: <strong>{data.profile.planName}</strong> · Usage: <strong>{data.usedClients} / {data.effectiveClientLimit}</strong></p>
-              <p style={{ color: "var(--muted)", fontSize: 13 }}>Next Payment Date: {data.profile.nextPaymentDate ?? "Trial / Not set"}</p>
+              <h3>{t(lang, "myPackageTitle")}</h3>
+              <p>{t(lang, "planLabel")}: <strong>{data.profile.planName}</strong> · {t(lang, "userLimitLabel")}: <strong>{data.usedClients} / {data.effectiveClientLimit}</strong></p>
+              <p style={{ color: "var(--muted)", fontSize: 13 }}>{t(lang, "nextPaymentLabel")}: {data.profile.nextPaymentDate ? formatDisplayDate(data.profile.nextPaymentDate, lang) : t(lang, "trialLabel")}</p>
               <div className="table-wrap" style={{ marginTop: 10 }}>
                 <table>
-                  <thead><tr><th>Date</th><th>Description</th><th>Amount</th><th>Status</th></tr></thead>
+                  <thead><tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "descriptionLabel")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
                   <tbody>
                     {data.platformPayments.map((p) => (
-                      <tr key={p.id}><td>{p.paidAt.slice(0, 10)}</td><td>{p.description}</td><td>{formatBDT(p.amountPaisa)}</td><td>{p.status}</td></tr>
+                      <tr key={p.id}><td>{formatDisplayDate(p.paidAt, lang)}</td><td>{p.description}</td><td>{formatBDT(p.amountPaisa)}</td><td>{formatStatusLabel(p.status, lang)}</td></tr>
                     ))}
-                    {data.platformPayments.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>No platform payments yet.</td></tr>}
+                    {data.platformPayments.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
               </div>
             </div>
 
             <div className="card">
-              <h3>Security (2FA & Active Sessions)</h3>
-              <p>Two-Factor Authentication (TOTP): <span className={`pill ${data.twoFaEnabled ? "green" : "gray"}`}>{data.twoFaEnabled ? "Enabled" : "Disabled"}</span></p>
+              <h3>{t(lang, "security2faTitle")}</h3>
+              <p>2FA (TOTP): <span className={`pill ${data.twoFaEnabled ? "green" : "gray"}`}>{data.twoFaEnabled ? formatStatusLabel("active", lang) : formatStatusLabel("disabled", lang)}</span></p>
               {!data.twoFaEnabled && !tfaSetup && (
                 <button type="button" className="sc-btn primary" onClick={async () => {
                   const res = await api<NonNullable<typeof tfaSetup>>("/v1/auth/2fa/setup", { method: "POST" });
                   setTfaSetup(res);
-                }}>Setup 2FA (Authenticator App)</button>
+                }}>{t(lang, "enable2faBtn")}</button>
               )}
               {tfaSetup && (
                 <div style={{ marginTop: 10, padding: 12, border: "1px solid var(--line)", borderRadius: 10 }}>
                   <div>Secret: <code>{tfaSetup.secret}</code></div>
                   <div style={{ fontSize: 12, color: "var(--muted)", wordBreak: "break-all" }}>URI: {tfaSetup.otpauthUri}</div>
-                  <div style={{ marginTop: 8 }}>One-time Backup Codes: <code>{tfaSetup.backupCodes.join(", ")}</code></div>
+                  <div style={{ marginTop: 8 }}>Backup Codes: <code>{tfaSetup.backupCodes.join(", ")}</code></div>
                   <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                    <input placeholder="6-digit TOTP code" value={tfaCode} onChange={(e) => setTfaCode(e.target.value)} />
+                    <input placeholder="6-digit TOTP" value={tfaCode} onChange={(e) => setTfaCode(e.target.value)} />
                     <button type="button" className="sc-btn primary" onClick={async () => {
                       await api("/v1/auth/2fa/enable", { method: "POST", json: { code: tfaCode } });
                       setTfaSetup(null);
                       setTfaCode("");
                       load();
-                    }}>Enable 2FA</button>
+                    }}>{t(lang, "enable2faBtn")}</button>
                   </div>
                 </div>
               )}
               {data.twoFaEnabled && (
                 <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
-                  <input type="password" placeholder="Current password" value={tfaDisablePass} onChange={(e) => setTfaDisablePass(e.target.value)} />
-                  <input placeholder="6-digit TOTP code" value={tfaCode} onChange={(e) => setTfaCode(e.target.value)} />
+                  <input type="password" placeholder={t(lang, "currentPasswordLabel")} value={tfaDisablePass} onChange={(e) => setTfaDisablePass(e.target.value)} />
+                  <input placeholder="6-digit TOTP" value={tfaCode} onChange={(e) => setTfaCode(e.target.value)} />
                   <button type="button" className="sc-btn" onClick={async () => {
                     await api("/v1/auth/2fa/disable", { method: "POST", json: { password: tfaDisablePass, code: tfaCode } });
                     setTfaDisablePass("");
                     setTfaCode("");
                     load();
-                  }}>Disable 2FA</button>
+                  }}>{t(lang, "disable2faBtn")}</button>
                 </div>
               )}
 
-              <h4 style={{ marginTop: 16 }}>Active Sessions</h4>
+              <h4 style={{ marginTop: 16 }}>{t(lang, "activeSessionsTitle")}</h4>
               {sessions.map((s) => (
                 <div key={s.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderTop: "1px solid var(--line)", fontSize: 13 }}>
-                  <span>{s.ipAddress ?? "—"} · {s.userAgent?.slice(0, 35) ?? "Browser"} {s.isCurrent ? "(Current)" : ""}</span>
+                  <span>{s.ipAddress ?? "—"} · {s.userAgent?.slice(0, 35) ?? "Browser"}</span>
                   {!s.isCurrent && (
-                    <button type="button" className="sc-btn" onClick={async () => { await api(`/v1/auth/sessions/${s.id}`, { method: "DELETE" }); load(); }}>Revoke</button>
+                    <button type="button" className="sc-btn" onClick={async () => { await api(`/v1/auth/sessions/${s.id}`, { method: "DELETE" }); load(); }}>{t(lang, "deleteBtn")}</button>
                   )}
                 </div>
               ))}
 
-              <h4 style={{ marginTop: 16 }}>Login History</h4>
+              <h4 style={{ marginTop: 16 }}>{t(lang, "loginHistoryTitle")}</h4>
               {history.slice(0, 5).map((h) => (
                 <div key={h.id} style={{ fontSize: 12.5, color: "var(--muted)", borderTop: "1px solid var(--line)", padding: "4px 0" }}>
-                  {new Date(h.at).toLocaleString()} · {h.ip} · {h.ok ? "OK" : "Failed"}
+                  {new Date(h.at).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")} · {h.ip} · {h.ok ? t(lang, "okBadge") : t(lang, "failedLabel")}
                 </div>
               ))}
             </div>

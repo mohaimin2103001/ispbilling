@@ -1,0 +1,412 @@
+import { decrypt } from "@isp/crypto";
+import { dhakaToday } from "@isp/domain";
+import { appendActivity } from "./ledger.js";
+import { withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
+import { unwrapDekFromMaster } from "./seed-helpers.js";
+import type { Tx } from "./tenant.js";
+
+export type LogoutReasonKey =
+  | "disconnected_by_staff"
+  | "session_cleared_by_staff"
+  | "line_off"
+  | "user_side"
+  | "unknown";
+
+export function parseRouterOsUptimeMs(uptime?: string | null): number {
+  if (!uptime) return 0;
+  let totalSec = 0;
+  const re = /(\d+)(w|d|h|m|s)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(uptime)) !== null) {
+    const val = Number(m[1]);
+    const unit = m[2];
+    if (unit === "w") totalSec += val * 7 * 86400;
+    else if (unit === "d") totalSec += val * 86400;
+    else if (unit === "h") totalSec += val * 3600;
+    else if (unit === "m") totalSec += val * 60;
+    else if (unit === "s") totalSec += val;
+  }
+  return totalSec * 1000;
+}
+
+function parseExactBytes(row: Record<string, string>, keys: string[]): string {
+  for (const k of keys) {
+    const raw = row[k];
+    if (raw !== undefined && raw !== "" && /^\d+$/.test(raw.trim())) {
+      return raw.trim();
+    }
+  }
+  return "0";
+}
+
+function isClientLineOff(c?: {
+  status: string;
+  is_blocked: boolean;
+  is_inactive: boolean;
+} | null): boolean {
+  if (!c) return false;
+  return c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
+}
+
+async function getRouterConnectOpts(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  kek: Buffer,
+): Promise<RouterConnectOpts> {
+  const [r] = await tx<{
+    host: string;
+    api_port: number;
+    username: string;
+    password_enc: Buffer | null;
+    use_tls: boolean;
+  }[]>`
+    SELECT host, api_port, username, password_enc, use_tls
+    FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  if (!r) throw new Error("router_not_found");
+  if (!r.password_enc) throw new Error("router_password_not_set");
+  const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+  const password = decrypt(r.password_enc, dek).toString("utf8");
+  return { host: r.host, port: r.api_port, username: r.username, password, useTls: r.use_tls, timeoutMs: 5000 };
+}
+
+interface OpenSessionRow {
+  id: string;
+  router_id: string;
+  client_id: string | null;
+  pppoe_username: string;
+  assigned_ip: string;
+  mac_address: string | null;
+  router_session_id: string | null;
+  started_at: Date;
+  last_seen_at: Date;
+  upload_bytes: string;
+  download_bytes: string;
+}
+
+async function closeOpenSession(
+  tx: Tx,
+  tenantId: string,
+  row: OpenSessionRow,
+  reason: LogoutReasonKey,
+  now: Date,
+) {
+  await tx`DELETE FROM open_sessions WHERE id = ${row.id}`;
+  await tx`
+    INSERT INTO ip_sessions (
+      tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+      started_at, ended_at, last_seen_at, upload_bytes, download_bytes, terminate_cause
+    )
+    VALUES (
+      ${tenantId}, ${row.router_id}, ${row.client_id}, ${row.pppoe_username},
+      ${row.assigned_ip}::inet, ${row.mac_address},
+      ${row.started_at}, ${now}, ${row.last_seen_at},
+      ${row.upload_bytes}::bigint, ${row.download_bytes}::bigint, ${reason}
+    )`;
+
+  if (row.client_id) {
+    const day = dhakaToday(now);
+    await tx`
+      INSERT INTO bandwidth_daily_aggregates (tenant_id, client_id, day, upload_bytes, download_bytes, session_count)
+      VALUES (${tenantId}, ${row.client_id}, ${day}::date, ${row.upload_bytes}::bigint, ${row.download_bytes}::bigint, 1)
+      ON CONFLICT (client_id, day) DO UPDATE SET
+        upload_bytes = bandwidth_daily_aggregates.upload_bytes + EXCLUDED.upload_bytes,
+        download_bytes = bandwidth_daily_aggregates.download_bytes + EXCLUDED.download_bytes,
+        session_count = bandwidth_daily_aggregates.session_count + 1`;
+
+    const [remaining] = await tx<{ cnt: string }[]>`
+      SELECT COUNT(*) AS cnt FROM open_sessions
+      WHERE tenant_id = ${tenantId} AND client_id = ${row.client_id}`;
+    if (Number(remaining?.cnt ?? 0) === 0) {
+      await tx`
+        UPDATE clients
+        SET is_online = false,
+            last_seen_at = ${row.last_seen_at},
+            last_logout_at = ${now},
+            last_terminate_cause = ${reason}
+        WHERE id = ${row.client_id}`;
+    }
+  }
+}
+
+function inferUserSideReasonFromLogs(logs: Record<string, string>[], username: string): boolean {
+  const unameLower = username.toLowerCase();
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const msg = (logs[i]?.["message"] ?? "").toLowerCase();
+    if (!msg.includes(unameLower)) continue;
+    if (
+      msg.includes("peer is not responding") ||
+      msg.includes("lost-carrier") ||
+      msg.includes("user-request") ||
+      msg.includes("hungup") ||
+      msg.includes("disconnected")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Poll one MikroTik router for live /ppp/active/print sessions, diff against open_sessions,
+ * move ended sessions to ip_sessions + bandwidth_daily_aggregates, and update router reachability.
+ * If the router is unreachable, changes NOTHING in open_sessions and sets poll_reachable = false.
+ */
+export async function pollRouterActiveSessions(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  kek: Buffer,
+  now = new Date(),
+): Promise<{ ok: boolean; activeCount?: number; opened?: number; closed?: number; error?: string }> {
+  let opts: RouterConnectOpts;
+  try {
+    opts = await getRouterConnectOpts(tx, tenantId, routerId, kek);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await tx`
+      UPDATE routers SET poll_reachable = false, last_polled_at = ${now}, last_poll_error = ${msg}
+      WHERE id = ${routerId}`;
+    return { ok: false, error: msg };
+  }
+
+  let actives: Record<string, string>[];
+  let pppLogs: Record<string, string>[] = [];
+  const clients = await tx<{
+    id: string;
+    pppoe_username: string;
+    status: string;
+    is_blocked: boolean;
+    is_inactive: boolean;
+  }[]>`
+    SELECT id, pppoe_username, status, is_blocked, is_inactive
+    FROM clients
+    WHERE tenant_id = ${tenantId} AND deleted_at IS NULL`;
+  const clientByName = new Map(clients.map((c) => [c.pppoe_username.toLowerCase(), c]));
+
+  try {
+    const res = await withRouterOs(opts, async (api) => {
+      const list = await api.command(["/ppp/active/print"]);
+      // Kick any active session belonging to an expired/locked client (Step 9)
+      const kickIds: string[] = [];
+      for (const a of list) {
+        const uname = (a["name"] ?? "").trim().toLowerCase();
+        const cl = clientByName.get(uname);
+        if (cl && isClientLineOff(cl) && a[".id"]) {
+          await api.command(["/ppp/active/remove", `=.id=${a[".id"]}`]);
+          kickIds.push(a[".id"]);
+        }
+      }
+      let logs: Record<string, string>[] = [];
+      try {
+        logs = await api.command(["/log/print", "?topics=ppp,info"]);
+      } catch {
+        logs = [];
+      }
+      return { list: list.filter((a) => !kickIds.includes(a[".id"] ?? "")), logs };
+    });
+    actives = res.list;
+    pppLogs = res.logs;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    // Do NOT close open_sessions when router is unreachable; mark poll_reachable = false -> Unknown
+    await tx`
+      UPDATE routers SET poll_reachable = false, last_polled_at = ${now}, last_poll_error = ${msg}
+      WHERE id = ${routerId}`;
+    return { ok: false, error: msg };
+  }
+
+  await tx`
+    UPDATE routers
+    SET poll_reachable = true, last_polled_at = ${now}, last_poll_error = NULL,
+        status = 'online', last_seen = ${now}
+    WHERE id = ${routerId}`;
+
+  const existingRows = await tx<OpenSessionRow[]>`
+    SELECT id::text, router_id, client_id, pppoe_username, host(assigned_ip) AS assigned_ip, mac_address,
+           router_session_id, started_at, last_seen_at, upload_bytes::text, download_bytes::text
+    FROM open_sessions
+    WHERE tenant_id = ${tenantId} AND router_id = ${routerId}`;
+  const existingByKey = new Map(
+    existingRows.map((r) => [`${r.pppoe_username.toLowerCase()}|${r.assigned_ip}`, r]),
+  );
+
+  const seenKeys = new Set<string>();
+  let opened = 0;
+  let closed = 0;
+
+  for (const a of actives) {
+    const uname = (a["name"] ?? "").trim();
+    const ip = (a["address"] ?? "").trim();
+    if (!uname || !ip) continue;
+    const key = `${uname.toLowerCase()}|${ip}`;
+    seenKeys.add(key);
+
+    const cl = clientByName.get(uname.toLowerCase());
+    const mac = a["caller-id"] ?? null;
+    const routerSessionId = a[".id"] ?? null;
+    const upBytes = parseExactBytes(a, ["bytes-in", "rx-byte", "upload-bytes"]);
+    const downBytes = parseExactBytes(a, ["bytes-out", "tx-byte", "download-bytes"]);
+
+    const prev = existingByKey.get(key);
+    if (prev) {
+      await tx`
+        UPDATE open_sessions
+        SET last_seen_at = ${now},
+            client_id = COALESCE(${cl?.id ?? null}, client_id),
+            mac_address = COALESCE(${mac}, mac_address),
+            router_session_id = COALESCE(${routerSessionId}, router_session_id),
+            upload_bytes = GREATEST(upload_bytes, ${upBytes}::bigint),
+            download_bytes = GREATEST(download_bytes, ${downBytes}::bigint)
+        WHERE id = ${prev.id}`;
+    } else {
+      const uptimeMs = parseRouterOsUptimeMs(a["uptime"]);
+      const startedAt = new Date(now.getTime() - uptimeMs);
+      await tx`
+        INSERT INTO open_sessions (
+          tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+          router_session_id, started_at, last_seen_at, upload_bytes, download_bytes
+        )
+        VALUES (
+          ${tenantId}, ${routerId}, ${cl?.id ?? null}, ${uname}, ${ip}::inet, ${mac},
+          ${routerSessionId}, ${startedAt}, ${now}, ${upBytes}::bigint, ${downBytes}::bigint
+        )
+        ON CONFLICT (router_id, pppoe_username, assigned_ip) DO UPDATE SET
+          last_seen_at = EXCLUDED.last_seen_at,
+          upload_bytes = GREATEST(open_sessions.upload_bytes, EXCLUDED.upload_bytes),
+          download_bytes = GREATEST(open_sessions.download_bytes, EXCLUDED.download_bytes)`;
+      opened++;
+    }
+
+    if (cl) {
+      await tx`UPDATE clients SET is_online = true, last_seen_at = ${now} WHERE id = ${cl.id}`;
+    }
+  }
+
+  for (const row of existingRows) {
+    const key = `${row.pppoe_username.toLowerCase()}|${row.assigned_ip}`;
+    if (seenKeys.has(key)) continue;
+
+    const cl = clientByName.get(row.pppoe_username.toLowerCase());
+    let reason: LogoutReasonKey = "unknown";
+    if (cl && isClientLineOff(cl)) {
+      reason = "line_off";
+    } else if (inferUserSideReasonFromLogs(pppLogs, row.pppoe_username)) {
+      reason = "user_side";
+    }
+    await closeOpenSession(tx, tenantId, row, reason, now);
+    closed++;
+  }
+
+  const [counts] = await tx<{ total: string; online: string }[]>`
+    SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_online = true) AS online
+    FROM clients
+    WHERE tenant_id = ${tenantId} AND deleted_at IS NULL AND (router_id IS NULL OR router_id = ${routerId})`;
+  const totalUsers = Number(counts?.total ?? 0);
+  const onlineUsers = Number(counts?.online ?? 0);
+  await tx`
+    UPDATE routers
+    SET total_users = ${totalUsers}, online_users = ${onlineUsers},
+        offline_users = ${Math.max(0, totalUsers - onlineUsers)}
+    WHERE id = ${routerId}`;
+
+  return { ok: true, activeCount: actives.length, opened, closed };
+}
+
+export async function pollTenantRouters(
+  tx: Tx,
+  tenantId: string,
+  kek: Buffer,
+  now = new Date(),
+) {
+  const routers = await tx<{ id: string }[]>`
+    SELECT id FROM routers WHERE tenant_id = ${tenantId}`;
+  const results = [];
+  for (const r of routers) {
+    results.push(await pollRouterActiveSessions(tx, tenantId, r.id, kek, now));
+  }
+  return results;
+}
+
+/**
+ * Staff-initiated Disconnect or Session Clear:
+ * Removes active PPPoE session from MikroTik via API, closes open_sessions row,
+ * writes session history + bandwidth aggregate, updates client, and logs Activity Log.
+ * Never blocks or disables the client account.
+ */
+export async function disconnectClientSession(
+  tx: Tx,
+  tenantId: string,
+  actorId: string,
+  kek: Buffer,
+  opts: { sessionId?: number; clientId?: string; mode: "disconnect" | "session_clear" },
+): Promise<{ ok: true; closedCount: number }> {
+  const rows = opts.sessionId
+    ? await tx<OpenSessionRow[]>`
+        SELECT id::text, router_id, client_id, pppoe_username, host(assigned_ip) AS assigned_ip, mac_address,
+               router_session_id, started_at, last_seen_at, upload_bytes::text, download_bytes::text
+        FROM open_sessions
+        WHERE tenant_id = ${tenantId} AND id = ${opts.sessionId}`
+    : await tx<OpenSessionRow[]>`
+        SELECT id::text, router_id, client_id, pppoe_username, host(assigned_ip) AS assigned_ip, mac_address,
+               router_session_id, started_at, last_seen_at, upload_bytes::text, download_bytes::text
+        FROM open_sessions
+        WHERE tenant_id = ${tenantId} AND client_id = ${opts.clientId!}`;
+
+  const reason: LogoutReasonKey =
+    opts.mode === "session_clear" ? "session_cleared_by_staff" : "disconnected_by_staff";
+  const now = new Date();
+
+  if (rows.length === 0 && opts.mode === "session_clear" && opts.clientId) {
+    // Session already gone from DB; clear client online flag & log activity
+    await tx`
+      UPDATE clients
+      SET is_online = false, last_logout_at = ${now}, last_terminate_cause = ${reason}
+      WHERE id = ${opts.clientId} AND tenant_id = ${tenantId}`;
+    await appendActivity(tx, tenantId, {
+      actorId,
+      action: "session.clear",
+      entity: "client",
+      entityId: opts.clientId,
+      diff: { mode: opts.mode, closedCount: 0 },
+    });
+    return { ok: true, closedCount: 0 };
+  }
+
+  if (rows.length === 0) {
+    throw new Error("active_session_not_found");
+  }
+
+  for (const row of rows) {
+    try {
+      const conn = await getRouterConnectOpts(tx, tenantId, row.router_id, kek);
+      await withRouterOs(conn, async (api) => {
+        const actives = await api.command(["/ppp/active/print", `?name=${row.pppoe_username}`]);
+        for (const a of actives) {
+          if (a[".id"] && (!row.assigned_ip || !a["address"] || a["address"] === row.assigned_ip)) {
+            await api.command(["/ppp/active/remove", `=.id=${a[".id"]}`]);
+          }
+        }
+      });
+    } catch (e) {
+      // For session_clear, if session/router is already gone we still clear the stored row
+      if (opts.mode !== "session_clear") throw e;
+    }
+
+    await closeOpenSession(tx, tenantId, row, reason, now);
+    await appendActivity(tx, tenantId, {
+      actorId,
+      action: opts.mode === "session_clear" ? "session.clear" : "session.disconnect",
+      entity: "client",
+      entityId: row.client_id ?? row.pppoe_username,
+      diff: {
+        pppoeUsername: row.pppoe_username,
+        routerId: row.router_id,
+        assignedIp: row.assigned_ip,
+        reason,
+      },
+    });
+  }
+
+  return { ok: true, closedCount: rows.length };
+}

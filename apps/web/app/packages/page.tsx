@@ -1,10 +1,12 @@
 "use client";
 import { formatBDT } from "@isp/domain";
 import { useEffect, useState } from "react";
-import { Shell } from "../../components/Shell";
+import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { t } from "../../lib/i18n";
 
 export default function PackagesPage() {
+  const { lang } = useAppShell();
   const [items, setItems] = useState<{ id: string; name: string; pricePaisa: number; realSpeedMbps: number; displaySpeedMbps: number; bdixSpeedMbps: number | null; mikrotikProfile: string; quotaType: string }[]>([]);
 
   useEffect(() => {
@@ -14,10 +16,10 @@ export default function PackagesPage() {
   return (
     <Shell>
       <div className="card">
-        <h3>Packages (Synced from MikroTik)</h3>
+        <h3>{t(lang, "packagesSyncedTitle")}</h3>
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Name</th><th>Price</th><th>Real Speed</th><th>Display Speed</th><th>BDIX</th><th>MikroTik Profile</th><th>Quota</th></tr></thead>
+            <thead><tr><th>{t(lang, "nameCol")}</th><th>{t(lang, "priceTakaLabel")}</th><th>{t(lang, "realSpeedCol")}</th><th>{t(lang, "displaySpeedCol")}</th><th>BDIX</th><th>{t(lang, "profileNameLabel")}</th><th>{t(lang, "quotaCol")}</th></tr></thead>
             <tbody>
               {items.map((p) => (
                 <tr key={p.id}>
@@ -30,7 +32,7 @@ export default function PackagesPage() {
                   <td>{p.quotaType}</td>
                 </tr>
               ))}
-              {items.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>No packages yet. Sync from MikroTik.</td></tr>}
+              {items.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noPackagesYet")}</td></tr>}
             </tbody>
           </table>
         </div>

@@ -1,6 +1,6 @@
 import { serve } from "@hono/node-server";
 import { generateKey } from "@isp/crypto";
-import { seedDemoMerchant } from "@isp/db";
+import { pollTenantRouters, seedDemoMerchant, tenantTx } from "@isp/db";
 import { startTestDb } from "../../../packages/db/test/harness.js";
 import { createApp } from "../src/app.js";
 
@@ -27,3 +27,22 @@ serve({ fetch: app.fetch, port }, (info) => {
   console.log(`Demo Merchant login: merchant@autonovaq.test / DemoMerchant!2026`);
   console.log(`Seeded tenantId: ${seed.tenantId}, routerId: ${seed.routerId}, oltId: ${seed.oltId}`);
 });
+
+let polling = false;
+async function pollLocal() {
+  if (polling) return;
+  polling = true;
+  try {
+    const tenants = await db.sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
+    const now = new Date();
+    for (const t of tenants) {
+      await tenantTx(db.sql, { tenantId: t.id }, (tx) => pollTenantRouters(tx, t.id, kek, now));
+    }
+  } catch {
+    // non-fatal on local dev
+  } finally {
+    polling = false;
+  }
+}
+void pollLocal();
+setInterval(pollLocal, 30_000);

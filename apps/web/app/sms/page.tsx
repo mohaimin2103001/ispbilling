@@ -1,14 +1,16 @@
 "use client";
-import { formatBDT } from "@isp/domain";
+import { formatBDT, smsInfo } from "@isp/domain";
 import { useMemo, useState, type FormEvent } from "react";
-import { smsInfo } from "@isp/domain";
-import { Shell } from "../../components/Shell";
+import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { formatStatusLabel } from "../../lib/format";
+import { t } from "../../lib/i18n";
 import { useApi } from "../../lib/useApi";
 
 interface Msg { id: string; to: string; body: string; segments: number; costPaisa: string | number; status: string; createdAt: string }
 
 export default function SmsPage() {
+  const { lang } = useAppShell();
   const wallet = useApi<{ balancePaisa: number; ratePaisa: number }>("/v1/merchant/sms/wallet");
   const msgs = useApi<{ items: Msg[] }>("/v1/merchant/sms/messages");
   const [body, setBody] = useState("");
@@ -22,33 +24,33 @@ export default function SmsPage() {
     try {
       await api("/v1/merchant/sms/send", { method: "POST", json: { to: f.get("to"), body } });
       setBody("");
-      setNote("পাঠানোর জন্য জমা হয়েছে");
+      setNote(t(lang, "queuedForSendMsg"));
       wallet.reload();
       msgs.reload();
     } catch (ex) {
-      setNote(`ব্যর্থ: ${(ex as Error).message}`);
+      setNote(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
     }
   }
 
   return (
     <Shell>
       <div className="stats">
-        <div className="stat"><div className="label">SMS ব্যালেন্স</div><div className="num">{wallet.data ? formatBDT(wallet.data.balancePaisa, { decimals: true }) : "…"}</div></div>
-        <div className="stat"><div className="label">প্রতি SMS (segment)</div><div className="num">{wallet.data ? formatBDT(wallet.data.ratePaisa, { decimals: true }) : "…"}</div></div>
+        <div className="stat"><div className="label">{t(lang, "smsBalanceCard")}</div><div className="num">{wallet.data ? formatBDT(wallet.data.balancePaisa, { decimals: true }) : "…"}</div></div>
+        <div className="stat"><div className="label">{t(lang, "perSmsCard")}</div><div className="num">{wallet.data ? formatBDT(wallet.data.ratePaisa, { decimals: true }) : "…"}</div></div>
       </div>
       <form className="card form" onSubmit={send} style={{ marginBottom: 16 }}>
-        <label>মোবাইল<input name="to" inputMode="tel" required /></label>
-        <label>বার্তা<textarea value={body} onChange={(e) => setBody(e.target.value)} rows={3} required style={{ width: "100%" }} /></label>
-        <div style={{ color: "var(--muted)" }}>{info.encoding} · {info.chars} অক্ষর · {info.segments} segment · খরচ {formatBDT(cost, { decimals: true })}</div>
+        <label>{t(lang, "phone")}<input name="to" inputMode="tel" required /></label>
+        <label>{t(lang, "messageLabel")}<textarea value={body} onChange={(e) => setBody(e.target.value)} rows={3} required style={{ width: "100%" }} /></label>
+        <div style={{ color: "var(--muted)" }}>{info.encoding} · {info.chars} {t(lang, "charsUnit")} · {info.segments} segment · {t(lang, "costLabel")} {formatBDT(cost, { decimals: true })}</div>
         {note && <div className="notice">{note}</div>}
-        <button className="sc-btn primary" type="submit">পাঠান</button>
+        <button className="sc-btn primary" type="submit">{t(lang, "sendBtn")}</button>
       </form>
       <div className="table-wrap">
         <table>
-          <thead><tr><th>নম্বর</th><th>বার্তা</th><th>Seg</th><th>খরচ</th><th>স্ট্যাটাস</th></tr></thead>
+          <thead><tr><th>{t(lang, "numberCol")}</th><th>{t(lang, "messageLabel")}</th><th>Seg</th><th>{t(lang, "costLabel")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
           <tbody>
             {(msgs.data?.items ?? []).map((m) => (
-              <tr key={m.id}><td>{m.to}</td><td>{m.body}</td><td>{m.segments}</td><td>{formatBDT(Number(m.costPaisa), { decimals: true })}</td><td>{m.status}</td></tr>
+              <tr key={m.id}><td>{m.to}</td><td>{m.body}</td><td>{m.segments}</td><td>{formatBDT(Number(m.costPaisa), { decimals: true })}</td><td>{formatStatusLabel(m.status, lang)}</td></tr>
             ))}
           </tbody>
         </table>

@@ -102,10 +102,28 @@ export async function collectPayment(tx: Tx, p: CollectInput): Promise<CollectRe
     await tx`INSERT INTO journal_lines (tenant_id, entry_id, account_id, client_id, credit) VALUES (${p.tenantId}, ${entry!.id}, ${adv}, ${p.clientId}, ${advance})`;
   }
 
+  let recvName: string | null = null;
+  let recvRole: string | null = null;
+  let recvPanel: string | null = null;
+  if (p.collectorId) {
+    const [u] = await tx<{ name: string; role: string }[]>`
+      SELECT name, role FROM users WHERE id = ${p.collectorId}`;
+    if (u) {
+      recvName = u.name;
+      recvRole = u.role;
+      recvPanel = u.role === "reseller" || u.role === "sub_reseller" ? "reseller" : "merchant";
+    }
+  }
+
   const [pay] = await tx<{ id: string }[]>`
-    INSERT INTO payments (tenant_id, client_id, amount_paisa, method, trx_id, collector_id, device_id, local_seq, received_at, journal_entry_id)
-    VALUES (${p.tenantId}, ${p.clientId}, ${p.amountPaisa}, ${p.method}, ${p.trxId ?? null}, ${p.collectorId ?? null},
-            ${p.deviceId ?? null}, ${p.localSeq ?? null}, ${p.receivedAt ?? new Date()}, ${entry!.id})
+    INSERT INTO payments (
+      tenant_id, client_id, amount_paisa, method, trx_id, collector_id,
+      received_by_name, received_by_role, received_by_panel, device_id, local_seq, received_at, journal_entry_id
+    )
+    VALUES (
+      ${p.tenantId}, ${p.clientId}, ${p.amountPaisa}, ${p.method}, ${p.trxId ?? null}, ${p.collectorId ?? null},
+      ${recvName}, ${recvRole}, ${recvPanel}, ${p.deviceId ?? null}, ${p.localSeq ?? null}, ${p.receivedAt ?? new Date()}, ${entry!.id}
+    )
     RETURNING id`;
 
   for (const a of allocations) {

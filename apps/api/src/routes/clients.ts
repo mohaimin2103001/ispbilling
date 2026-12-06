@@ -31,6 +31,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
     tx.unsafe(
       `SELECT ${COLUMNS} FROM clients
        WHERE deleted_at IS NULL
+         AND approval_status = 'approved'
          AND ($1::text IS NULL OR name ILIKE '%'||$1||'%' OR pppoe_username::text ILIKE '%'||$1||'%' OR phone LIKE '%'||$1||'%' OR address ILIKE '%'||$1||'%')
          AND ($2::text IS NULL
               OR ($2 = 'due' AND status IN ('active', 'due') AND due_paisa > 0 AND client_type <> 'free')

@@ -6,12 +6,13 @@ import { createContext, useContext, useEffect, useState, type FormEvent, type Re
 import { api, ApiError, type Me } from "../lib/api";
 import { t, type DictKey, type Lang } from "../lib/i18n";
 import { BrandMark } from "./BrandMark";
+import { DateInput } from "./DateInput";
 
 const NAV_ITEMS: { key: DictKey; href: string }[] = [
   { key: "dashboard", href: "/" },
   { key: "clients", href: "/clients/" },
   { key: "mikrotik", href: "/mikrotik/" },
-  { key: "onlineOfflineNav", href: "/clients/?status=online" },
+  { key: "onlineOfflineNav", href: "/online/" },
   { key: "olt", href: "/olt/" },
   { key: "popZoneArea", href: "/hierarchy/" },
   { key: "ipLog", href: "/ip-logs/" },
@@ -399,7 +400,7 @@ export function Shell({ children }: { children: ReactNode }) {
                   {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatBDT(p.pricePaisa)})</option>)}
                 </select>
               </label>
-              <label>{t(lang, "expireDate")} *<input required type="date" value={expireDate} onChange={(e) => setExpireDate(e.target.value)} /></label>
+              <label>{t(lang, "expireDate")} *<DateInput required value={expireDate} onChange={setExpireDate} /></label>
               <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 6 }}>
                 <button type="button" className="sc-btn" onClick={() => setShowAddUser(false)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary" disabled={saving}>{saving ? t(lang, "saving") : t(lang, "save")}</button>

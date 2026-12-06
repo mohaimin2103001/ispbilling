@@ -1,6 +1,8 @@
+import { keyFromBase64 } from "@isp/crypto";
 import {
   archiveOldIpLogs,
   createSql,
+  pollTenantRouters,
   rollupOpticalHistory,
   runAutoExpire1159,
   runNightly,
@@ -18,8 +20,26 @@ import { loadEnv } from "./env.js";
  */
 const env = loadEnv();
 const sql = createSql(env.DATABASE_URL, { max: 3 });
+const kek = keyFromBase64(env.MASTER_KEY_B64);
 let lastBilledDay = "";
 let lastExpiredDay = "";
+let pollingRouters = false;
+
+async function pollRoutersTick() {
+  if (pollingRouters) return;
+  pollingRouters = true;
+  try {
+    const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
+    const now = new Date();
+    for (const t of tenants) {
+      await tenantTx(sql, { tenantId: t.id }, (tx) => pollTenantRouters(tx, t.id, kek, now));
+    }
+  } catch (e) {
+    console.error("router poll tick failed", e);
+  } finally {
+    pollingRouters = false;
+  }
+}
 
 async function tick() {
   const now = new Date();
@@ -57,5 +77,7 @@ async function tick() {
 }
 
 await tick();
+await pollRoutersTick();
 setInterval(tick, 60_000);
-console.log("worker started");
+setInterval(pollRoutersTick, 30_000);
+console.log("worker started (60s scheduler + 30s MikroTik PPPoE poller)");
