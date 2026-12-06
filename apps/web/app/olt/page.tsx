@@ -302,7 +302,7 @@ export default function OltPage() {
                     </td>
                     <td>
                       <span className={`pill ${o.status === "online" ? "green" : o.status === "offline" || o.status === "failed" ? "red" : "gray"}`}>
-                        {formatStatusLabel(o.status === "failed" ? "offline" : o.status, lang)}
+                        {formatStatusLabel(o.status, lang)}
                       </span>
                     </td>
                     <td>{fmtNum(o.ponPortsCount, lang)}</td>
@@ -338,9 +338,15 @@ export default function OltPage() {
               <p style={{ color: "var(--muted)" }}>{t(lang, "noOltAlerts")}</p>
             ) : (
               <ul>
-                {alerts.map((a) => (
-                  <li key={a.id}>{a.alertType} — {a.messageKey} ({new Date(a.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")})</li>
-                ))}
+                {alerts.map((a) => {
+                  const ak = `alert_${a.alertType}` as "alert_olt_down" | "alert_weak_signal" | "alert_power_drop_3db" | "alert_below_minus_25" | "alert_fiber_cut";
+                  const label = t(lang, ak) === ak ? a.alertType : t(lang, ak);
+                  return (
+                    <li key={a.id}>
+                      {label} ({new Date(a.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")})
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -489,7 +495,7 @@ export default function OltPage() {
                 </button>
                 <div style={{ display: "flex", gap: 8 }}>
                   <button type="button" className="sc-btn" onClick={() => setModalOpen(false)}>{t(lang, "cancel")}</button>
-                  <button type="submit" className="sc-btn primary" disabled={saving}>{saving ? t(lang, "saving") : t(lang, "save")}</button>
+                  <button type="submit" className="sc-btn primary" disabled={saving || !fName.trim() || !fHost.trim()}>{saving ? t(lang, "saving") : t(lang, "save")}</button>
                 </div>
               </div>
             </form>
