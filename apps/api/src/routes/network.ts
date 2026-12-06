@@ -1,6 +1,6 @@
 import { isResellerRole } from "@isp/authz";
-import { encrypt, sha256Hex } from "@isp/crypto";
-import { appendActivity, runRouterUserSync, syncOltOnus, tenantTx } from "@isp/db";
+import { decrypt, encrypt, sha256Hex } from "@isp/crypto";
+import { appendActivity, runRouterUserSync, snmpGetSystemInfo, syncOltOnus, tenantTx } from "@isp/db";
 import { detectOltVendorProfile, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -423,29 +423,212 @@ network.get("/routers/:id/sessions", requirePermission("mikrotik.view"), async (
 });
 
 /* ───────── Module 5: OLT / ONU ───────── */
+network.get("/olts", requirePermission("olt.view"), async (c) => {
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT o.id, o.name, o.host, o.snmp_port AS "snmpPort",
+           o.router_id AS "routerId", r.name AS "routerName",
+           o.pop_id AS "popId", p.name AS "popName",
+           o.brand, o.pon_type AS "ponType", o.sys_object_id AS "sysObjectId", o.sys_descr AS "sysDescr",
+           o.status, o.last_sync_at AS "lastSyncAt", o.last_sync_status AS "lastSyncStatus",
+           o.last_sync_error AS "lastSyncError",
+           GREATEST(o.pon_ports_count, (SELECT COUNT(DISTINCT pon_port) FROM olt_onus u WHERE u.olt_id = o.id))::int AS "ponPortsCount",
+           (SELECT COUNT(*) FILTER (WHERE u.status = 'online') FROM olt_onus u WHERE u.olt_id = o.id)::int AS "onlineOnus",
+           (SELECT COUNT(*) FROM olt_onus u WHERE u.olt_id = o.id)::int AS "totalOnus"
+    FROM olts o
+    LEFT JOIN routers r ON r.id = o.router_id
+    LEFT JOIN pops p ON p.id = o.pop_id
+    ORDER BY o.created_at DESC`);
+  return c.json({ items });
+});
+
+network.post(
+  "/olts/test",
+  requirePermission("olt.manage"),
+  zValidator("json", z.object({
+    host: z.string().trim().min(1).max(255),
+    snmpPort: z.coerce.number().int().min(1).max(65535).default(161),
+    community: z.string().trim().min(1).max(128).default("public"),
+  })),
+  async (c) => {
+    const b = c.req.valid("json");
+    const res = await snmpGetSystemInfo({ host: b.host, port: b.snmpPort, community: b.community, timeoutMs: 2500 });
+    return c.json(res);
+  },
+);
+
 network.post(
   "/olts",
   requirePermission("olt.manage"),
   zValidator("json", z.object({
     name: z.string().trim().min(1).max(80),
     host: z.string().trim().min(3).max(255),
-    snmpPort: z.number().int().min(1).max(65535).default(161),
-    sysObjectId: z.string().optional(),
-    popId: z.string().uuid().optional(),
+    snmpPort: z.coerce.number().int().min(1).max(65535).default(161),
+    community: z.string().trim().min(1).max(128).optional(),
+    routerId: z.string().uuid().nullable().optional(),
+    popId: z.string().uuid().nullable().optional(),
+    status: z.enum(["online", "offline", "unknown", "failed"]).default("unknown"),
+    sysObjectId: z.string().nullable().optional(),
+    sysDescr: z.string().nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
     const branchId = getBranchScope(user);
-    const profile = detectOltVendorProfile(b.sysObjectId);
-    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-      INSERT INTO olts (tenant_id, branch_id, pop_id, name, host, snmp_port, sys_object_id, brand, pon_type)
-      VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.snmpPort},
-              ${b.sysObjectId ?? null}, ${profile.brand}, ${profile.ponType})
-      RETURNING id, name, brand, pon_type AS "ponType"`);
+    const profile = detectOltVendorProfile(b.sysObjectId ?? undefined);
+    const communityPlain = b.community ?? "public";
+
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+      const commEnc = encrypt(communityPlain, dek);
+      const [ins] = await tx<{ id: string; name: string; brand: string; ponType: string; status: string }[]>`
+        INSERT INTO olts (
+          tenant_id, branch_id, pop_id, router_id, name, host, snmp_port, snmp_community_enc,
+          sys_object_id, sys_descr, brand, pon_type, status
+        )
+        VALUES (
+          ${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.routerId ?? null},
+          ${b.name}, ${b.host}, ${b.snmpPort}, ${commEnc},
+          ${b.sysObjectId ?? null}, ${b.sysDescr ?? null}, ${profile.brand}, ${profile.ponType}, ${b.status}
+        )
+        RETURNING id, name, brand, pon_type AS "ponType", status`;
+
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "olt.created",
+        entity: "olt",
+        entityId: ins!.id,
+        diff: { name: b.name, host: b.host, status: b.status },
+      });
+
+      // Run first sync automatically; if SNMP fails, OLT stays saved with last_sync_status = 'failed'
+      const probe = await snmpGetSystemInfo({ host: b.host, port: b.snmpPort, community: communityPlain, timeoutMs: 2000 });
+      if (probe.ok) {
+        await tx`
+          UPDATE olts
+          SET status = 'online', sys_object_id = ${probe.sysObjectId}, sys_descr = ${probe.sysDescr},
+              brand = ${probe.brand}, pon_type = ${probe.ponType},
+              last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL
+          WHERE id = ${ins!.id}`;
+        await syncOltOnus(tx, user.tenantId, ins!.id, true, []);
+      } else {
+        await tx`
+          UPDATE olts
+          SET last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${probe.detail}
+          WHERE id = ${ins!.id}`;
+      }
+      return ins!;
+    });
     return c.json(row, 201);
   },
 );
+
+network.patch(
+  "/olts/:id",
+  requirePermission("olt.manage"),
+  zValidator("json", z.object({
+    name: z.string().trim().min(1).max(80).optional(),
+    host: z.string().trim().min(3).max(255).optional(),
+    snmpPort: z.coerce.number().int().min(1).max(65535).optional(),
+    community: z.string().trim().min(1).max(128).optional(),
+    routerId: z.string().uuid().nullable().optional(),
+    popId: z.string().uuid().nullable().optional(),
+    status: z.enum(["online", "offline", "unknown", "failed"]).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      let commEnc: Buffer | null = null;
+      if (b.community) {
+        const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+        commEnc = encrypt(b.community, dek);
+      }
+      const r = await tx`
+        UPDATE olts
+        SET name = COALESCE(${b.name ?? null}, name),
+            host = COALESCE(${b.host ?? null}, host),
+            snmp_port = COALESCE(${b.snmpPort ?? null}, snmp_port),
+            snmp_community_enc = COALESCE(${commEnc}, snmp_community_enc),
+            router_id = ${b.routerId !== undefined ? b.routerId : tx`router_id`},
+            pop_id = ${b.popId !== undefined ? b.popId : tx`pop_id`},
+            status = COALESCE(${b.status ?? null}, status)
+        WHERE id = ${id}`;
+      if (!r.count) throw new HTTPException(404, { message: "OLT not found" });
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "olt.updated",
+        entity: "olt",
+        entityId: id,
+        diff: { name: b.name, host: b.host },
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+network.delete("/olts/:id", requirePermission("olt.manage"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const r = await tx`DELETE FROM olts WHERE id = ${id}`;
+    if (!r.count) throw new HTTPException(404, { message: "OLT not found" });
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "olt.deleted",
+      entity: "olt",
+      entityId: id,
+    });
+  });
+  return c.json({ ok: true });
+});
+
+network.post("/olts/:id/sync-now", requirePermission("olt.manage"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [olt] = await tx<{ host: string; snmp_port: number; snmp_community_enc: Buffer | null }[]>`
+      SELECT host, snmp_port, snmp_community_enc FROM olts WHERE id = ${id}`;
+    if (!olt) throw new HTTPException(404, { message: "OLT not found" });
+    let community = "public";
+    if (olt.snmp_community_enc) {
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+      community = decrypt(olt.snmp_community_enc, dek).toString("utf8");
+    }
+    const probe = await snmpGetSystemInfo({ host: olt.host, port: olt.snmp_port, community, timeoutMs: 2500 });
+    if (probe.ok) {
+      await tx`
+        UPDATE olts
+        SET status = 'online', sys_object_id = ${probe.sysObjectId}, sys_descr = ${probe.sysDescr},
+            brand = ${probe.brand}, pon_type = ${probe.ponType},
+            last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL
+        WHERE id = ${id}`;
+      const syncRes = await syncOltOnus(tx, user.tenantId, id, true, []);
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "olt.synced",
+        entity: "olt",
+        entityId: id,
+        diff: { status: "online", brand: probe.brand },
+      });
+      return { ok: true, status: "online", ...syncRes };
+    }
+    await tx`
+      UPDATE olts
+      SET status = 'offline', last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${probe.detail}
+      WHERE id = ${id}`;
+    await syncOltOnus(tx, user.tenantId, id, false, []);
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "olt.sync_failed",
+      entity: "olt",
+      entityId: id,
+      diff: { error: probe.detail },
+    });
+    return { ok: false, status: "offline", error: probe.detail };
+  });
+  return c.json(out);
+});
 
 network.post(
   "/olts/:id/sync",
@@ -492,18 +675,27 @@ network.post(
 network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
   const oltId = c.req.param("id");
   const matched = c.req.query("matched");
+  const q = (c.req.query("q") ?? "").trim();
+  const like = q ? `%${q}%` : null;
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
     SELECT o.id, o.pon_port AS "ponPort", o.onu_index AS "onuIndex", o.mac_address AS "macAddress",
            o.serial_number AS "serialNumber", o.status, o.rx_power_dbm AS "rxPowerDbm",
            o.tx_power_dbm AS "txPowerDbm", o.weak_signal AS "weakSignal",
            o.last_down_cause AS "lastDownCause", o.client_id AS "clientId",
-           cl.pppoe_username AS "pppoeUsername"
+           cl.pppoe_username AS "pppoeUsername", cl.name AS "clientName"
     FROM olt_onus o
     LEFT JOIN clients cl ON cl.id = o.client_id
     WHERE o.olt_id = ${oltId}
       AND (${matched ?? null}::text IS NULL
            OR (${matched ?? ""} = 'true' AND o.client_id IS NOT NULL)
            OR (${matched ?? ""} = 'false' AND o.client_id IS NULL))
+      AND (
+        ${like}::text IS NULL
+        OR o.pon_port ILIKE ${like}
+        OR COALESCE(o.mac_address, '') ILIKE ${like}
+        OR COALESCE(o.serial_number, '') ILIKE ${like}
+        OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like}
+      )
     ORDER BY o.pon_port, o.onu_index`);
   return c.json({ items });
 });
