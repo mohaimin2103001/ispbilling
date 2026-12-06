@@ -389,13 +389,39 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       this_month_bytes: string;
       last_month_bytes: string;
       lifetime_bytes: string;
+      tm_up: string;
+      tm_down: string;
+      lm_up: string;
+      lm_down: string;
+      life_up: string;
+      life_down: string;
     }[]>`
       SELECT
         COALESCE(SUM(upload_bytes + download_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date)), 0) AS this_month_bytes,
         COALESCE(SUM(upload_bytes + download_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date - interval '1 month')), 0) AS last_month_bytes,
-        COALESCE(SUM(upload_bytes + download_bytes), 0) AS lifetime_bytes
+        COALESCE(SUM(upload_bytes + download_bytes), 0) AS lifetime_bytes,
+        COALESCE(SUM(upload_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date)), 0) AS tm_up,
+        COALESCE(SUM(download_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date)), 0) AS tm_down,
+        COALESCE(SUM(upload_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date - interval '1 month')), 0) AS lm_up,
+        COALESCE(SUM(download_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date - interval '1 month')), 0) AS lm_down,
+        COALESCE(SUM(upload_bytes), 0) AS life_up,
+        COALESCE(SUM(download_bytes), 0) AS life_down
       FROM bandwidth_daily_aggregates
       WHERE client_id = ${id}`;
+
+    const clientNotes = await tx<{
+      id: string;
+      noteType: string;
+      body: string;
+      createdByName: string | null;
+      createdAt: string;
+    }[]>`
+      SELECT n.id, n.note_type AS "noteType", n.body, u.name AS "createdByName", n.created_at AS "createdAt"
+      FROM client_notes n
+      LEFT JOIN users u ON u.id = n.created_by
+      WHERE n.client_id = ${id}
+      ORDER BY n.created_at DESC
+      LIMIT 50`;
 
     const [curInv] = await tx<{ due_paisa: string }[]>`
       SELECT COALESCE(due_paisa, 0) AS due_paisa FROM invoices
@@ -438,7 +464,14 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         thisMonthBytes: Number(usageRow?.this_month_bytes ?? 0),
         lastMonthBytes: Number(usageRow?.last_month_bytes ?? 0),
         lifetimeBytes: Number(usageRow?.lifetime_bytes ?? 0),
+        thisMonthUploadBytes: Number(usageRow?.tm_up ?? 0),
+        thisMonthDownloadBytes: Number(usageRow?.tm_down ?? 0),
+        lastMonthUploadBytes: Number(usageRow?.lm_up ?? 0),
+        lastMonthDownloadBytes: Number(usageRow?.lm_down ?? 0),
+        lifetimeUploadBytes: Number(usageRow?.life_up ?? 0),
+        lifetimeDownloadBytes: Number(usageRow?.life_down ?? 0),
       },
+      clientNotes,
       billPaisa: Number(curInv?.due_paisa ?? 0),
       activities,
       nav: { prevId: nav?.prev_id ?? null, nextId: nav?.next_id ?? null },
@@ -494,6 +527,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     documents,
     connectionPath,
     usage: data.usage,
+    clientNotes: data.clientNotes,
     money,
     googleMapsUrl,
     sessionState,
@@ -1125,3 +1159,148 @@ clientsV2.get("/bulk/jobs/:jobId", requirePermission("clients.view"), async (c) 
   if (!job) throw new HTTPException(404, { message: "bulk job not found" });
   return c.json(job);
 });
+
+clientsV2.post(
+  "/:id/transfer",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    resellerId: z.string().uuid().nullable().optional(),
+    zoneId: z.string().uuid().nullable().optional(),
+    reason: z.string().max(250).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    if (b.resellerId === undefined && b.zoneId === undefined) {
+      throw new HTTPException(400, { message: "resellerId or zoneId is required" });
+    }
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [prev] = await tx<{ reseller_id: string | null; zone_id: string | null }[]>`
+        SELECT reseller_id, zone_id FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      if (!prev) throw new HTTPException(404, { message: "client not found" });
+
+      const nextReseller = b.resellerId !== undefined ? b.resellerId : prev.reseller_id;
+      const nextZone = b.zoneId !== undefined ? b.zoneId : prev.zone_id;
+
+      await tx`
+        UPDATE clients
+        SET reseller_id = ${nextReseller}, zone_id = ${nextZone}, version = version + 1
+        WHERE id = ${id}`;
+
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.transferred",
+        entity: "client",
+        entityId: id,
+        diff: {
+          fromResellerId: prev.reseller_id,
+          toResellerId: nextReseller,
+          fromZoneId: prev.zone_id,
+          toZoneId: nextZone,
+          reason: b.reason ?? null,
+        },
+      });
+      return { ok: true, resellerId: nextReseller, zoneId: nextZone };
+    });
+    return c.json(out);
+  },
+);
+
+clientsV2.post(
+  "/:id/notes",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    noteType: z.enum(["payment_date", "onu_recovery", "complain", "feedback", "information", "others"]),
+    body: z.string().trim().min(1).max(1000),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [ins] = await tx`
+        INSERT INTO client_notes (tenant_id, client_id, note_type, body, created_by)
+        VALUES (${user.tenantId}, ${id}, ${b.noteType}, ${b.body}, ${user.userId})
+        RETURNING id, note_type AS "noteType", body, created_at AS "createdAt"`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.note_added",
+        entity: "client",
+        entityId: id,
+        diff: { noteType: b.noteType },
+      });
+      return ins;
+    });
+    return c.json(row, 201);
+  },
+);
+
+clientsV2.post(
+  "/:id/documents",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    docType: z.enum(["photo", "nid", "trade_license"]),
+    dataUrl: z.string().min(10).max(4_000_000),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      if (b.docType === "photo") {
+        await tx`UPDATE clients SET photo_data_url = ${b.dataUrl}, version = version + 1 WHERE id = ${id}`;
+      } else if (b.docType === "trade_license") {
+        await tx`UPDATE clients SET trade_license_doc_base64 = ${b.dataUrl}, version = version + 1 WHERE id = ${id}`;
+      } else {
+        const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+        const enc = encrypt(b.dataUrl, dek);
+        await tx`UPDATE clients SET nid_doc_enc = ${enc}, version = version + 1 WHERE id = ${id}`;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.document_uploaded",
+        entity: "client",
+        entityId: id,
+        diff: { docType: b.docType },
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+clientsV2.patch(
+  "/:id",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    name: z.string().trim().min(1).max(120).optional(),
+    phone: z.string().trim().min(6).max(30).optional(),
+    address: z.string().max(300).nullable().optional(),
+    latitude: z.number().min(-90).max(90).nullable().optional(),
+    longitude: z.number().min(-180).max(180).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await tx`
+        UPDATE clients
+        SET name = COALESCE(${b.name ?? null}, name),
+            phone = COALESCE(${b.phone ?? null}, phone),
+            address = COALESCE(${b.address ?? null}, address),
+            latitude = COALESCE(${b.latitude ?? null}, latitude),
+            longitude = COALESCE(${b.longitude ?? null}, longitude),
+            version = version + 1
+        WHERE id = ${id} AND deleted_at IS NULL`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.edited",
+        entity: "client",
+        entityId: id,
+        diff: b,
+      });
+    });
+    return c.json({ ok: true });
+  },
+);

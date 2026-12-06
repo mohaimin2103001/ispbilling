@@ -51,6 +51,7 @@ export interface CollectInput {
   localSeq?: number | null;
   receivedAt?: Date;
   idempotencyKey: string;
+  mode?: "recharge" | "due";
 }
 
 export interface CollectResult {
@@ -134,7 +135,7 @@ export async function collectPayment(tx: Tx, p: CollectInput): Promise<CollectRe
   }
 
   const newDue = Math.max(0, Number(client.due_paisa) - allocated);
-  const reactivated = client.status === "expired" && newDue === 0;
+  const reactivated = p.mode === "due" ? false : client.status === "expired" && newDue === 0;
   await tx`
     UPDATE clients SET due_paisa = ${newDue}, advance_paisa = advance_paisa + ${advance},
       status = ${reactivated ? "active" : client.status}, version = version + 1

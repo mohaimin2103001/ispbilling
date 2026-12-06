@@ -1,5 +1,5 @@
 import { appendActivity, collectPaymentV2, enqueue, tenantTx, type PaymentMethodV2 } from "@isp/db";
-import { dhakaToday, takaToPaisa } from "@isp/domain";
+import { dhakaToday, matchTransfer, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -126,9 +126,16 @@ platformOps.post(
     const b = c.req.valid("json");
     const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const [pay] = await tx<{
-        id: string; client_id: string; amount_paisa: string; method: string; trx_id: string | null; is_reversed: boolean;
-      }[]>`SELECT id, client_id, amount_paisa, method, trx_id, is_reversed FROM payments WHERE id = ${paymentId} FOR UPDATE`;
+        id: string; client_id: string; amount_paisa: string; method: string; trx_id: string | null;
+        is_reversed: boolean; pay_month: string;
+      }[]>`
+        SELECT id, client_id, amount_paisa, method, trx_id, is_reversed,
+               to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') AS pay_month
+        FROM payments WHERE id = ${paymentId} FOR UPDATE`;
       if (!pay || pay.is_reversed) throw new HTTPException(404, { message: "active payment not found" });
+      if (pay.pay_month !== dhakaToday().slice(0, 7)) {
+        throw new HTTPException(400, { message: "Payments of a closed month cannot be replaced." });
+      }
       if (pay.client_id === b.targetClientId) throw new HTTPException(400, { message: "source and target client are identical" });
 
       // Mark source payment reversed & restore source client due
@@ -156,6 +163,123 @@ platformOps.post(
       return settled;
     });
     return c.json(result);
+  },
+);
+
+platformOps.post(
+  "/payments/transfers/:id/edit-reference",
+  requirePermission("payment.reference_edit"),
+  zValidator("json", z.object({ reference: z.string().trim().min(1).max(120) })),
+  async (c) => {
+    const user = c.get("user");
+    const transferId = c.req.param("id");
+    const { reference } = c.req.valid("json");
+
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [tr] = await tx<{
+        id: string;
+        provider: string;
+        trx_id: string;
+        sender_msisdn: string | null;
+        reference: string | null;
+        amount_paisa: string;
+        status: string;
+        client_id: string | null;
+        payment_id: string | null;
+      }[]>`SELECT * FROM incoming_transfers WHERE id = ${transferId} FOR UPDATE`;
+      if (!tr) throw new HTTPException(404, { message: "transfer not found" });
+
+      const oldRef = tr.reference;
+      await tx`UPDATE incoming_transfers SET reference = ${reference} WHERE id = ${transferId}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "payment.reference_edited",
+        entity: "incoming_transfer",
+        entityId: transferId,
+        diff: { trxId: tr.trx_id, oldReference: oldRef, newReference: reference },
+      });
+
+      const clients = await tx<{
+        id: string; pppoe_username: string; phone: string; due_paisa: string; price_paisa: string;
+      }[]>`
+        SELECT c.id, c.pppoe_username, c.phone, c.due_paisa, p.price_paisa
+        FROM clients c JOIN packages p ON p.id = c.package_id
+        WHERE c.deleted_at IS NULL`;
+      const m = matchTransfer(
+        { reference, senderMsisdn: tr.sender_msisdn, amountPaisa: Number(tr.amount_paisa) },
+        clients.map((cl) => ({
+          clientId: cl.id,
+          pppoeUsername: cl.pppoe_username,
+          phone: cl.phone,
+          duePaisa: Number(cl.due_paisa) > 0 ? Number(cl.due_paisa) : Number(cl.price_paisa),
+        })),
+      );
+
+      if (tr.status === "unmatched") {
+        if (m.kind === "matched") {
+          const pay = await collectPaymentV2(tx, {
+            tenantId: user.tenantId,
+            clientId: m.clientId,
+            amountPaisa: Number(tr.amount_paisa),
+            method: tr.provider as PaymentMethodV2,
+            channel: "pay_system",
+            collectorId: user.userId,
+            paymentDate: dhakaToday(),
+            idempotencyKey: `refedit:${transferId}:${reference}`,
+          });
+          await tx`
+            UPDATE incoming_transfers
+            SET status = 'matched', matched_by = ${m.by}, client_id = ${m.clientId}, payment_id = ${pay.paymentId}
+            WHERE id = ${transferId}`;
+          return { status: "matched" as const, clientId: m.clientId, paymentId: pay.paymentId };
+        }
+        return { status: "unmatched" as const, reason: m.reason };
+      }
+
+      // Already applied to a client: if matched to a different client, run full Payment Replace
+      if (m.kind === "matched" && tr.payment_id && tr.client_id && m.clientId !== tr.client_id) {
+        const [pay] = await tx<{
+          id: string; client_id: string; amount_paisa: string; method: string; is_reversed: boolean; pay_month: string;
+        }[]>`
+          SELECT id, client_id, amount_paisa, method, is_reversed,
+                 to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') AS pay_month
+          FROM payments WHERE id = ${tr.payment_id} FOR UPDATE`;
+        if (pay && !pay.is_reversed) {
+          if (pay.pay_month !== dhakaToday().slice(0, 7)) {
+            throw new HTTPException(400, { message: "Payments of a closed month cannot be replaced." });
+          }
+          await tx`UPDATE payments SET is_reversed = true, replace_reason = ${`reference_edit:${oldRef ?? ""}->${reference}`} WHERE id = ${pay.id}`;
+          await tx`UPDATE clients SET due_paisa = due_paisa + ${pay.amount_paisa}, version = version + 1 WHERE id = ${pay.client_id}`;
+          const settled = await collectPaymentV2(tx, {
+            tenantId: user.tenantId,
+            clientId: m.clientId,
+            amountPaisa: Number(pay.amount_paisa),
+            method: pay.method as PaymentMethodV2,
+            channel: "pay_system",
+            collectorId: user.userId,
+            paymentDate: dhakaToday(),
+            idempotencyKey: `refreplace:${pay.id}:${m.clientId}`,
+          });
+          await tx`UPDATE payments SET replaced_from_payment_id = ${pay.id} WHERE id = ${settled.paymentId}`;
+          await tx`
+            UPDATE incoming_transfers
+            SET client_id = ${m.clientId}, payment_id = ${settled.paymentId}, matched_by = ${m.by}
+            WHERE id = ${transferId}`;
+          await appendActivity(tx, user.tenantId, {
+            actorId: user.userId,
+            action: "payment.replaced",
+            entity: "payment",
+            entityId: pay.id,
+            diff: { fromClientId: pay.client_id, toClientId: m.clientId, reason: `reference_edit:${reference}` },
+          });
+          return { status: "replaced" as const, fromClientId: pay.client_id, toClientId: m.clientId, paymentId: settled.paymentId };
+        }
+      }
+
+      return { status: tr.status, clientId: tr.client_id };
+    });
+
+    return c.json(out);
   },
 );
 

@@ -113,8 +113,8 @@ auth.post(
 
 auth.get("/me", requireAuth, async (c) => {
   const u = c.get("user");
-  const [prefs] = await tenantTx(c.get("deps").sql, u, (tx) => tx<{ lang: string; theme: string }[]>`
-    SELECT lang, theme FROM users WHERE id = ${u.userId}`);
+  const [prefs] = await tenantTx(c.get("deps").sql, u, (tx) => tx<{ lang: string; theme: string; max_discount_paisa: string }[]>`
+    SELECT lang, theme, max_discount_paisa FROM users WHERE id = ${u.userId}`);
   return c.json({
     id: u.userId,
     tenantId: u.tenantId,
@@ -123,6 +123,7 @@ auth.get("/me", requireAuth, async (c) => {
     role: u.role,
     lang: prefs?.lang ?? "bn",
     theme: prefs?.theme ?? "dark",
+    maxDiscountPaisa: Number(prefs?.max_discount_paisa ?? 0),
     permissions: [...u.permissions],
   });
 });

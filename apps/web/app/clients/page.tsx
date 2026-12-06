@@ -48,6 +48,15 @@ export default function ClientsPage() {
   });
   const [rows, setRows] = useState<ClientRow[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  // Quick Row Recharge & Edit modals
+  const [rechargeClient, setRechargeClient] = useState<ClientRow | null>(null);
+  const [rechargeAmt, setRechargeAmt] = useState("");
+  const [rechargeMethod, setRechargeMethod] = useState<"cash" | "bkash" | "nagad">("cash");
+  const [editClient, setEditClient] = useState<ClientRow | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editPhone, setEditPhone] = useState("");
 
   // Less Info modal on Clients page
   const [lessOpen, setLessOpen] = useState(false);
@@ -111,19 +120,18 @@ export default function ClientsPage() {
   const [fiberMetersUsed, setFiberMetersUsed] = useState("");
   const [notes, setNotes] = useState("");
 
-  useEffect(() => {
+  const reloadClients = () => {
     const params = new URLSearchParams();
     if (q) params.set("q", q);
     if (status) params.set("status", status);
+    api<{ items: ClientRow[] }>(`/v1/merchant/clients?${params}`)
+      .then((r) => { setRows(r.items); setErr(null); })
+      .catch((e: Error) => setErr(e.message === "query_too_short" ? "Enter at least 3 characters to search" : e.message));
+  };
+
+  useEffect(() => {
     const timer = setTimeout(() => {
-      api<{ items: ClientRow[] }>(`/v1/merchant/clients?${params}`)
-        .then((r) => {
-          setRows(r.items);
-          setErr(null);
-        })
-        .catch((e: Error) =>
-          setErr(e.message === "query_too_short" ? "Enter at least 3 characters to search" : e.message),
-        );
+      reloadClients();
     }, 250);
     return () => clearTimeout(timer);
   }, [q, status]);
@@ -324,12 +332,13 @@ export default function ClientsPage() {
         )}
       </div>
 
+      {actionNotice && <div className="notice" style={{ marginBottom: 12 }}>{actionNotice}</div>}
       {err && <div className="notice">{err}</div>}
       {!err && (
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "dueCard")}</th><th>{t(lang, "expireDate")}</th></tr>
+              <tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "dueCard")}</th><th>{t(lang, "expireDate")}</th><th>{t(lang, "actionsCol")}</th></tr>
             </thead>
             <tbody>
               {rows.map((c) => (
@@ -341,11 +350,98 @@ export default function ClientsPage() {
                   <td><span className={`pill ${PILL[c.status] ?? "gray"}`}>{formatStatusLabel(c.status, lang)}</span></td>
                   <td>{formatBDT(Number(c.duePaisa))}</td>
                   <td>{formatDisplayDate(c.expiresOn, lang)}</td>
+                  <td onClick={(e) => e.stopPropagation()}>
+                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      <button type="button" className="sc-btn" onClick={async () => {
+                        setRechargeClient(c);
+                        setRechargeAmt("");
+                        try {
+                          const p = await api<{ client: { packagePricePaisa: number; discountPaisa: number } }>(`/v1/merchant/clients/${c.id}/profile`);
+                          const pay = Math.max(0, Number(p.client.packagePricePaisa) - Number(p.client.discountPaisa)) / 100;
+                          setRechargeAmt(String(pay));
+                        } catch { /* ignore */ }
+                      }}>{t(lang, "rechargeBtn")}</button>
+                      <button type="button" className="sc-btn" onClick={() => { setEditClient(c); setEditName(c.name); setEditPhone(c.phone); }}>{t(lang, "editBtn")}</button>
+                      <button type="button" className="sc-btn" onClick={async () => {
+                        try {
+                          await api(`/v1/merchant/clients/${c.id}/${c.status === "blocked" ? "unlock" : "lock"}`, { method: "POST" });
+                          setActionNotice(c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn"));
+                          reloadClients();
+                        } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                      }}>{c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")}</button>
+                      <button type="button" className="sc-btn" onClick={async () => {
+                        try {
+                          await api(`/v1/merchant/clients/${c.id}/${c.status === "inactive" ? "reactivate" : "inactive"}`, { method: "POST" });
+                          setActionNotice(c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn"));
+                          reloadClients();
+                        } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                      }}>{c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")}</button>
+                      <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername)}`)}>{t(lang, "ticketBtn")}</button>
+                    </div>
+                  </td>
                 </tr>
               ))}
-              {rows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+              {rows.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {rechargeClient && (
+        <div className="modal-backdrop" onClick={() => setRechargeClient(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginBottom: 10 }}>{t(lang, "rechargeBtn")}: {rechargeClient.name}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api("/v1/merchant/billing/collect-v2", {
+                  method: "POST",
+                  headers: { "idempotency-key": `row-rech-${rechargeClient.id}-${Date.now()}` },
+                  json: { clientId: rechargeClient.id, amountTaka: Number(rechargeAmt), method: rechargeMethod, mode: "recharge" },
+                });
+                setActionNotice(`${rechargeClient.name}: ${t(lang, "rechargeBtn")} ✓`);
+                setRechargeClient(null);
+                reloadClients();
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "amountTakaLabel")}<input type="number" required value={rechargeAmt} onChange={(e) => setRechargeAmt(e.target.value)} /></label>
+              <label>{t(lang, "paymentMethodLabel")}
+                <select value={rechargeMethod} onChange={(e) => setRechargeMethod(e.target.value as "cash" | "bkash" | "nagad")}>
+                  <option value="cash">{t(lang, "cashMethod")}</option>
+                  <option value="bkash">{t(lang, "bkashMethod")}</option>
+                  <option value="nagad">{t(lang, "nagadMethod")}</option>
+                </select>
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setRechargeClient(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "rechargeBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {editClient && (
+        <div className="modal-backdrop" onClick={() => setEditClient(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginBottom: 10 }}>{t(lang, "editClientTitle")}: {editClient.code}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api(`/v1/merchant/clients/${editClient.id}`, { method: "PATCH", json: { name: editName, phone: editPhone } });
+                setActionNotice(`${editName}: ✓`);
+                setEditClient(null);
+                reloadClients();
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "fullName")}<input required value={editName} onChange={(e) => setEditName(e.target.value)} /></label>
+              <label>{t(lang, "phone")}<input required value={editPhone} onChange={(e) => setEditPhone(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setEditClient(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 

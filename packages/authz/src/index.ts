@@ -20,6 +20,7 @@ export const PERMISSIONS = [
   "billing.invoice",
   "collection.view",
   "payments.unmatched.manage",
+  "payment.reference_edit",
   "mikrotik.view",
   "mikrotik.manage",
   "mikrotik.sync",

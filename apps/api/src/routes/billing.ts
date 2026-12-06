@@ -1,6 +1,7 @@
 import { isResellerRole } from "@isp/authz";
 import {
   appendActivity,
+  applyClientAdvance,
   changeClientBillingCycle,
   collectPayment,
   collectPaymentV2,
@@ -30,6 +31,7 @@ billing.post(
     deviceId: z.string().max(64).optional(),
     localSeq: z.number().int().nonnegative().optional(),
     receivedAt: z.coerce.date().optional(),
+    mode: z.enum(["recharge", "due"]).optional(),
   })),
   async (c) => {
     const key = c.req.header("idempotency-key");
@@ -50,6 +52,7 @@ billing.post(
           deviceId: b.deviceId ?? null,
           localSeq: b.localSeq ?? null,
           ...(b.receivedAt ? { receivedAt: b.receivedAt } : {}),
+          ...(b.mode ? { mode: b.mode } : {}),
           idempotencyKey: key,
         }),
       );
@@ -237,6 +240,8 @@ billing.post(
     discountTaka: z.number().nonnegative().max(1_000_000).optional(),
     discountType: z.enum(["this_month", "permanent"]).optional(),
     paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    mode: z.enum(["auto", "recharge", "due"]).optional(),
+    promiseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   })),
   async (c) => {
     const key = c.req.header("idempotency-key");
@@ -260,6 +265,8 @@ billing.post(
           discountType: b.discountType ?? "this_month",
           paymentDate: b.paymentDate ?? dhakaToday(),
           idempotencyKey: key,
+          ...(b.mode ? { mode: b.mode } : {}),
+          ...(b.promiseDate ? { promiseDate: b.promiseDate } : {}),
         });
         if (res.reactivated) {
           try { await pushClientSecretLive(tx, user.tenantId, b.clientId, c.get("deps").kek); } catch { /* outbox fallback */ }
@@ -440,5 +447,38 @@ billing.patch(
         WHERE id = ${user.tenantId}`;
     });
     return c.json({ ok: true });
+  },
+);
+
+billing.post(
+  "/advance-apply",
+  requirePermission("billing.collect"),
+  zValidator("json", z.object({
+    clientId: z.string().uuid(),
+    target: z.enum(["bill", "due"]),
+    amountTaka: z.number().positive().max(10_000_000),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    try {
+      const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        const out = await applyClientAdvance(tx, {
+          tenantId: user.tenantId,
+          actorId: user.userId,
+          clientId: b.clientId,
+          target: b.target,
+          amountPaisa: takaToPaisa(b.amountTaka),
+          today: dhakaToday(),
+        });
+        if (out.reactivated) {
+          try { await pushClientSecretLive(tx, user.tenantId, b.clientId, c.get("deps").kek); } catch { /* outbox */ }
+        }
+        return out;
+      });
+      return c.json(res);
+    } catch (e) {
+      throw new HTTPException(400, { message: e instanceof Error ? e.message : "Advance apply failed" });
+    }
   },
 );

@@ -1,24 +1,133 @@
 "use client";
 import { formatBDT } from "@isp/domain";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { DateInput } from "../../../components/DateInput";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
 import { formatDisplayDate, formatStatusLabel } from "../../../lib/format";
-import { t } from "../../../lib/i18n";
+import { t, type Lang } from "../../../lib/i18n";
+
+interface PaymentItem {
+  id: string;
+  amountPaisa: string | number;
+  method: string;
+  channel: string;
+  trxId: string | null;
+  discountPaisa: string | number;
+  receivedAt: string;
+  receivedBy: { name: string; role: string; panel: string } | null;
+}
+
+interface NoteItem {
+  id: string;
+  noteType: string;
+  body: string;
+  createdByName: string | null;
+  createdAt: string;
+}
 
 interface ProfileResponse {
   client: Record<string, any>;
   completeness: { missingFields: string[]; completenessPercent: number };
+  documents: { photo: boolean; nid: boolean; tradeLicense: boolean };
+  connectionPath: {
+    routerName: string | null;
+    oltName: string | null;
+    ponPort: string | null;
+    onuSerial: string | null;
+    rxPowerDbm: number | null;
+    signalStatus: "weak" | "ok" | "unknown";
+  };
+  usage: {
+    thisMonthBytes: number;
+    lastMonthBytes: number;
+    lifetimeBytes: number;
+    thisMonthUploadBytes: number;
+    thisMonthDownloadBytes: number;
+    lastMonthUploadBytes: number;
+    lastMonthDownloadBytes: number;
+    lifetimeUploadBytes: number;
+    lifetimeDownloadBytes: number;
+  };
+  clientNotes: NoteItem[];
+  money: { billPaisa: number; duePaisa: number; advancePaisa: number };
   googleMapsUrl: string | null;
-  sessionState: { state: string; terminateCause?: string | null; probableReasonKey?: string };
+  sessionState: { state: string; lastLogoutAt?: string | null; terminateCause?: string | null; probableReasonKey?: string };
+  payments: PaymentItem[];
+  navigation: { prevId: string | null; nextId: string | null };
+}
+
+function fmtBytes(b: number): string {
+  if (!b || b <= 0) return "0 B";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let v = b;
+  let i = 0;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)} ${u[i]}`;
+}
+
+function fmtLogoutReason(key: string | null | undefined, lang: Lang): string {
+  if (!key) return t(lang, "logout_unknown");
+  const k = `logout_${key}` as
+    | "logout_disconnected_by_staff"
+    | "logout_session_cleared_by_staff"
+    | "logout_line_off"
+    | "logout_user_side"
+    | "logout_unknown";
+  const out = t(lang, k);
+  return out === k ? t(lang, "logout_unknown") : out;
 }
 
 export default function ClientProfilePage() {
-  const { lang } = useAppShell();
+  const router = useRouter();
+  const { lang, me } = useAppShell();
+  const [clientId, setClientId] = useState<string | null>(null);
   const [data, setData] = useState<ProfileResponse | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [routerWarn, setRouterWarn] = useState(false);
+
+  // Modals / Forms
+  const [activeModal, setActiveModal] = useState<
+    null | "recharge" | "due" | "advance" | "discount" | "transfer" | "replace" | "receipt"
+  >(null);
+  const [receiptPay, setReceiptPay] = useState<PaymentItem | null>(null);
+  const [replacePay, setReplacePay] = useState<PaymentItem | null>(null);
+
+  // Recharge / Due / Advance / Discount states
+  const [amt, setAmt] = useState("");
+  const [method, setMethod] = useState<"cash" | "bkash" | "nagad">("cash");
+  const [promiseDate, setPromiseDate] = useState("");
+  const [advTarget, setAdvTarget] = useState<"bill" | "due">("bill");
+  const [discType, setDiscType] = useState<"this_month" | "permanent">("this_month");
+
+  // Transfer options
+  const [resellers, setResellers] = useState<{ id: string; name: string }[]>([]);
+  const [zones, setZones] = useState<{ id: string; name: string }[]>([]);
+  const [targetResellerId, setTargetResellerId] = useState("");
+  const [targetZoneId, setTargetZoneId] = useState("");
+  const [transferReason, setTransferReason] = useState("");
+
+  // Replace state
+  const [clientSearch, setClientSearch] = useState("");
+  const [targetClients, setTargetClients] = useState<{ id: string; code: string; name: string; pppoeUsername: string }[]>([]);
+  const [replaceTargetId, setReplaceTargetId] = useState("");
+  const [replaceReason, setReplaceReason] = useState("");
+
+  // Notes state
+  const [noteType, setNoteType] = useState<"payment_date" | "onu_recovery" | "complain" | "feedback" | "information" | "others">("information");
+  const [noteBody, setNoteBody] = useState("");
+
+  const load = useCallback((id: string) => {
+    api<ProfileResponse>(`/v1/merchant/clients/${id}/profile`)
+      .then((res) => { setData(res); setErr(null); })
+      .catch((e: Error) => setErr(e.message));
+  }, []);
 
   useEffect(() => {
     const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
@@ -28,39 +137,511 @@ export default function ClientProfilePage() {
       setErr(t(lang, "missingClientIdErr"));
       return;
     }
-    api<ProfileResponse>(`/v1/merchant/clients/${id}/profile`)
-      .then(setData)
-      .catch((e: Error) => setErr(e.message));
-  }, []);
+    setClientId(id);
+    load(id);
+    api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items)).catch(() => {});
+    api<{ zones: typeof zones }>("/v1/merchant/hierarchy/options").then((r) => setZones(r.zones)).catch(() => {});
+  }, [load, lang]);
+
+  useEffect(() => {
+    if (activeModal !== "replace" || clientSearch.trim().length < 2) return;
+    const timer = setTimeout(() => {
+      api<{ items: typeof targetClients }>(`/v1/merchant/clients?q=${encodeURIComponent(clientSearch.trim())}`)
+        .then((r) => setTargetClients(r.items.filter((x) => x.id !== clientId)))
+        .catch(() => {});
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [activeModal, clientSearch, clientId]);
+
+  const uploadDoc = async (docType: "photo" | "nid" | "trade_license", file?: File) => {
+    if (!file || !clientId) return;
+    const r = new FileReader();
+    r.onload = async () => {
+      try {
+        await api(`/v1/merchant/clients/${clientId}/documents`, {
+          method: "POST",
+          json: { docType, dataUrl: String(r.result ?? "") },
+        });
+        setNotice(`${docType}: ${t(lang, "uploadedBadge")}`);
+        load(clientId);
+      } catch (ex) {
+        setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      }
+    };
+    r.readAsDataURL(file);
+  };
+
+  const addNote = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!clientId || !noteBody.trim()) return;
+    try {
+      await api(`/v1/merchant/clients/${clientId}/notes`, {
+        method: "POST",
+        json: { noteType, body: noteBody.trim() },
+      });
+      setNoteBody("");
+      load(clientId);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
+
+  const maxDiscCap = Number((me as { maxDiscountPaisa?: number } | null)?.maxDiscountPaisa ?? 0);
+  const totalUsage = data ? data.usage.lifetimeBytes : 0;
 
   return (
     <Shell>
       <div className="dash-bar">
         <Link className="sc-btn" href="/clients/">{t(lang, "backToClients")}</Link>
+        {data?.navigation?.prevId && (
+          <button type="button" className="sc-btn" onClick={() => router.push(`/clients/profile/?id=${data.navigation.prevId}`)}>←</button>
+        )}
+        {data?.navigation?.nextId && (
+          <button type="button" className="sc-btn" onClick={() => router.push(`/clients/profile/?id=${data.navigation.nextId}`)}>→</button>
+        )}
       </div>
+
       {routerWarn && <div className="notice" style={{ marginBottom: 12 }}>{t(lang, "routerWarnMsg")}</div>}
-      {err && <div className="error">{err}</div>}
+      {notice && <div className="notice" style={{ marginBottom: 12 }}>{notice}</div>}
+      {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
+
       {data && (
         <>
+          {/* Completeness & Status Header */}
           <div className="banner" style={{ marginBottom: 16 }}>
             <div>
-              <strong>{t(lang, "completenessLabel")}: {data.completeness.completenessPercent}%</strong>
-              {data.completeness.missingFields.length > 0 && (
-                <span style={{ color: "var(--muted)", marginLeft: 10 }}>
-                  {t(lang, "missingLabel")}: {data.completeness.missingFields.join(", ")}
-                </span>
-              )}
+              <strong>{data.client.name} ({data.client.code})</strong> · PPPoE: <code>{data.client.pppoeUsername}</code> · {t(lang, "phone")}: {data.client.phone}
+              <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
+                {t(lang, "completenessLabel")}: {data.completeness.completenessPercent}%
+                {data.completeness.missingFields.length > 0 && ` · ${t(lang, "missingLabel")}: ${data.completeness.missingFields.join(", ")}`}
+              </div>
             </div>
             <span className="pill green">{formatStatusLabel(data.client.status, lang)}</span>
           </div>
 
-          <div className="card">
-            <h3>{data.client.name} ({data.client.code})</h3>
-            <p>PPPoE: <code>{data.client.pppoeUsername}</code> · {t(lang, "phone")}: {data.client.phone}</p>
-            <p>{t(lang, "packageLabel")}: <strong>{data.client.packageName}</strong> · {t(lang, "expireDate")}: <strong>{formatDisplayDate(data.client.expiresOn, lang)}</strong> · {t(lang, "dueCard")}: {formatBDT(Number(data.client.duePaisa ?? 0))}</p>
-            <p>{t(lang, "sessionLabel")}: <strong>{formatStatusLabel(data.sessionState.state, lang)}</strong> {data.googleMapsUrl && <a href={data.googleMapsUrl} target="_blank" rel="noreferrer">{t(lang, "googleMapsLabel")}</a>}</p>
+          {/* 3 Separate Money Buckets: Bill, Advance, Due (NO Balance) */}
+          <div className="stats" style={{ marginBottom: 16 }}>
+            <div className="stat">
+              <div className="k">{t(lang, "billBucketLabel")}</div>
+              <div className="v">{formatBDT(data.money.billPaisa)}</div>
+              <div className="sub">{data.client.packageName} · {t(lang, "expireDate")}: {formatDisplayDate(data.client.expiresOn, lang)}</div>
+            </div>
+            <div className="stat">
+              <div className="k">{t(lang, "advanceBucketLabel")}</div>
+              <div className="v" style={{ color: "var(--green-600)" }}>{formatBDT(data.money.advancePaisa)}</div>
+            </div>
+            <div className="stat">
+              <div className="k">{t(lang, "dueBucketLabel")}</div>
+              <div className="v" style={{ color: "var(--red)" }}>{formatBDT(data.money.duePaisa)}</div>
+            </div>
+          </div>
+
+          {/* Action Buttons */}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
+            <button type="button" className="sc-btn primary" onClick={() => {
+              const pay = Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa)) / 100;
+              setAmt(String(pay)); setErr(null); setActiveModal("recharge");
+            }}>{t(lang, "rechargeBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.duePaisa / 100)); setPromiseDate(""); setErr(null); setActiveModal("due"); }}>{t(lang, "duePromiseTitle")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.advancePaisa / 100)); setErr(null); setActiveModal("advance"); }}>{t(lang, "advanceApplyTitle")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setAmt(""); setErr(null); setActiveModal("discount"); }}>{t(lang, "discountTitle")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setTargetResellerId(""); setTargetZoneId(""); setTransferReason(""); setErr(null); setActiveModal("transfer"); }}>{t(lang, "transferTitle")}</button>
+            <button type="button" className="sc-btn" onClick={async () => {
+              try {
+                await api(`/v1/merchant/clients/${clientId}/${data.client.status === "blocked" ? "unlock" : "lock"}`, { method: "POST" });
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>{data.client.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${clientId}&clientName=${encodeURIComponent(data.client.name)}&pppoe=${encodeURIComponent(data.client.pppoeUsername)}`)}>{t(lang, "createTicketBtn")}</button>
+          </div>
+
+          <div className="grid-2">
+            {/* Connection Path & Last Logout Reason */}
+            <div className="card">
+              <h3>{t(lang, "connectionPathTitle")}</h3>
+              <p style={{ marginTop: 8 }}>
+                <strong>{data.connectionPath.routerName ?? "—"}</strong> → <strong>{data.connectionPath.oltName ?? "—"}</strong> →{" "}
+                <strong>{data.connectionPath.ponPort ?? "—"}</strong> → <strong>{data.connectionPath.onuSerial ?? "—"}</strong>
+              </p>
+              <p>
+                {t(lang, "rxPowerCol")}:{" "}
+                <strong>{data.connectionPath.rxPowerDbm != null ? `${data.connectionPath.rxPowerDbm} dBm` : "—"}</strong>
+                {data.connectionPath.signalStatus === "weak" && (
+                  <span className="pill red" style={{ marginLeft: 8 }}>{t(lang, "signalWeakWarning")}</span>
+                )}
+              </p>
+              <p>
+                {t(lang, "sessionLabel")}: <strong>{formatStatusLabel(data.sessionState.state, lang)}</strong> ·{" "}
+                {t(lang, "lastLogoutReasonLabel")}: <strong>{fmtLogoutReason(data.sessionState.terminateCause, lang)}</strong>
+              </p>
+            </div>
+
+            {/* Documents Checklist */}
+            <div className="card">
+              <h3>{t(lang, "documentsChecklistTitle")}</h3>
+              <div style={{ display: "grid", gap: 10, marginTop: 10 }}>
+                {([
+                  ["photo", t(lang, "photoDocLabel"), data.documents.photo, "image/*"],
+                  ["nid", t(lang, "nidDocCheckLabel"), data.documents.nid, "image/*,.pdf"],
+                  ["trade_license", t(lang, "tradeLicenseDocLabel"), data.documents.tradeLicense, "image/*,.pdf"],
+                ] as const).map(([key, label, ok, accept]) => (
+                  <div key={key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <span>
+                      {label}:{" "}
+                      <span className={`pill ${ok ? "green" : "amber"}`}>
+                        {ok ? t(lang, "uploadedBadge") : t(lang, "notUploadedBadge")}
+                      </span>
+                    </span>
+                    <label className="sc-btn" style={{ cursor: "pointer" }}>
+                      {t(lang, "uploadBtn")}
+                      <input type="file" accept={accept} style={{ display: "none" }} onChange={(e) => uploadDoc(key, e.target.files?.[0])} />
+                    </label>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid-2" style={{ marginTop: 16 }}>
+            {/* Bandwidth Usage */}
+            <div className="card">
+              <h3>{t(lang, "bandwidthUsageTitle")}</h3>
+              {totalUsage === 0 ? (
+                <p style={{ color: "var(--muted)", marginTop: 10 }}>{t(lang, "noLiveDataMsg")}</p>
+              ) : (
+                <>
+                  <div style={{ display: "grid", gap: 6, marginTop: 10, fontSize: 13.5 }}>
+                    <div><strong>{t(lang, "thisMonthLabel")}:</strong> ↑ {fmtBytes(data.usage.thisMonthUploadBytes)} · ↓ {fmtBytes(data.usage.thisMonthDownloadBytes)}</div>
+                    <div><strong>{t(lang, "lastMonthLabel")}:</strong> ↑ {fmtBytes(data.usage.lastMonthUploadBytes)} · ↓ {fmtBytes(data.usage.lastMonthDownloadBytes)}</div>
+                    <div><strong>{t(lang, "lifetimeLabel")}:</strong> ↑ {fmtBytes(data.usage.lifetimeUploadBytes)} · ↓ {fmtBytes(data.usage.lifetimeDownloadBytes)}</div>
+                  </div>
+                  <div className="bars" style={{ marginTop: 12, height: 80 }}>
+                    {[
+                      { lbl: t(lang, "thisMonthLabel"), v: data.usage.thisMonthBytes },
+                      { lbl: t(lang, "lastMonthLabel"), v: data.usage.lastMonthBytes },
+                      { lbl: t(lang, "lifetimeLabel"), v: data.usage.lifetimeBytes },
+                    ].map((b) => (
+                      <div key={b.lbl} style={{ flex: 1 }}>
+                        <div className="bar" style={{ height: `${Math.max(8, (b.v / totalUsage) * 70)}px` }} />
+                        <div className="bar-label">{b.lbl}</div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Location */}
+            <div className="card">
+              <h3>{t(lang, "locationTitle")}</h3>
+              <p style={{ marginTop: 8 }}>{t(lang, "addressLabel")}: {data.client.address || "—"}</p>
+              <p>{t(lang, "latitudeLabel")}: {data.client.latitude ?? "—"} · {t(lang, "longitudeLabel")}: {data.client.longitude ?? "—"}</p>
+              {data.googleMapsUrl && (
+                <a className="sc-btn" href={data.googleMapsUrl} target="_blank" rel="noreferrer">{t(lang, "openInGoogleMaps")}</a>
+              )}
+            </div>
+          </div>
+
+          {/* Payment History with Received By, Receipt & Replace */}
+          <div className="card" style={{ marginTop: 16 }}>
+            <h3>{t(lang, "paymentHistoryTitle")}</h3>
+            <div className="table-wrap" style={{ marginTop: 10 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>{t(lang, "dateCol")}</th>
+                    <th>{t(lang, "amountTakaLabel")}</th>
+                    <th>{t(lang, "methodCol")}</th>
+                    <th>{t(lang, "receivedByCol")}</th>
+                    <th>{t(lang, "actionsCol")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.payments.map((p) => (
+                    <tr key={p.id}>
+                      <td>{new Date(p.receivedAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
+                      <td>{formatBDT(Number(p.amountPaisa))}</td>
+                      <td>{p.method}</td>
+                      <td>{p.receivedBy ? `${p.receivedBy.name} (${p.receivedBy.role} · ${p.receivedBy.panel})` : "—"}</td>
+                      <td style={{ display: "flex", gap: 6 }}>
+                        <button type="button" className="sc-btn" onClick={() => { setReceiptPay(p); setActiveModal("receipt"); }}>{t(lang, "receiptBtn")}</button>
+                        <button type="button" className="sc-btn" onClick={() => { setReplacePay(p); setReplaceTargetId(""); setReplaceReason(""); setClientSearch(""); setErr(null); setActiveModal("replace"); }}>{t(lang, "replaceBtn")}</button>
+                      </td>
+                    </tr>
+                  ))}
+                  {data.payments.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Client Notes */}
+          <div className="card" style={{ marginTop: 16 }}>
+            <h3>{t(lang, "clientNotesTitle")}</h3>
+            <form onSubmit={addNote} className="toolbar" style={{ marginTop: 10 }}>
+              <select value={noteType} onChange={(e) => setNoteType(e.target.value as typeof noteType)}>
+                <option value="payment_date">{t(lang, "note_payment_date")}</option>
+                <option value="onu_recovery">{t(lang, "note_onu_recovery")}</option>
+                <option value="complain">{t(lang, "note_complain")}</option>
+                <option value="feedback">{t(lang, "note_feedback")}</option>
+                <option value="information">{t(lang, "note_information")}</option>
+                <option value="others">{t(lang, "note_others")}</option>
+              </select>
+              <input required placeholder={t(lang, "noteLabel")} value={noteBody} onChange={(e) => setNoteBody(e.target.value)} />
+              <button type="submit" className="sc-btn primary">{t(lang, "addNoteBtn")}</button>
+            </form>
+            <div style={{ display: "grid", gap: 6, marginTop: 8 }}>
+              {data.clientNotes.map((n) => (
+                <div key={n.id} style={{ padding: "8px 10px", border: "1px solid var(--line)", borderRadius: 8, fontSize: 13.5 }}>
+                  <span className="pill gray" style={{ marginRight: 8 }}>{t(lang, `note_${n.noteType}` as "note_others")}</span>
+                  <span>{n.body}</span>
+                  <span style={{ color: "var(--muted)", marginLeft: 8, fontSize: 12 }}>
+                    {n.createdByName ?? ""} · {new Date(n.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}
+                  </span>
+                </div>
+              ))}
+              {data.clientNotes.length === 0 && <div style={{ color: "var(--muted)", fontSize: 13 }}>{t(lang, "noData")}</div>}
+            </div>
           </div>
         </>
+      )}
+
+      {/* Recharge Modal */}
+      {activeModal === "recharge" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "rechargeBtn")}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api("/v1/merchant/billing/collect-v2", {
+                  method: "POST",
+                  headers: { "idempotency-key": `prof-rech-${clientId}-${Date.now()}` },
+                  json: { clientId, amountTaka: Number(amt), method, mode: "recharge" },
+                });
+                setActiveModal(null);
+                setNotice(`${t(lang, "rechargeBtn")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "amountTakaLabel")}<input type="number" required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
+              <label>{t(lang, "paymentMethodLabel")}
+                <select value={method} onChange={(e) => setMethod(e.target.value as typeof method)}>
+                  <option value="cash">{t(lang, "cashMethod")}</option>
+                  <option value="bkash">{t(lang, "bkashMethod")}</option>
+                  <option value="nagad">{t(lang, "nagadMethod")}</option>
+                </select>
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "rechargeBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Due / Promise Date Modal */}
+      {activeModal === "due" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "duePromiseTitle")}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                if (Number(amt) > 0) {
+                  await api("/v1/merchant/billing/collect-v2", {
+                    method: "POST",
+                    headers: { "idempotency-key": `prof-due-${clientId}-${Date.now()}` },
+                    json: { clientId, amountTaka: Number(amt), method, mode: "due", ...(promiseDate ? { promiseDate } : {}) },
+                  });
+                } else if (promiseDate) {
+                  await api(`/v1/merchant/clients/${clientId}/promise`, { method: "POST", json: { date: promiseDate } });
+                }
+                setActiveModal(null);
+                setNotice(`${t(lang, "dueBucketLabel")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "amountTakaLabel")}<input type="number" min="0" value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
+              <label>{t(lang, "promiseDateCol")}<DateInput value={promiseDate} onChange={setPromiseDate} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "collectDueOnlyBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Advance Apply Modal */}
+      {activeModal === "advance" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "advanceApplyTitle")}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api("/v1/merchant/billing/advance-apply", {
+                  method: "POST",
+                  json: { clientId, target: advTarget, amountTaka: Number(amt) },
+                });
+                setActiveModal(null);
+                setNotice(`${t(lang, "advanceApplyTitle")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "applyTargetLabel")}
+                <select value={advTarget} onChange={(e) => setAdvTarget(e.target.value as "bill" | "due")}>
+                  <option value="bill">{t(lang, "applyToBillOption")}</option>
+                  <option value="due">{t(lang, "applyToDueOption")}</option>
+                </select>
+              </label>
+              <label>{t(lang, "amountTakaLabel")}<input type="number" min="1" max={data.money.advancePaisa / 100} required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "applyAdvanceBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Discount Modal */}
+      {activeModal === "discount" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "discountTitle")}</h3>
+            <p style={{ fontSize: 13, color: "var(--muted)" }}>{t(lang, "yourDiscountCapLabel")}: {formatBDT(maxDiscCap)}</p>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api("/v1/merchant/billing/discount", {
+                  method: "POST",
+                  json: { clientId, discountType: discType, amountTaka: Number(amt) },
+                });
+                setActiveModal(null);
+                setNotice(`${t(lang, "discountTitle")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "typeCol")}
+                <select value={discType} onChange={(e) => setDiscType(e.target.value as "this_month" | "permanent")}>
+                  <option value="this_month">{t(lang, "thisMonthType")}</option>
+                  <option value="permanent">{t(lang, "permanentType")}</option>
+                </select>
+              </label>
+              <label>{t(lang, "amountTakaLabel")}<input type="number" min="1" required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "applyDiscountBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Transfer Modal */}
+      {activeModal === "transfer" && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "transferTitle")}</h3>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api(`/v1/merchant/clients/${clientId}/transfer`, {
+                  method: "POST",
+                  json: {
+                    ...(targetResellerId ? { resellerId: targetResellerId } : {}),
+                    ...(targetZoneId ? { zoneId: targetZoneId } : {}),
+                    ...(transferReason ? { reason: transferReason } : {}),
+                  },
+                });
+                setActiveModal(null);
+                setNotice(`${t(lang, "transferTitle")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "targetResellerLabel")}
+                <select value={targetResellerId} onChange={(e) => setTargetResellerId(e.target.value)}>
+                  <option value="">—</option>
+                  {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "targetZoneLabel")}
+                <select value={targetZoneId} onChange={(e) => setTargetZoneId(e.target.value)}>
+                  <option value="">—</option>
+                  {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "noteLabel")}<input value={transferReason} onChange={(e) => setTransferReason(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "transferBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Payment Replace Modal */}
+      {activeModal === "replace" && replacePay && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" style={{ width: "min(620px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "paymentReplaceTitle")}</h3>
+            <div className="wiz-grid" style={{ marginTop: 10 }}>
+              <div className="card">
+                <div className="label">{t(lang, "wrongClientLabel")}</div>
+                <strong>{data.client.name}</strong>
+                <div>{formatBDT(Number(replacePay.amountPaisa))} · {replacePay.method}</div>
+              </div>
+              <div className="card">
+                <div className="label">{t(lang, "correctClientLabel")}</div>
+                <input placeholder={t(lang, "searchShortPlaceholder")} value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} />
+                <select value={replaceTargetId} onChange={(e) => setReplaceTargetId(e.target.value)} style={{ marginTop: 6, width: "100%" }}>
+                  <option value="">{t(lang, "selectShort")}</option>
+                  {targetClients.map((c) => <option key={c.id} value={c.id}>{c.code} · {c.name} ({c.pppoeUsername})</option>)}
+                </select>
+              </div>
+            </div>
+            <p style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 8 }}>{t(lang, "extraToAdvanceNote")}</p>
+            <form className="form" style={{ marginTop: 8 }} onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api(`/v1/merchant/payments/${replacePay.id}/replace`, {
+                  method: "POST",
+                  json: { targetClientId: replaceTargetId, reason: replaceReason },
+                });
+                setActiveModal(null);
+                setNotice(`${t(lang, "paymentReplaceTitle")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "replaceReasonLabel")}<input required minLength={3} value={replaceReason} onChange={(e) => setReplaceReason(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary" disabled={!replaceTargetId || replaceReason.trim().length < 3}>{t(lang, "replaceBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Receipt Modal */}
+      {activeModal === "receipt" && receiptPay && data && (
+        <div className="modal-backdrop" onClick={() => setActiveModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "receiptBtn")}</h3>
+            <p><strong>{data.client.name}</strong> ({data.client.code})</p>
+            <p>{t(lang, "amountTakaLabel")}: <strong>{formatBDT(Number(receiptPay.amountPaisa))}</strong></p>
+            <p>{t(lang, "methodCol")}: {receiptPay.method} {receiptPay.trxId ? `· ${receiptPay.trxId}` : ""}</p>
+            <p>{t(lang, "receivedByCol")}: {receiptPay.receivedBy ? `${receiptPay.receivedBy.name} (${receiptPay.receivedBy.role} · ${receiptPay.receivedBy.panel})` : "—"}</p>
+            <p>{t(lang, "dateCol")}: {new Date(receiptPay.receivedAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</p>
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 10 }}>
+              <button type="button" className="sc-btn primary" onClick={() => setActiveModal(null)}>{t(lang, "closeBtn")}</button>
+            </div>
+          </div>
+        </div>
       )}
     </Shell>
   );

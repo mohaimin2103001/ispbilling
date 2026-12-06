@@ -36,6 +36,8 @@ export interface CollectV2Input {
   discountType?: "this_month" | "permanent";
   paymentDate: DateStr;
   idempotencyKey: string;
+  mode?: "auto" | "recharge" | "due";
+  promiseDate?: DateStr | null;
 }
 
 export interface CollectV2Result {
@@ -114,6 +116,156 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
   const invoiceDueSum = (currentInvoice ? Number(currentInvoice.due_paisa) : 0) + priorDuePaisa;
   if (Number(client.due_paisa) > invoiceDueSum) {
     priorDuePaisa += Number(client.due_paisa) - invoiceDueSum;
+  }
+
+  const mode = p.mode ?? "auto";
+
+  if (mode === "due") {
+    const dueBefore = Number(client.due_paisa);
+    if (p.amountPaisa > dueBefore) {
+      throw new Error("due payment amount exceeds total due");
+    }
+    const remainingDue = dueBefore - p.amountPaisa;
+    let rem = p.amountPaisa;
+    for (const inv of openInvoices) {
+      if (rem <= 0) break;
+      const take = Math.min(rem, Number(inv.due_paisa));
+      await tx`
+        UPDATE invoices
+        SET due_paisa = due_paisa - ${take},
+            status = CASE WHEN due_paisa - ${take} = 0 THEN 'paid' ELSE 'partial' END
+        WHERE id = ${inv.id}`;
+      rem -= take;
+    }
+
+    let recvName: string | null = null;
+    let recvRole: string | null = null;
+    let recvPanel: string | null = null;
+    if (p.collectorId) {
+      const [u] = await tx<{ name: string; role: string }[]>`SELECT name, role FROM users WHERE id = ${p.collectorId}`;
+      if (u) {
+        recvName = u.name;
+        recvRole = u.role;
+        recvPanel = u.role === "reseller" || u.role === "sub_reseller" ? "reseller" : "merchant";
+      }
+    }
+    const [pay] = await tx<{ id: string }[]>`
+      INSERT INTO payments (
+        tenant_id, client_id, amount_paisa, method, channel, receiving_number, trx_id,
+        collector_id, received_by_name, received_by_role, received_by_panel, discount_paisa, received_at
+      )
+      VALUES (
+        ${p.tenantId}, ${p.clientId}, ${p.amountPaisa}, ${p.method}, ${p.channel ?? "manual"},
+        ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId ?? null},
+        ${recvName}, ${recvRole}, ${recvPanel}, 0, now()
+      )
+      RETURNING id`;
+
+    await tx`
+      UPDATE clients
+      SET due_paisa = ${remainingDue},
+          promise_until = COALESCE(${p.promiseDate ?? null}::date, promise_until),
+          version = version + 1
+      WHERE id = ${p.clientId}`;
+
+    await appendActivity(tx, p.tenantId, {
+      actorId: p.collectorId ?? null,
+      action: "payment.due_collected",
+      entity: "client",
+      entityId: p.clientId,
+      diff: { paymentId: pay!.id, amountPaisa: p.amountPaisa, fromDue: dueBefore, toDue: remainingDue, promiseDate: p.promiseDate ?? null },
+    });
+
+    const result: CollectV2Result = {
+      paymentId: pay!.id,
+      paidPriorDuePaisa: p.amountPaisa,
+      paidCurrentBillPaisa: 0,
+      remainingDuePaisa: remainingDue,
+      finalAdvancePaisa: Number(client.advance_paisa),
+      monthsExtended: 0,
+      newExpiresOn: client.expires_on,
+      reactivated: false,
+    };
+    await tx`
+      INSERT INTO idempotency_keys (tenant_id, key, response)
+      VALUES (${p.tenantId}, ${p.idempotencyKey}, ${tx.json(result as unknown as never)})
+      ON CONFLICT DO NOTHING`;
+    return result;
+  }
+
+  if (mode === "recharge") {
+    if (p.amountPaisa !== monthlyBillPaisa) {
+      throw new Error(`recharge amount must equal payable bill (${monthlyBillPaisa} paisa)`);
+    }
+    const newExpiresOn = computeFixedDateRenewal(client.bill_day, p.paymentDate, client.expires_on, 1);
+    const reactivated = client.status === "expired" && !client.is_blocked;
+    const newStatus = reactivated ? "active" : client.status === "due" ? "active" : client.status;
+
+    if (currentInvoice) {
+      await tx`
+        UPDATE invoices
+        SET due_paisa = GREATEST(0, due_paisa - ${monthlyBillPaisa + (p.discountPaisa ?? 0)}),
+            status = 'paid'
+        WHERE id = ${currentInvoice.id}`;
+    }
+
+    let recvName: string | null = null;
+    let recvRole: string | null = null;
+    let recvPanel: string | null = null;
+    if (p.collectorId) {
+      const [u] = await tx<{ name: string; role: string }[]>`SELECT name, role FROM users WHERE id = ${p.collectorId}`;
+      if (u) {
+        recvName = u.name;
+        recvRole = u.role;
+        recvPanel = u.role === "reseller" || u.role === "sub_reseller" ? "reseller" : "merchant";
+      }
+    }
+    const [pay] = await tx<{ id: string }[]>`
+      INSERT INTO payments (
+        tenant_id, client_id, amount_paisa, method, channel, receiving_number, trx_id,
+        collector_id, received_by_name, received_by_role, received_by_panel, discount_paisa, received_at
+      )
+      VALUES (
+        ${p.tenantId}, ${p.clientId}, ${p.amountPaisa}, ${p.method}, ${p.channel ?? "manual"},
+        ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId ?? null},
+        ${recvName}, ${recvRole}, ${recvPanel}, ${p.discountPaisa ?? 0}, now()
+      )
+      RETURNING id`;
+
+    await tx`
+      UPDATE clients
+      SET expires_on = ${newExpiresOn},
+          status = ${newStatus},
+          version = version + 1
+      WHERE id = ${p.clientId}`;
+
+    if (reactivated) {
+      await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId, reason: "recharge_reactivated" });
+      await enqueue(tx, p.tenantId, "notify.sms", { template: "payment_received", clientId: p.clientId, paymentId: pay!.id });
+    }
+    await appendActivity(tx, p.tenantId, {
+      actorId: p.collectorId ?? null,
+      action: "payment.recharged",
+      entity: "client",
+      entityId: p.clientId,
+      diff: { paymentId: pay!.id, amountPaisa: p.amountPaisa, newExpiresOn, fromStatus: client.status, toStatus: newStatus },
+    });
+
+    const result: CollectV2Result = {
+      paymentId: pay!.id,
+      paidPriorDuePaisa: 0,
+      paidCurrentBillPaisa: p.amountPaisa,
+      remainingDuePaisa: Number(client.due_paisa),
+      finalAdvancePaisa: Number(client.advance_paisa),
+      monthsExtended: 1,
+      newExpiresOn,
+      reactivated,
+    };
+    await tx`
+      INSERT INTO idempotency_keys (tenant_id, key, response)
+      VALUES (${p.tenantId}, ${p.idempotencyKey}, ${tx.json(result as unknown as never)})
+      ON CONFLICT DO NOTHING`;
+    return result;
   }
 
   const settled = allocatePaymentWithMode({
@@ -353,4 +505,140 @@ export async function runAutoExpire1159(tx: Tx, tenantId: string, today: DateStr
     });
   }
   return rows.length;
+}
+
+export async function applyClientAdvance(
+  tx: Tx,
+  opts: {
+    tenantId: string;
+    actorId: string;
+    clientId: string;
+    target: "bill" | "due";
+    amountPaisa: number;
+    today: DateStr;
+  },
+) {
+  if (!Number.isInteger(opts.amountPaisa) || opts.amountPaisa <= 0) {
+    throw new Error("amount must be positive");
+  }
+  const [cl] = await tx<{
+    id: string;
+    status: string;
+    is_blocked: boolean;
+    bill_day: number;
+    advance_paisa: string;
+    due_paisa: string;
+    discount_paisa: string;
+    expires_on: string | null;
+    price_paisa: string;
+  }[]>`
+    SELECT c.id, c.status, c.is_blocked, c.bill_day, c.advance_paisa, c.due_paisa,
+           c.discount_paisa, to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on, p.price_paisa
+    FROM clients c
+    JOIN packages p ON p.id = c.package_id
+    WHERE c.id = ${opts.clientId} AND c.tenant_id = ${opts.tenantId} AND c.deleted_at IS NULL
+    FOR UPDATE`;
+  if (!cl) throw new Error("client not found");
+
+  const advBefore = Number(cl.advance_paisa);
+  if (opts.amountPaisa > advBefore) {
+    throw new Error("amount exceeds available advance");
+  }
+
+  const [u] = await tx<{ name: string; role: string }[]>`
+    SELECT name, role FROM users WHERE id = ${opts.actorId}`;
+  const recvName = u?.name ?? null;
+  const recvRole = u?.role ?? null;
+  const recvPanel = u?.role === "reseller" || u?.role === "sub_reseller" ? "reseller" : "merchant";
+
+  if (opts.target === "due") {
+    const dueBefore = Number(cl.due_paisa);
+    const applied = Math.min(opts.amountPaisa, dueBefore);
+    const newAdv = advBefore - applied;
+    const newDue = dueBefore - applied;
+
+    await tx`
+      UPDATE clients
+      SET advance_paisa = ${newAdv}, due_paisa = ${newDue}, version = version + 1
+      WHERE id = ${opts.clientId}`;
+
+    await tx`
+      INSERT INTO payments (
+        tenant_id, client_id, amount_paisa, method, channel, collector_id,
+        received_by_name, received_by_role, received_by_panel, received_at
+      )
+      VALUES (
+        ${opts.tenantId}, ${opts.clientId}, ${applied}, 'other', 'manual', ${opts.actorId},
+        ${recvName}, ${recvRole}, ${recvPanel}, now()
+      )`;
+
+    await appendActivity(tx, opts.tenantId, {
+      actorId: opts.actorId,
+      action: "payment.advance_applied",
+      entity: "client",
+      entityId: opts.clientId,
+      diff: { target: "due", appliedPaisa: applied, fromAdvance: advBefore, toAdvance: newAdv, fromDue: dueBefore, toDue: newDue },
+    });
+
+    return {
+      target: "due" as const,
+      appliedPaisa: applied,
+      monthsExtended: 0,
+      newExpiresOn: cl.expires_on,
+      reactivated: false,
+      advancePaisa: newAdv,
+      duePaisa: newDue,
+    };
+  }
+
+  // target === "bill": full month extends +1 month and reactivates; part month extends nothing
+  const monthlyBillPaisa = Math.max(0, Number(cl.price_paisa) - Number(cl.discount_paisa));
+  const fullMonthCovered = monthlyBillPaisa > 0 ? opts.amountPaisa >= monthlyBillPaisa : true;
+  const applied = fullMonthCovered ? monthlyBillPaisa : opts.amountPaisa;
+  const newAdv = advBefore - applied;
+  const monthsExtended = fullMonthCovered ? 1 : 0;
+  const newExpiresOn = fullMonthCovered
+    ? computeFixedDateRenewal(cl.bill_day, opts.today, cl.expires_on, 1)
+    : cl.expires_on;
+  const reactivated = fullMonthCovered && cl.status === "expired" && !cl.is_blocked;
+  const newStatus = reactivated ? "active" : cl.status;
+
+  await tx`
+    UPDATE clients
+    SET advance_paisa = ${newAdv},
+        expires_on = ${newExpiresOn},
+        status = ${newStatus},
+        version = version + 1
+    WHERE id = ${opts.clientId}`;
+
+  await tx`
+    INSERT INTO payments (
+      tenant_id, client_id, amount_paisa, method, channel, collector_id,
+      received_by_name, received_by_role, received_by_panel, received_at
+    )
+    VALUES (
+      ${opts.tenantId}, ${opts.clientId}, ${applied}, 'other', 'manual', ${opts.actorId},
+      ${recvName}, ${recvRole}, ${recvPanel}, now()
+    )`;
+
+  if (reactivated) {
+    await enqueue(tx, opts.tenantId, "net.enable", { clientId: opts.clientId, reason: "advance_bill_reactivated" });
+  }
+  await appendActivity(tx, opts.tenantId, {
+    actorId: opts.actorId,
+    action: "payment.advance_applied",
+    entity: "client",
+    entityId: opts.clientId,
+    diff: { target: "bill", appliedPaisa: applied, monthsExtended, newExpiresOn, fromAdvance: advBefore, toAdvance: newAdv },
+  });
+
+  return {
+    target: "bill" as const,
+    appliedPaisa: applied,
+    monthsExtended,
+    newExpiresOn,
+    reactivated,
+    advancePaisa: newAdv,
+    duePaisa: Number(cl.due_paisa),
+  };
 }
