@@ -203,14 +203,14 @@ reports.get("/btrc-export", requirePermission("reports.view"), async (c) => {
     name: string;
     phone: string;
     address: string | null;
-    nidNumber: string | null;
+    nidLast4: string | null;
     pppoeUsername: string;
     packageName: string;
     speedMbps: number;
     status: string;
     createdAt: string;
   }[]>`
-    SELECT cl.code, cl.name, cl.phone, cl.address, cl.nid_number AS "nidNumber",
+    SELECT cl.code, cl.name, cl.phone, cl.address, cl.nid_last4 AS "nidLast4",
            cl.pppoe_username AS "pppoeUsername", pk.name AS "packageName",
            pk.display_speed_mbps AS "speedMbps", cl.status,
            to_char(cl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM-DD') AS "createdAt"
@@ -221,13 +221,13 @@ reports.get("/btrc-export", requirePermission("reports.view"), async (c) => {
       AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
     ORDER BY cl.code ASC`);
   const lines = [
-    "Code,Name,Phone,Address,NID,PPPoE,Package,SpeedMbps,Status,ConnectedOn",
+    "Code,Name,Phone,Address,NIDLast4,PPPoE,Package,SpeedMbps,Status,ConnectedOn",
     ...rows.map((r) => [
       r.code,
       `"${(r.name ?? "").replace(/"/g, '""')}"`,
       r.phone,
       `"${(r.address ?? "").replace(/"/g, '""')}"`,
-      r.nidNumber ?? "",
+      r.nidLast4 ?? "",
       r.pppoeUsername,
       `"${(r.packageName ?? "").replace(/"/g, '""')}"`,
       r.speedMbps,
