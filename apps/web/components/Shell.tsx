@@ -15,6 +15,8 @@ const NAV_ITEMS: { key: DictKey; href: string }[] = [
   { key: "onlineOfflineNav", href: "/online/" },
   { key: "olt", href: "/olt/" },
   { key: "networkDiagramNav", href: "/network-diagram/" },
+  { key: "bandwidthNav", href: "/bandwidth/" },
+  { key: "alertsNav", href: "/alerts/" },
   { key: "popZoneArea", href: "/hierarchy/" },
   { key: "ipLog", href: "/ip-logs/" },
   { key: "collect", href: "/collect/" },

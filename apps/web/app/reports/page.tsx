@@ -99,6 +99,7 @@ export default function ReportsPage() {
           </select>
         )}
         <a className="sc-btn" href={exportCsvUrl()} target="_blank" rel="noreferrer">{t(lang, "exportCsvBtn")}</a>
+        <a className="sc-btn" href={`${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8787"}/v1/merchant/reports/btrc-export`} target="_blank" rel="noreferrer">{t(lang, "btrcExportBtn")}</a>
       </div>
 
       {data && (

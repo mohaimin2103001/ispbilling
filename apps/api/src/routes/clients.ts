@@ -15,9 +15,12 @@ export const clients = new Hono<AppEnv>();
 // Lists NEVER include secrets. Password is only available through the audited reveal endpoint.
 const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "pppoeUsername",
   c.package_id AS "packageId", p.name AS "packageName", p.price_paisa AS "packagePricePaisa",
+  p.display_speed_mbps AS "displaySpeedMbps",
   c.discount_paisa AS "discountPaisa", GREATEST(0, p.price_paisa - c.discount_paisa) AS "billPaisa",
+  c.pop_id AS "popId", pop.name AS "popName",
   c.zone_id AS "zoneId", z.name AS "zoneName",
   c.reseller_id AS "resellerId", u.name AS "resellerName",
+  c.client_type AS "clientType", c.billing_system AS "billingSystem",
   c.bill_day AS "billDay", c.status, c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
   to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
   (c.expires_on - (now() AT TIME ZONE 'Asia/Dhaka')::date)::int AS "dayLeft",
@@ -25,12 +28,13 @@ const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "
 
 const CLIENT_FROM = `FROM clients c
   JOIN packages p ON p.id = c.package_id
+  LEFT JOIN pops pop ON pop.id = c.pop_id
   LEFT JOIN zones z ON z.id = c.zone_id
   LEFT JOIN users u ON u.id = c.reseller_id`;
 
 clients.get("/", requirePermission("clients.view"), zValidator("query", z.object({
   q: z.string().trim().max(100).optional(),
-  status: z.enum(["active", "expired", "due", "inactive", "blocked", "disabled", "left", "online", "offline"]).optional(),
+  status: z.enum(["active", "expired", "due", "paid", "unpaid", "free", "inactive", "blocked", "disabled", "left", "online", "offline"]).optional(),
   due: z.coerce.boolean().optional(),
   zoneId: z.string().uuid().optional(),
   packageId: z.string().uuid().optional(),
@@ -46,22 +50,46 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
   const limit = Math.min(pageSize ?? policy.limit, policy.limit);
   const offset = (page - 1) * limit;
 
-  const { rows, total } = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const whereSql = `
+  const { rows, total, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const scopeWhere = `
        WHERE c.deleted_at IS NULL
          AND c.approval_status = 'approved'
-         AND ($1::text IS NULL OR c.name ILIKE '%'||$1||'%' OR c.pppoe_username::text ILIKE '%'||$1||'%' OR c.phone LIKE '%'||$1||'%' OR c.address ILIKE '%'||$1||'%')
-         AND ($2::text IS NULL
-              OR ($2 = 'due' AND c.status IN ('active', 'due') AND c.due_paisa > 0 AND c.client_type <> 'free')
-              OR ($2 = 'online' AND c.is_online = true)
-              OR ($2 = 'offline' AND c.is_online = false AND c.is_inactive = false)
-              OR ($2 NOT IN ('due', 'online', 'offline') AND c.status = $2))
-         AND (NOT $3::boolean OR c.due_paisa > 0)
-         AND ($4::uuid IS NULL OR c.branch_id = $4)
-         AND ($5::uuid IS NULL OR c.zone_id = $5)
-         AND ($6::uuid IS NULL OR c.package_id = $6)
-         AND ($7::uuid IS NULL OR c.reseller_id = $7)`;
-    const params = [q ?? null, status ?? null, due ?? false, branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null];
+         AND ($1::uuid IS NULL OR c.branch_id = $1)
+         AND ($2::uuid IS NULL OR c.zone_id = $2)
+         AND ($3::uuid IS NULL OR c.package_id = $3)
+         AND ($4::uuid IS NULL OR c.reseller_id = $4)`;
+    const scopeParams = [branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null];
+    const [sum] = await tx.unsafe<Record<string, string>[]>(
+      `SELECT COUNT(*) AS all_cnt,
+              COUNT(*) FILTER (WHERE c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active') AS paid_cnt,
+              COUNT(*) FILTER (WHERE c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive')) AS unpaid_cnt,
+              COUNT(*) FILTER (WHERE c.status IN ('active', 'due') AND c.due_paisa > 0 AND c.client_type <> 'free') AS due_cnt,
+              COUNT(*) FILTER (WHERE c.status = 'expired') AS expired_cnt,
+              COUNT(*) FILTER (WHERE c.status = 'blocked') AS blocked_cnt,
+              COUNT(*) FILTER (WHERE c.status = 'inactive') AS inactive_cnt,
+              COUNT(*) FILTER (WHERE c.client_type = 'free') AS free_cnt,
+              COALESCE(SUM(CASE WHEN c.client_type = 'free' THEN 0 ELSE GREATEST(0, p.price_paisa - c.discount_paisa) END), 0) AS total_bill_paisa,
+              COALESCE(SUM(c.advance_paisa), 0) AS total_advance_paisa,
+              COALESCE(SUM(CASE WHEN c.client_type = 'free' THEN 0 ELSE c.due_paisa END), 0) AS total_due_paisa
+       FROM clients c
+       JOIN packages p ON p.id = c.package_id
+       ${scopeWhere}`,
+      scopeParams,
+    );
+
+    const whereSql = `
+       ${scopeWhere}
+         AND ($5::text IS NULL OR c.name ILIKE '%'||$5||'%' OR c.pppoe_username::text ILIKE '%'||$5||'%' OR c.phone LIKE '%'||$5||'%' OR c.address ILIKE '%'||$5||'%' OR c.code ILIKE '%'||$5||'%')
+         AND ($6::text IS NULL
+              OR ($6 = 'paid' AND c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
+              OR ($6 = 'unpaid' AND c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive'))
+              OR ($6 = 'due' AND c.status IN ('active', 'due') AND c.due_paisa > 0 AND c.client_type <> 'free')
+              OR ($6 = 'free' AND c.client_type = 'free')
+              OR ($6 = 'online' AND c.is_online = true)
+              OR ($6 = 'offline' AND c.is_online = false AND c.is_inactive = false)
+              OR ($6 NOT IN ('paid', 'unpaid', 'due', 'free', 'online', 'offline') AND c.status = $6))
+         AND (NOT $7::boolean OR c.due_paisa > 0)`;
+    const params = [...scopeParams, q ?? null, status ?? null, due ?? false];
     const [cnt] = await tx.unsafe<{ total: string }[]>(
       `SELECT COUNT(*) AS total FROM clients c ${whereSql}`,
       params,
@@ -73,9 +101,30 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
        ORDER BY c.created_at DESC LIMIT $8 OFFSET $9`,
       [...params, limit, offset],
     );
-    return { rows: items, total: Number(cnt?.total ?? 0) };
+    return { rows: items, total: Number(cnt?.total ?? 0), summary: sum ?? {} };
   });
-  return c.json({ items: rows, mode: policy.mode, total, page, totalPages: Math.max(1, Math.ceil(total / limit)) });
+  return c.json({
+    items: rows,
+    mode: policy.mode,
+    total,
+    page,
+    totalPages: Math.max(1, Math.ceil(total / limit)),
+    totals: {
+      billPaisa: Number(summary.total_bill_paisa ?? 0),
+      advancePaisa: Number(summary.total_advance_paisa ?? 0),
+      duePaisa: Number(summary.total_due_paisa ?? 0),
+    },
+    counts: {
+      all: Number(summary.all_cnt ?? 0),
+      paid: Number(summary.paid_cnt ?? 0),
+      unpaid: Number(summary.unpaid_cnt ?? 0),
+      due: Number(summary.due_cnt ?? 0),
+      expired: Number(summary.expired_cnt ?? 0),
+      blocked: Number(summary.blocked_cnt ?? 0),
+      inactive: Number(summary.inactive_cnt ?? 0),
+      free: Number(summary.free_cnt ?? 0),
+    },
+  });
 });
 
 clients.get("/:id", requirePermission("clients.view"), async (c) => {

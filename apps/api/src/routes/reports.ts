@@ -193,3 +193,49 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
     transactions: data.transactions,
   });
 });
+
+reports.get("/btrc-export", requirePermission("reports.view"), async (c) => {
+  const user = c.get("user");
+  const branchId = user.role === "merchant" ? (c.req.query("branchId") || null) : getBranchScope(user);
+  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<{
+    code: string;
+    name: string;
+    phone: string;
+    address: string | null;
+    nidNumber: string | null;
+    pppoeUsername: string;
+    packageName: string;
+    speedMbps: number;
+    status: string;
+    createdAt: string;
+  }[]>`
+    SELECT cl.code, cl.name, cl.phone, cl.address, cl.nid_number AS "nidNumber",
+           cl.pppoe_username AS "pppoeUsername", pk.name AS "packageName",
+           pk.display_speed_mbps AS "speedMbps", cl.status,
+           to_char(cl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM-DD') AS "createdAt"
+    FROM clients cl
+    JOIN packages pk ON pk.id = cl.package_id
+    WHERE cl.deleted_at IS NULL
+      AND (${branchId}::uuid IS NULL OR cl.branch_id = ${branchId})
+      AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
+    ORDER BY cl.code ASC`);
+  const lines = [
+    "Code,Name,Phone,Address,NID,PPPoE,Package,SpeedMbps,Status,ConnectedOn",
+    ...rows.map((r) => [
+      r.code,
+      `"${(r.name ?? "").replace(/"/g, '""')}"`,
+      r.phone,
+      `"${(r.address ?? "").replace(/"/g, '""')}"`,
+      r.nidNumber ?? "",
+      r.pppoeUsername,
+      `"${(r.packageName ?? "").replace(/"/g, '""')}"`,
+      r.speedMbps,
+      r.status,
+      r.createdAt,
+    ].join(",")),
+  ];
+  c.header("Content-Type", "text/csv; charset=utf-8");
+  c.header("Content-Disposition", `attachment; filename="btrc-subscribers-${dhakaToday()}.csv"`);
+  return c.body(lines.join("\n"));
+});

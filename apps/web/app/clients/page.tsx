@@ -19,12 +19,25 @@ interface ClientRow {
   billPaisa?: number;
   packageId?: string | null;
   packageName?: string | null;
+  displaySpeedMbps?: number | null;
+  popName?: string | null;
   zoneId?: string | null;
   zoneName?: string | null;
   resellerId?: string | null;
   resellerName?: string | null;
+  clientType?: "regular" | "free" | "vip";
+  billingSystem?: "fixed_date" | "date_to_date";
   dayLeft?: number | null;
   expiresOn: string | null;
+}
+
+interface ClientsSummaryResp {
+  items: ClientRow[];
+  total?: number;
+  totalPages?: number;
+  page?: number;
+  totals?: { billPaisa: number; advancePaisa: number; duePaisa: number };
+  counts?: { all: number; paid: number; unpaid: number; due: number; expired: number; blocked: number; inactive: number; free: number };
 }
 
 interface BulkPreviewResp {
@@ -75,6 +88,16 @@ export default function ClientsPage() {
   const [resellerFilter, setResellerFilter] = useState("");
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
+  const [totals, setTotals] = useState({ billPaisa: 0, advancePaisa: 0, duePaisa: 0 });
+  const [counts, setCounts] = useState({ all: 0, paid: 0, unpaid: 0, due: 0, expired: 0, blocked: 0, inactive: 0, free: 0 });
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [revealedMap, setRevealedMap] = useState<Record<string, string>>({});
+  const [importsOpen, setImportsOpen] = useState(false);
+  const [pendingImports, setPendingImports] = useState<{ id: string; code: string; name: string; pppoeUsername: string; phone: string; packageName: string }[]>([]);
+  const [selectedImportIds, setSelectedImportIds] = useState<string[]>([]);
+  const [csvOpen, setCsvOpen] = useState(false);
+  const [csvText, setCsvText] = useState("");
+  const [csvResult, setCsvResult] = useState<{ updatedCount: number; unmatched: { pppoeUsername: string; reason: string }[] } | null>(null);
   const [boxes, setBoxes] = useState<{ id: string; popId: string; areaId: string | null; name: string }[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkAction, setBulkAction] = useState("");
@@ -165,10 +188,12 @@ export default function ClientsPage() {
     if (resellerFilter) params.set("resellerId", resellerFilter);
     params.set("page", String(page));
     params.set("pageSize", "25");
-    api<{ items: ClientRow[]; totalPages?: number; page?: number }>(`/v1/merchant/clients?${params}`)
+    api<ClientsSummaryResp>(`/v1/merchant/clients?${params}`)
       .then((r) => {
         setRows(r.items);
         setTotalPages(Math.max(1, r.totalPages ?? 1));
+        if (r.totals) setTotals(r.totals);
+        if (r.counts) setCounts(r.counts);
         setErr(null);
       })
       .catch((e: Error) => setErr(e.message === "query_too_short" ? t(lang, "searchMin3Err") : e.message));
@@ -354,7 +379,7 @@ export default function ClientsPage() {
     !checkingUser &&
     !dupOwner;
 
-  const canCreate = me?.permissions.includes("clients.create");
+  const canCreate = !me || me.role === "merchant" || me.permissions.includes("clients.create");
   const filteredZones = popId ? zones.filter((z) => z.popId === popId) : zones;
   const filteredAreas = zoneId ? areas.filter((a) => a.zoneId === zoneId) : popId ? areas.filter((a) => a.popId === popId) : areas;
 
@@ -462,46 +487,138 @@ export default function ClientsPage() {
     }
   };
 
+  const revealInlinePassword = async (id: string) => {
+    if (revealedMap[id]) {
+      setRevealedMap((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      return;
+    }
+    try {
+      const res = await api<{ password: string; hideAfterSeconds?: number }>(`/v1/merchant/clients/${id}/password:reveal`, { method: "POST" });
+      setRevealedMap((prev) => ({ ...prev, [id]: res.password }));
+      setTimeout(() => {
+        setRevealedMap((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }, (res.hideAfterSeconds ?? 10) * 1000);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
+
+  const openPendingImports = async () => {
+    try {
+      const r = await api<{ items: typeof pendingImports }>("/v1/merchant/clients/pending-imports");
+      setPendingImports(r.items);
+      setSelectedImportIds([]);
+      setImportsOpen(true);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
+
+  const statusTabs: { key: string; label: string; count: number }[] = [
+    { key: "", label: t(lang, "allClientsTab"), count: counts.all },
+    { key: "paid", label: t(lang, "paidTab"), count: counts.paid },
+    { key: "unpaid", label: t(lang, "unpaidTab"), count: counts.unpaid },
+    { key: "due", label: t(lang, "dueTab"), count: counts.due },
+    { key: "expired", label: t(lang, "expiredTab"), count: counts.expired },
+    { key: "blocked", label: t(lang, "lockedTab"), count: counts.blocked },
+    { key: "inactive", label: t(lang, "inactiveTab"), count: counts.inactive },
+    { key: "free", label: t(lang, "freeTab"), count: counts.free },
+  ];
+
   return (
     <Shell>
-      <h2 style={{ marginBottom: 12 }}>{t(lang, "clients")}</h2>
-      <div className="toolbar">
-        <input placeholder={t(lang, "globalSearchPlaceholder")} value={q} onChange={(e) => { setQ(e.target.value); setPage(1); }} />
-        <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}>
-          <option value="">{t(lang, "allStatus")}</option>
-          <option value="active">{formatStatusLabel("active", lang)}</option>
-          <option value="due">{formatStatusLabel("due", lang)}</option>
-          <option value="expired">{formatStatusLabel("expired", lang)}</option>
-          <option value="inactive">{formatStatusLabel("inactive", lang)}</option>
-          <option value="online">{formatStatusLabel("online", lang)}</option>
-          <option value="offline">{formatStatusLabel("offline", lang)}</option>
-          <option value="blocked">{formatStatusLabel("blocked", lang)}</option>
-          <option value="disabled">{formatStatusLabel("disabled", lang)}</option>
-        </select>
-        <select value={zoneFilter} onChange={(e) => { setZoneFilter(e.target.value); setPage(1); }}>
-          <option value="">{t(lang, "allZoneOpt")}</option>
-          {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-        </select>
-        <select value={pkgFilter} onChange={(e) => { setPkgFilter(e.target.value); setPage(1); }}>
-          <option value="">{t(lang, "allPkgOpt")}</option>
-          {packages.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>
-        {resellers.length > 0 && (
-          <select value={resellerFilter} onChange={(e) => { setResellerFilter(e.target.value); setPage(1); }}>
-            <option value="">{t(lang, "allResellerOpt")}</option>
-            {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-          </select>
-        )}
-        {canCreate && (
-          <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
-            <button type="button" className="sc-btn" onClick={openLessModal}>
-              {t(lang, "addLessInfoBtn")}
-            </button>
-            <button type="button" className="sc-btn primary" onClick={openWizard}>
-              {t(lang, "addCustomerBtn")}
-            </button>
+      {/* Header + Totals + Role Audit Banner */}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <h2 style={{ margin: 0 }}>{t(lang, "pppoeClientsTitle")}</h2>
+          <span className="pill green">{formatNum(counts.all, lang)}</span>
+        </div>
+        {me?.role === "merchant" && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button type="button" className="sc-btn" onClick={openPendingImports}>{t(lang, "pendingImportsBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => { setCsvResult(null); setCsvOpen(true); }}>{t(lang, "bulkDataImportBtn")}</button>
           </div>
         )}
+      </div>
+
+      <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 13.5, marginBottom: 12 }}>
+        <span>{t(lang, "totalBillLabel")}: <strong>{formatMoney(totals.billPaisa, lang)}</strong></span>
+        <span>{t(lang, "totalAdvanceLabel")}: <strong style={{ color: "var(--green-600)" }}>{formatMoney(totals.advancePaisa, lang)}</strong></span>
+        <span>{t(lang, "totalDueLabel")}: <strong style={{ color: "var(--red)" }}>{formatMoney(totals.duePaisa, lang)}</strong></span>
+      </div>
+
+      {me && (
+        <div className="banner" style={{ marginBottom: 12, borderColor: "var(--green-600)", display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", fontSize: 13 }}>
+          <span style={{ color: "var(--green-600)", fontWeight: 600 }}>{t(lang, "loggedInAsLabel")}:</span>
+          <span className="pill green">{me.name} · {me.role}</span>
+          <span style={{ color: "var(--muted)" }}>{t(lang, "receivedByLabel")}: <strong>{me.name} · {me.role}</strong></span>
+        </div>
+      )}
+
+      {/* Search + Filter Toggle + + Add Client */}
+      <div className="toolbar" style={{ marginBottom: 10 }}>
+        <input
+          style={{ flex: 1, minWidth: 220 }}
+          placeholder={t(lang, "globalSearchPlaceholder")}
+          value={q}
+          onChange={(e) => { setQ(e.target.value); setPage(1); }}
+        />
+        <button type="button" className="sc-btn" onClick={() => setFilterOpen((v) => !v)}>
+          {t(lang, "filterBtn")}
+        </button>
+        {canCreate && (
+          <button type="button" className="sc-btn primary" onClick={openWizard}>
+            {t(lang, "addClientPlusBtn")}
+          </button>
+        )}
+      </div>
+
+      {filterOpen && (
+        <div className="toolbar" style={{ marginBottom: 10 }}>
+          <select value={zoneFilter} onChange={(e) => { setZoneFilter(e.target.value); setPage(1); }}>
+            <option value="">{t(lang, "allZoneOpt")}</option>
+            {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+          </select>
+          <select value={pkgFilter} onChange={(e) => { setPkgFilter(e.target.value); setPage(1); }}>
+            <option value="">{t(lang, "allPkgOpt")}</option>
+            {packages.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          {resellers.length > 0 && (
+            <select value={resellerFilter} onChange={(e) => { setResellerFilter(e.target.value); setPage(1); }}>
+              <option value="">{t(lang, "allResellerOpt")}</option>
+              {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+            </select>
+          )}
+          {canCreate && (
+            <button type="button" className="sc-btn" onClick={openLessModal}>{t(lang, "addLessInfoBtn")}</button>
+          )}
+        </div>
+      )}
+
+      {/* Status Filter Pills */}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+        {statusTabs.map((tab) => {
+          const active = status === tab.key;
+          return (
+            <button
+              key={tab.key || "all"}
+              type="button"
+              className={`sc-btn${active ? " primary" : ""}`}
+              style={{ borderRadius: 999, padding: "5px 12px", fontSize: 12.5 }}
+              onClick={() => { setStatus(tab.key); setPage(1); }}
+            >
+              {tab.label} ({formatNum(tab.count, lang)})
+            </button>
+          );
+        })}
       </div>
 
       {selectedIds.length > 0 && (
@@ -527,12 +644,11 @@ export default function ClientsPage() {
               <thead>
                 <tr>
                   <th><input type="checkbox" checked={allSelected} onChange={toggleSelectAll} aria-label="Select all" /></th>
-                  <th>{t(lang, "codeCol")}</th>
-                  <th>{t(lang, "nameCol")}</th>
+                  <th>{t(lang, "clients")}</th>
                   <th>PPPoE</th>
                   <th>{t(lang, "zoneCol")}</th>
                   <th>{t(lang, "clientPkgCol")}</th>
-                  <th>{t(lang, "billBucketLabel")} / {t(lang, "advanceBucketLabel")} / {t(lang, "dueCard")}</th>
+                  <th>{t(lang, "billBucketLabel")}</th>
                   <th>{t(lang, "expireDate")}</th>
                   <th>{t(lang, "dayLeftCol")}</th>
                   <th>{t(lang, "statusCol")}</th>
@@ -542,47 +658,82 @@ export default function ClientsPage() {
               <tbody>
                 {rows.map((c) => {
                   const profUrl = (act: string) => `/clients/profile/?id=${c.id}&action=${act}`;
+                  const dueNum = Number(c.duePaisa ?? 0);
+                  const isPaid = dueNum <= 0 && c.status === "active" && c.clientType !== "free";
+                  const dayColor = (c.dayLeft ?? 0) <= 0 ? "var(--red)" : (c.dayLeft ?? 0) < 10 ? "var(--amber, #d97706)" : "var(--green-600)";
                   return (
                     <tr key={c.id} style={{ cursor: "pointer" }} onClick={() => router.push(`/clients/profile/?id=${c.id}`)}>
                       <td onClick={(e) => e.stopPropagation()}>
                         <input type="checkbox" checked={selectedIds.includes(c.id)} onChange={() => toggleRow(c.id)} />
                       </td>
-                      <td>{c.code}</td>
                       <td>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: "#f87171" }}>{c.code}</div>
                         <div><strong>{c.name}</strong></div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>{c.phone}</div>
                       </td>
-                      <td>
-                        <div><code>{c.pppoeUsername}</code></div>
-                        <div style={{ fontSize: 11, color: "var(--muted)" }}>••••••</div>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        {c.popName && <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 2 }}>{c.popName}</div>}
+                        <div style={{ color: "var(--green-600)", fontWeight: 600 }} onClick={() => router.push(`/clients/profile/?id=${c.id}`)}>
+                          {c.pppoeUsername}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--muted)" }}>
+                          <code>{revealedMap[c.id] ?? "••••••"}</code>
+                          <button
+                            type="button"
+                            title={t(lang, "revealPassBtn")}
+                            style={{ background: "none", border: 0, cursor: "pointer", padding: 0, fontSize: 13 }}
+                            onClick={() => revealInlinePassword(c.id)}
+                          >
+                            👁
+                          </button>
+                        </div>
                       </td>
                       <td>{c.zoneName ?? "—"}</td>
-                      <td>{c.packageName ?? "—"}</td>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <div><strong>{formatMoney(Number(c.billPaisa ?? 0), lang)}</strong></div>
+                        <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                          {c.displaySpeedMbps ? `${formatNum(c.displaySpeedMbps, lang)} Mbps` : (c.packageName ?? "—")}
+                        </div>
+                      </td>
                       <td style={{ fontSize: 12.5, whiteSpace: "nowrap" }}>
-                        <div>{formatMoney(Number(c.billPaisa ?? 0), lang)}</div>
-                        <div style={{ color: "var(--green-600)" }}>{formatMoney(Number(c.advancePaisa ?? 0), lang)}</div>
-                        <div style={{ color: Number(c.duePaisa) > 0 ? "var(--red)" : "var(--muted)" }}>{formatMoney(Number(c.duePaisa ?? 0), lang)}</div>
+                        <div>{t(lang, "billBucketLabel")}: <strong>{formatMoney(Number(c.billPaisa ?? 0), lang)}</strong></div>
+                        <div style={{ color: Number(c.advancePaisa ?? 0) > 0 ? "var(--green-600)" : "var(--muted)" }}>
+                          {t(lang, "advanceBucketLabel")}: {formatMoney(Number(c.advancePaisa ?? 0), lang)}
+                        </div>
+                        <div style={{ color: dueNum > 0 ? "var(--red)" : "var(--muted)" }}>
+                          {t(lang, "dueCard")}: {formatMoney(dueNum, lang)}
+                        </div>
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>{formatDisplayDate(c.expiresOn, lang)}</td>
-                      <td style={{ color: (c.dayLeft ?? 0) < 0 ? "var(--red)" : "inherit", fontWeight: 600 }}>
+                      <td style={{ color: dayColor, fontWeight: 700, fontSize: 15 }}>
                         {c.dayLeft == null ? "—" : formatNum(c.dayLeft, lang)}
                       </td>
-                      <td><span className={`pill ${PILL[c.status] ?? "gray"}`}>{formatStatusLabel(c.status, lang)}</span></td>
+                      <td>
+                        <div style={{ display: "grid", gap: 3 }}>
+                          <span className={`pill ${c.clientType === "free" ? "gray" : isPaid ? "green" : c.status === "expired" ? "red" : "amber"}`}>
+                            {c.clientType === "free" ? t(lang, "freeTab") : isPaid ? t(lang, "paidTab") : c.status === "expired" ? t(lang, "expiredTab") : t(lang, "dueTab")}
+                          </span>
+                          <span className={`pill ${PILL[c.status] ?? "gray"}`}>{formatStatusLabel(c.status, lang)}</span>
+                          <span className="pill gray" style={{ fontSize: 10.5 }}>
+                            {c.billingSystem === "date_to_date" ? t(lang, "dateToDatePill") : t(lang, "monthlyFixedPill")}
+                          </span>
+                        </div>
+                      </td>
                       <td onClick={(e) => e.stopPropagation()} style={{ position: "relative" }}>
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
-                          <button type="button" className="sc-btn" onClick={() => {
+                        <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
+                          <button type="button" className="sc-btn" title={t(lang, "rechargeBtn")} onClick={() => {
                             setRechargeClient(c);
                             setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100));
-                          }}>{t(lang, "rechargeBtn")}</button>
-                          <button type="button" className="sc-btn" onClick={() => { setEditClient(c); setEditName(c.name); setEditPhone(c.phone); }}>{t(lang, "editBtn")}</button>
-                          <button type="button" className="sc-btn" onClick={() =>
+                          }}>💳</button>
+                          <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => { setEditClient(c); setEditName(c.name); setEditPhone(c.phone); }}>✎</button>
+                          <button type="button" className="sc-btn" title={c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")} onClick={() =>
                             runRowPost(`/v1/merchant/clients/${c.id}/${c.status === "blocked" ? "unlock" : "lock"}`, c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn"))
-                          }>{c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")}</button>
-                          <button type="button" className="sc-btn" onClick={() =>
+                          }>{c.status === "blocked" ? "🔓" : "🔒"}</button>
+                          <button type="button" className="sc-btn" title={c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")} onClick={() =>
                             runRowPost(`/v1/merchant/clients/${c.id}/${c.status === "inactive" ? "reactivate" : "inactive"}`, c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn"))
-                          }>{c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")}</button>
-                          <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername)}`)}>{t(lang, "ticketBtn")}</button>
-                          <button type="button" className="sc-btn" onClick={() => setOpenMenuId(openMenuId === c.id ? null : c.id)}>⋯</button>
+                          }>{c.status === "inactive" ? "▶" : "⏸"}</button>
+                          <button type="button" className="sc-btn" title={t(lang, "ticketBtn")} onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername)}`)}>🎫</button>
+                          <button type="button" className="sc-btn" onClick={() => setOpenMenuId(openMenuId === c.id ? null : c.id)}>⋮</button>
                         </div>
                         {openMenuId === c.id && (
                           <div style={{
@@ -629,7 +780,7 @@ export default function ClientsPage() {
                     </tr>
                   );
                 })}
-                {rows.length === 0 && <tr><td colSpan={11} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                {rows.length === 0 && <tr><td colSpan={10} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
           </div>
@@ -786,11 +937,100 @@ export default function ClientsPage() {
         </div>
       )}
 
+      {/* Pending Imports Approval Modal */}
+      {importsOpen && (
+        <div className="modal-backdrop" onClick={() => setImportsOpen(false)}>
+          <div className="modal-card" style={{ width: "min(640px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "pendingImportsBtn")} ({formatNum(pendingImports.length, lang)})</h3>
+            <div className="table-wrap" style={{ marginTop: 10, maxHeight: 300, overflow: "auto" }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th><input type="checkbox" checked={pendingImports.length > 0 && selectedImportIds.length === pendingImports.length} onChange={() => setSelectedImportIds(selectedImportIds.length === pendingImports.length ? [] : pendingImports.map((x) => x.id))} /></th>
+                    <th>{t(lang, "codeCol")}</th>
+                    <th>{t(lang, "nameCol")}</th>
+                    <th>PPPoE</th>
+                    <th>{t(lang, "clientPkgCol")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pendingImports.map((p) => (
+                    <tr key={p.id}>
+                      <td><input type="checkbox" checked={selectedImportIds.includes(p.id)} onChange={() => setSelectedImportIds((prev) => prev.includes(p.id) ? prev.filter((x) => x !== p.id) : [...prev, p.id])} /></td>
+                      <td>{p.code}</td>
+                      <td>{p.name}</td>
+                      <td><code>{p.pppoeUsername}</code></td>
+                      <td>{p.packageName}</td>
+                    </tr>
+                  ))}
+                  {pendingImports.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                </tbody>
+              </table>
+            </div>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+              <button type="button" className="sc-btn" onClick={() => setImportsOpen(false)}>{t(lang, "closeBtn")}</button>
+              <button type="button" className="sc-btn primary" disabled={selectedImportIds.length === 0} onClick={async () => {
+                try {
+                  const res = await api<{ approvedCount: number }>("/v1/merchant/clients/approve-imports", {
+                    method: "POST",
+                    json: { clientIds: selectedImportIds },
+                  });
+                  setActionNotice(`${t(lang, "approveSelectedBtn")}: ${formatNum(res.approvedCount, lang)} ✓`);
+                  setImportsOpen(false);
+                  reloadClients();
+                } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              }}>{t(lang, "approveSelectedBtn")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk CSV Data Import Modal */}
+      {csvOpen && (
+        <div className="modal-backdrop" onClick={() => setCsvOpen(false)}>
+          <div className="modal-card" style={{ width: "min(620px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "bulkDataImportBtn")}</h3>
+            <p style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>{t(lang, "csvColumnsHint")}</p>
+            <textarea rows={6} style={{ width: "100%", marginTop: 8 }} value={csvText} onChange={(e) => setCsvText(e.target.value)} placeholder="rahim.uddin,Md Rahim,01711002233,Binodpur,15,2026-12-31" />
+            {csvResult && (
+              <div className="notice" style={{ marginTop: 10 }}>
+                {t(lang, "succeededLabel")}: {formatNum(csvResult.updatedCount, lang)} · {t(lang, "failedCountLabel")}: {formatNum(csvResult.unmatched.length, lang)}
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+              <button type="button" className="sc-btn" onClick={() => setCsvOpen(false)}>{t(lang, "closeBtn")}</button>
+              <button type="button" className="sc-btn primary" disabled={!csvText.trim()} onClick={async () => {
+                try {
+                  const lines = csvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+                  const rowsPayload = lines.map((line) => {
+                    const [pppoeUsername, name, phone, address, billDay, expireDate] = line.split(",").map((s) => s.trim());
+                    return {
+                      pppoeUsername: pppoeUsername || "",
+                      ...(name ? { name } : {}),
+                      ...(phone ? { phone } : {}),
+                      ...(address ? { address } : {}),
+                      ...(billDay && Number(billDay) >= 1 && Number(billDay) <= 31 ? { billDay: Number(billDay) } : {}),
+                      ...(expireDate && /^\d{4}-\d{2}-\d{2}$/.test(expireDate) ? { expireDate } : {}),
+                    };
+                  }).filter((r) => r.pppoeUsername);
+                  const res = await api<typeof csvResult>("/v1/merchant/clients/bulk-data", { method: "POST", json: { rows: rowsPayload } });
+                  setCsvResult(res);
+                  reloadClients();
+                } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              }}>{t(lang, "confirmActionBtn")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Less Info Quick-Add Modal */}
       {lessOpen && (
         <div className="modal-backdrop" onClick={() => setLessOpen(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>{t(lang, "lessInfoTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "lessInfoTitle")}</h3>
+              <button type="button" className="sc-btn" onClick={() => { setLessOpen(false); openWizard(); }}>{t(lang, "wizardTitle")}</button>
+            </div>
             {lessErr && <div className="error" style={{ marginBottom: 10 }}>{lessErr}</div>}
             <form className="form" onSubmit={submitLessInfo}>
               <label>{t(lang, "pppoeUsername")} ★<input required value={lessUser} onChange={(e) => setLessUser(e.target.value)} /></label>
@@ -816,11 +1056,14 @@ export default function ClientsPage() {
       {wizardOpen && (
         <div className="modal-backdrop" onClick={closeWizard}>
           <div className="modal-card" style={{ width: "min(640px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <h3 style={{ fontSize: 19 }}>{t(lang, "wizardTitle")}</h3>
-              <button type="button" onClick={closeWizard} title={t(lang, "cancel")} style={{ background: "none", border: 0, fontSize: 22, cursor: "pointer", color: "var(--muted)", lineHeight: 1 }}>
-                &times;
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button type="button" className="sc-btn" style={{ fontSize: 12 }} onClick={() => { setWizardOpen(false); openLessModal(); }}>{t(lang, "addLessInfoBtn")}</button>
+                <button type="button" onClick={closeWizard} title={t(lang, "cancel")} style={{ background: "none", border: 0, fontSize: 22, cursor: "pointer", color: "var(--muted)", lineHeight: 1 }}>
+                  &times;
+                </button>
+              </div>
             </div>
 
             {/* Step Indicator */}
