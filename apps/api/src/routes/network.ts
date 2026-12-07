@@ -3,10 +3,14 @@ import { decrypt, encrypt, sha256Hex } from "@isp/crypto";
 import {
   appendActivity,
   getHierarchyOverview,
+  getIpLogLive,
+  listIpLogHistory,
   probeOltStaged,
   raiseOrUpdateNetworkAlert,
   resolveHierarchyPath,
   resolveOltConnectivityAlert,
+  resolveSessionSnapshot,
+  reverseSearchIpLogs,
   runRouterUserSync,
   snmpGetSystemInfo,
   syncOltOnus,
@@ -586,6 +590,7 @@ network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
   const { items, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const rows = await tx<Record<string, unknown>[]>`
       SELECT r.id, r.branch_id AS "branchId", r.pop_id AS "popId", r.name, r.host, r.api_port AS "apiPort",
+             host(r.nat_public_ip) AS "natPublicIp",
              r.username, r.board_model AS "boardModel", r.routeros_version AS "routerosVersion",
              r.sync_interval_minutes AS "syncIntervalMinutes", r.auto_heal AS "autoHeal",
              r.status, r.poll_reachable AS "pollReachable",
@@ -635,6 +640,7 @@ network.post(
     syncIntervalMinutes: z.union([z.literal(1), z.literal(5), z.literal(10), z.literal(30)]).default(5),
     popId: z.string().uuid().optional(),
     autoHeal: z.boolean().default(true),
+    natPublicIp: z.string().trim().min(7).max(45).nullable().optional(),
     status: z.enum(["connected", "failed", "unknown", "online", "offline"]).default("unknown"),
     boardModel: z.string().max(120).nullable().optional(),
     routerosVersion: z.string().max(80).nullable().optional(),
@@ -647,8 +653,8 @@ network.post(
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       const [r] = await tx<{ id: string; status: string }[]>`
-        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, sync_interval_minutes, auto_heal, status, board_model, routeros_version)
-        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.apiPort}, ${b.username}, ${b.syncIntervalMinutes}, ${b.autoHeal}, ${normalizedStatus}, ${b.boardModel ?? null}, ${b.routerosVersion ?? null})
+        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, sync_interval_minutes, auto_heal, nat_public_ip, status, board_model, routeros_version)
+        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.apiPort}, ${b.username}, ${b.syncIntervalMinutes}, ${b.autoHeal}, ${b.natPublicIp ?? null}::inet, ${normalizedStatus}, ${b.boardModel ?? null}, ${b.routerosVersion ?? null})
         RETURNING id, status`;
       const enc = encrypt(b.password, dek);
       await tx`UPDATE routers SET password_enc = ${enc} WHERE id = ${r!.id}`;
@@ -1357,10 +1363,19 @@ network.post(
     const id = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const [cl] = await tx<{ id: string }[]>`
         SELECT id FROM clients WHERE pppoe_username = ${b.pppoeUsername} AND deleted_at IS NULL`;
+      const snap = await resolveSessionSnapshot(tx, user.tenantId, b.routerId ?? null, cl?.id ?? null, b.assignedIp);
       const [ins] = await tx<{ id: string }[]>`
-        INSERT INTO ip_sessions (tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address, started_at, ended_at, terminate_cause)
-        VALUES (${user.tenantId}, ${b.routerId ?? null}, ${cl?.id ?? null}, ${b.pppoeUsername},
-                ${b.assignedIp}::inet, ${b.macAddress ?? null}, ${b.startedAt}, ${b.endedAt ?? null}, ${b.terminateCause ?? null})
+        INSERT INTO ip_sessions (
+          tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+          public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port,
+          started_at, ended_at, terminate_cause
+        )
+        VALUES (
+          ${user.tenantId}, ${b.routerId ?? null}, ${cl?.id ?? null}, ${b.pppoeUsername},
+          ${b.assignedIp}::inet, ${b.macAddress ?? null},
+          ${snap.publicIp}::inet, ${snap.publicIpMode}, ${snap.routerName}, ${snap.oltId}, ${snap.oltName}, ${snap.ponPort},
+          ${b.startedAt}, ${b.endedAt ?? null}, ${b.terminateCause ?? null}
+        )
         RETURNING id`;
       return ins!.id;
     });
@@ -1368,39 +1383,56 @@ network.post(
   },
 );
 
+network.get("/ip-logs/live", requirePermission("iplog.view"), async (c) => {
+  const user = c.get("user");
+  const q = c.req.query("q") ?? null;
+  const data = await tenantTx(c.get("deps").sql, user, (tx) =>
+    getIpLogLive(tx, user.tenantId, { q }),
+  );
+  return c.json(data);
+});
+
+network.get("/ip-logs/history", requirePermission("iplog.view"), async (c) => {
+  const user = c.get("user");
+  const page = Math.max(1, Number(c.req.query("page") ?? 1) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(c.req.query("pageSize") ?? 25) || 25));
+  const routerId = c.req.query("routerId") || null;
+  const oltId = c.req.query("oltId") || null;
+  const from = c.req.query("from") || null;
+  const to = c.req.query("to") || null;
+  const q = c.req.query("q") || null;
+  const data = await tenantTx(c.get("deps").sql, user, (tx) =>
+    listIpLogHistory(tx, user.tenantId, { q, routerId, oltId, from, to, page, pageSize }),
+  );
+  return c.json(data);
+});
+
 network.get("/ip-logs/reverse", requirePermission("iplog.view"), async (c) => {
-  const ip = c.req.query("ip");
-  const at = c.req.query("at");
+  const user = c.get("user");
+  const ip = (c.req.query("ip") ?? "").trim();
+  const at = (c.req.query("at") ?? "").trim();
   if (!ip || !at) throw new HTTPException(400, { message: "ip and at query params are required" });
-  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT s.id, s.client_id AS "clientId", s.pppoe_username AS "pppoeUsername",
-           host(s.assigned_ip) AS "assignedIp", s.mac_address AS "macAddress",
-           s.started_at AS "startedAt", s.ended_at AS "endedAt",
-           cl.name AS "clientName", cl.phone AS "clientPhone"
-    FROM ip_sessions s
-    LEFT JOIN clients cl ON cl.id = s.client_id
-    WHERE s.assigned_ip = ${ip}::inet
-      AND s.started_at <= ${at}::timestamptz
-      AND (s.ended_at IS NULL OR s.ended_at >= ${at}::timestamptz)
-    UNION ALL
-    SELECT o.id, o.client_id AS "clientId", o.pppoe_username AS "pppoeUsername",
-           host(o.assigned_ip) AS "assignedIp", o.mac_address AS "macAddress",
-           o.started_at AS "startedAt", NULL::timestamptz AS "endedAt",
-           cl.name AS "clientName", cl.phone AS "clientPhone"
-    FROM open_sessions o
-    LEFT JOIN clients cl ON cl.id = o.client_id
-    WHERE o.assigned_ip = ${ip}::inet
-      AND o.started_at <= ${at}::timestamptz
-    ORDER BY "startedAt" DESC`);
+  const items = await tenantTx(c.get("deps").sql, user, (tx) =>
+    reverseSearchIpLogs(tx, user.tenantId, user.userId, { ip, at }),
+  );
   return c.json({ items });
 });
 
 network.get("/ip-logs/client/:clientId", requirePermission("iplog.view"), async (c) => {
   const clientId = c.req.param("clientId");
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT id, host(assigned_ip) AS "assignedIp", mac_address AS "macAddress",
-           started_at AS "startedAt", ended_at AS "endedAt", terminate_cause AS "terminateCause"
-    FROM ip_sessions WHERE client_id = ${clientId} ORDER BY started_at DESC LIMIT 100`);
+    SELECT id::text, host(assigned_ip) AS "assignedIp", host(public_ip) AS "publicIp",
+           public_ip_mode AS "publicIpMode", mac_address AS "macAddress",
+           router_name AS "routerName", olt_name AS "oltName", pon_port AS "ponPort",
+           started_at AS "startedAt", ended_at AS "endedAt", terminate_cause AS "terminateCause", false AS archived
+    FROM ip_sessions WHERE client_id = ${clientId} AND ended_at IS NOT NULL
+    UNION ALL
+    SELECT id::text, host(assigned_ip) AS "assignedIp", host(public_ip) AS "publicIp",
+           public_ip_mode AS "publicIpMode", mac_address AS "macAddress",
+           router_name AS "routerName", olt_name AS "oltName", pon_port AS "ponPort",
+           started_at AS "startedAt", ended_at AS "endedAt", terminate_cause AS "terminateCause", true AS archived
+    FROM ip_sessions_archive WHERE client_id = ${clientId}
+    ORDER BY "startedAt" DESC LIMIT 100`);
   return c.json({ items });
 });
 

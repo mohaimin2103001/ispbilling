@@ -5,6 +5,7 @@ import {
   raiseOrUpdateNetworkAlert,
   resolveRouterConnectivityAlert,
 } from "./alerts.js";
+import { resolveSessionSnapshot } from "./ip-logs.js";
 import { appendActivity } from "./ledger.js";
 import { syncRouterUsersLive } from "./mikrotik-service.js";
 import { RouterOsError, withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
@@ -76,7 +77,7 @@ async function getRouterConnectOpts(
   return { host: r.host, port: r.api_port, username: r.username, password, useTls: r.use_tls, timeoutMs: 5000 };
 }
 
-interface OpenSessionRow {
+export interface OpenSessionRow {
   id: string;
   router_id: string;
   client_id: string | null;
@@ -90,6 +91,12 @@ interface OpenSessionRow {
   download_bytes: string;
   synced_upload_bytes?: string;
   synced_download_bytes?: string;
+  public_ip?: string | null;
+  public_ip_mode?: "direct" | "nat" | null;
+  router_name?: string | null;
+  olt_id?: string | null;
+  olt_name?: string | null;
+  pon_port?: string | null;
 }
 
 async function flushClientDailyBandwidth(
@@ -111,7 +118,7 @@ async function flushClientDailyBandwidth(
       session_count = bandwidth_daily_aggregates.session_count + EXCLUDED.session_count`;
 }
 
-async function closeOpenSession(
+export async function closeOpenSession(
   tx: Tx,
   tenantId: string,
   row: OpenSessionRow,
@@ -119,14 +126,27 @@ async function closeOpenSession(
   now: Date,
 ) {
   await tx`DELETE FROM open_sessions WHERE id = ${row.id}`;
+  const snap =
+    row.router_name !== undefined && row.olt_id !== undefined
+      ? {
+          routerName: row.router_name ?? null,
+          publicIp: row.public_ip ?? null,
+          publicIpMode: row.public_ip_mode ?? null,
+          oltId: row.olt_id ?? null,
+          oltName: row.olt_name ?? null,
+          ponPort: row.pon_port ?? null,
+        }
+      : await resolveSessionSnapshot(tx, tenantId, row.router_id, row.client_id, row.assigned_ip);
   await tx`
     INSERT INTO ip_sessions (
       tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+      public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port,
       started_at, ended_at, last_seen_at, upload_bytes, download_bytes, terminate_cause
     )
     VALUES (
       ${tenantId}, ${row.router_id}, ${row.client_id}, ${row.pppoe_username},
       ${row.assigned_ip}::inet, ${row.mac_address},
+      ${snap.publicIp}::inet, ${snap.publicIpMode}, ${snap.routerName}, ${snap.oltId}, ${snap.oltName}, ${snap.ponPort},
       ${row.started_at}, ${now}, ${row.last_seen_at},
       ${row.upload_bytes}::bigint, ${row.download_bytes}::bigint, ${reason}
     )`;
@@ -280,7 +300,8 @@ export async function pollRouterActiveSessions(
   const existingRows = await tx<OpenSessionRow[]>`
     SELECT id::text, router_id, client_id, pppoe_username, host(assigned_ip) AS assigned_ip, mac_address,
            router_session_id, started_at, last_seen_at, upload_bytes::text, download_bytes::text,
-           synced_upload_bytes::text, synced_download_bytes::text
+           synced_upload_bytes::text, synced_download_bytes::text,
+           host(public_ip) AS public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port
     FROM open_sessions
     WHERE tenant_id = ${tenantId} AND router_id = ${routerId}`;
   const existingByKey = new Map(
@@ -336,19 +357,28 @@ export async function pollRouterActiveSessions(
     } else {
       const uptimeMs = parseRouterOsUptimeMs(a["uptime"]);
       const startedAt = new Date(now.getTime() - uptimeMs);
+      const snap = await resolveSessionSnapshot(tx, tenantId, routerId, cl?.id ?? null, ip);
       await tx`
         INSERT INTO open_sessions (
           tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+          public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port,
           router_session_id, started_at, last_seen_at, upload_bytes, download_bytes,
           synced_upload_bytes, synced_download_bytes
         )
         VALUES (
           ${tenantId}, ${routerId}, ${cl?.id ?? null}, ${uname}, ${ip}::inet, ${mac},
+          ${snap.publicIp}::inet, ${snap.publicIpMode}, ${snap.routerName}, ${snap.oltId}, ${snap.oltName}, ${snap.ponPort},
           ${routerSessionId}, ${startedAt}, ${now}, ${upBytesStr}::bigint, ${downBytesStr}::bigint,
           ${upBytesStr}::bigint, ${downBytesStr}::bigint
         )
         ON CONFLICT (router_id, pppoe_username, assigned_ip) DO UPDATE SET
           last_seen_at = EXCLUDED.last_seen_at,
+          public_ip = COALESCE(open_sessions.public_ip, EXCLUDED.public_ip),
+          public_ip_mode = COALESCE(open_sessions.public_ip_mode, EXCLUDED.public_ip_mode),
+          router_name = COALESCE(open_sessions.router_name, EXCLUDED.router_name),
+          olt_id = COALESCE(open_sessions.olt_id, EXCLUDED.olt_id),
+          olt_name = COALESCE(open_sessions.olt_name, EXCLUDED.olt_name),
+          pon_port = COALESCE(open_sessions.pon_port, EXCLUDED.pon_port),
           upload_bytes = GREATEST(open_sessions.upload_bytes, EXCLUDED.upload_bytes),
           download_bytes = GREATEST(open_sessions.download_bytes, EXCLUDED.download_bytes)`;
       if (cl?.id) {

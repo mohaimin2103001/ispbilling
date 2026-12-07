@@ -553,8 +553,26 @@ export async function archiveOldIpLogs(tx: Tx, tenantId: string, olderThanDays =
     WITH moved AS (
       DELETE FROM ip_sessions
       WHERE tenant_id = ${tenantId} AND ended_at IS NOT NULL AND ended_at < now() - make_interval(days => ${olderThanDays})
-      RETURNING *
+      RETURNING id, tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+                started_at, ended_at, terminate_cause, last_seen_at, upload_bytes, download_bytes,
+                public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port
     )
-    INSERT INTO ip_sessions_archive SELECT * FROM moved`;
+    INSERT INTO ip_sessions_archive (
+      id, tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+      started_at, ended_at, terminate_cause, last_seen_at, upload_bytes, download_bytes,
+      public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port
+    )
+    SELECT id, tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+           started_at, ended_at, terminate_cause, last_seen_at, upload_bytes, download_bytes,
+           public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port
+    FROM moved`;
+  if (moved.count > 0) {
+    await appendActivity(tx, tenantId, {
+      actorId: null,
+      action: "iplog.archived",
+      entity: "ip_log",
+      diff: { movedCount: moved.count, olderThanDays },
+    });
+  }
   return moved.count;
 }

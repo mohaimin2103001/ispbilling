@@ -61,6 +61,7 @@ mikrotik.patch(
     syncIntervalMinutes: z.union([z.literal(1), z.literal(5), z.literal(10), z.literal(30)]).optional(),
     autoHeal: z.boolean().optional(),
     useTls: z.boolean().optional(),
+    natPublicIp: z.string().trim().min(7).max(45).nullable().optional(),
     status: z.enum(["connected", "failed", "unknown"]).optional(),
     boardModel: z.string().max(120).nullable().optional(),
     routerosVersion: z.string().max(80).nullable().optional(),
@@ -87,6 +88,7 @@ mikrotik.patch(
           sync_interval_minutes = COALESCE(${b.syncIntervalMinutes ?? null}, sync_interval_minutes),
           auto_heal = COALESCE(${b.autoHeal ?? null}, auto_heal),
           use_tls = COALESCE(${b.useTls ?? null}, use_tls),
+          nat_public_ip = CASE WHEN ${b.natPublicIp !== undefined}::boolean THEN ${b.natPublicIp ?? null}::inet ELSE nat_public_ip END,
           status = COALESCE(${b.status ?? null}, status),
           board_model = COALESCE(${b.boardModel ?? null}, board_model),
           routeros_version = COALESCE(${b.routerosVersion ?? null}, routeros_version)

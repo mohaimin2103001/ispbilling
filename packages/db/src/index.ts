@@ -1,6 +1,7 @@
 export * from "./tenant.js";
 export * from "./alerts.js";
 export * from "./hierarchy.js";
+export * from "./ip-logs.js";
 export * from "./ledger.js";
 export * from "./billing-run.js";
 export * from "./billing-v2.js";

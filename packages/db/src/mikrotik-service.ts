@@ -5,7 +5,9 @@ import {
   raiseOrUpdateNetworkAlert,
   resolveRouterConnectivityAlert,
 } from "./alerts.js";
+import { resolveSessionSnapshot } from "./ip-logs.js";
 import { appendActivity } from "./ledger.js";
+import { closeOpenSession, type OpenSessionRow } from "./online-sessions.js";
 import { RouterOsError, withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
 import { unwrapDekFromMaster } from "./seed-helpers.js";
 import type { Tx } from "./tenant.js";
@@ -360,16 +362,23 @@ export async function syncRouterUsersLive(
       }
 
       const syncDay = dhakaToday();
+      const now = new Date();
+      const existingOpen = await tx<OpenSessionRow[]>`
+        SELECT id::text, router_id, client_id, pppoe_username, host(assigned_ip) AS assigned_ip, mac_address,
+               router_session_id, started_at, last_seen_at, upload_bytes::text, download_bytes::text,
+               synced_upload_bytes::text, synced_download_bytes::text,
+               host(public_ip) AS public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port
+        FROM open_sessions
+        WHERE tenant_id = ${tenantId} AND router_id = ${routerId}`;
+      const seenKeys = new Set<string>();
       for (const a of actives) {
         const uname = a["name"];
         const ip = a["address"];
         if (!uname || !ip) continue;
+        seenKeys.add(`${uname.toLowerCase()}|${ip}`);
         const cl = billingByName.get(uname.toLowerCase());
         const rawUp = Number(/^\d+$/.test((a["bytes-in"] ?? a["rx-byte"] ?? "").trim()) ? (a["bytes-in"] ?? a["rx-byte"])!.trim() : "0");
         const rawDown = Number(/^\d+$/.test((a["bytes-out"] ?? a["tx-byte"] ?? "").trim()) ? (a["bytes-out"] ?? a["tx-byte"])!.trim() : "0");
-        await tx`
-          INSERT INTO ip_sessions (tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address, started_at)
-          VALUES (${tenantId}, ${routerId}, ${cl?.id ?? null}, ${uname}, ${ip}::inet, ${a["caller-id"] ?? null}, now())`;
 
         const [prevSess] = await tx<{ id: string; synced_upload_bytes: string; synced_download_bytes: string }[]>`
           SELECT id::text, synced_upload_bytes::text, synced_download_bytes::text
@@ -380,7 +389,7 @@ export async function syncRouterUsersLive(
           const dDown = Math.max(0, rawDown - Number(prevSess.synced_download_bytes ?? 0));
           await tx`
             UPDATE open_sessions
-            SET last_seen_at = now(), client_id = COALESCE(${cl?.id ?? null}, client_id),
+            SET last_seen_at = ${now}, client_id = COALESCE(${cl?.id ?? null}, client_id),
                 upload_bytes = GREATEST(upload_bytes, ${rawUp}),
                 download_bytes = GREATEST(download_bytes, ${rawDown}),
                 synced_upload_bytes = GREATEST(synced_upload_bytes, ${rawUp}),
@@ -395,14 +404,17 @@ export async function syncRouterUsersLive(
                 download_bytes = bandwidth_daily_aggregates.download_bytes + EXCLUDED.download_bytes`;
           }
         } else {
+          const snap = await resolveSessionSnapshot(tx, tenantId, routerId, cl?.id ?? null, ip);
           await tx`
             INSERT INTO open_sessions (
               tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+              public_ip, public_ip_mode, router_name, olt_id, olt_name, pon_port,
               started_at, last_seen_at, upload_bytes, download_bytes, synced_upload_bytes, synced_download_bytes
             )
             VALUES (
               ${tenantId}, ${routerId}, ${cl?.id ?? null}, ${uname}, ${ip}::inet, ${a["caller-id"] ?? null},
-              now(), now(), ${rawUp}, ${rawDown}, ${rawUp}, ${rawDown}
+              ${snap.publicIp}::inet, ${snap.publicIpMode}, ${snap.routerName}, ${snap.oltId}, ${snap.oltName}, ${snap.ponPort},
+              ${now}, ${now}, ${rawUp}, ${rawDown}, ${rawUp}, ${rawDown}
             )
             ON CONFLICT (router_id, pppoe_username, assigned_ip) DO NOTHING`;
           if (cl?.id) {
@@ -414,6 +426,13 @@ export async function syncRouterUsersLive(
                 download_bytes = bandwidth_daily_aggregates.download_bytes + EXCLUDED.download_bytes,
                 session_count = bandwidth_daily_aggregates.session_count + 1`;
           }
+        }
+      }
+
+      // Transition ended sessions out of open_sessions into ip_sessions (never active in both at once)
+      for (const os of existingOpen) {
+        if (!seenKeys.has(`${os.pppoe_username.toLowerCase()}|${os.assigned_ip}`)) {
+          await closeOpenSession(tx, tenantId, os, "unknown", now);
         }
       }
 

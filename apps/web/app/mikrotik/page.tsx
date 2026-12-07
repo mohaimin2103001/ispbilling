@@ -10,6 +10,7 @@ interface RouterRow {
   name: string;
   host: string;
   apiPort: number;
+  natPublicIp?: string | null;
   username: string;
   boardModel: string | null;
   routerosVersion: string | null;
@@ -105,6 +106,7 @@ export default function MikrotikPage() {
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [syncInterval, setSyncInterval] = useState<1 | 5 | 10 | 30>(5);
+  const [natPublicIp, setNatPublicIp] = useState("");
   const [testingForm, setTestingForm] = useState(false);
   const [testedStatus, setTestedStatus] = useState<"unknown" | "connected" | "failed">("unknown");
   const [testedModel, setTestedModel] = useState<string | null>(null);
@@ -175,6 +177,7 @@ export default function MikrotikPage() {
     setUsername("admin");
     setPassword("");
     setSyncInterval(5);
+    setNatPublicIp("");
     setTestedStatus("unknown");
     setTestedModel(null);
     setTestedVersion(null);
@@ -190,6 +193,7 @@ export default function MikrotikPage() {
     setUsername(r.username);
     setPassword("");
     setSyncInterval(r.syncIntervalMinutes ?? 5);
+    setNatPublicIp(r.natPublicIp ?? "");
     setTestedStatus(r.status === "connected" ? "connected" : r.status === "failed" ? "failed" : "unknown");
     setTestedModel(r.boardModel ?? null);
     setTestedVersion(r.routerosVersion ?? null);
@@ -250,6 +254,7 @@ export default function MikrotikPage() {
             username: username.trim(),
             ...(password ? { password } : {}),
             syncIntervalMinutes: syncInterval,
+            natPublicIp: natPublicIp.trim() || null,
             status: testedStatus,
             ...(testedModel ? { boardModel: testedModel } : {}),
             ...(testedVersion ? { routerosVersion: testedVersion } : {}),
@@ -265,6 +270,7 @@ export default function MikrotikPage() {
             username: username.trim(),
             password,
             syncIntervalMinutes: syncInterval,
+            natPublicIp: natPublicIp.trim() || null,
             autoHeal: true,
             status: testedStatus,
             boardModel: testedModel,
@@ -824,6 +830,10 @@ export default function MikrotikPage() {
                   <option value={10}>{t(lang, "every10Min")}</option>
                   <option value={30}>{t(lang, "every30Min")}</option>
                 </select>
+              </label>
+              <label>
+                {t(lang, "mikrotikNatIpLabel")}
+                <input value={natPublicIp} onChange={(e) => setNatPublicIp(e.target.value)} placeholder="103.x.x.x" />
               </label>
 
               {formTestResult && (
