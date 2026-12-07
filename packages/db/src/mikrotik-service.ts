@@ -1,4 +1,5 @@
 import { decrypt, encrypt } from "@isp/crypto";
+import { dhakaToday } from "@isp/domain";
 import { appendActivity } from "./ledger.js";
 import { RouterOsError, withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
 import { unwrapDekFromMaster } from "./seed-helpers.js";
@@ -321,14 +322,62 @@ export async function syncRouterUsersLive(
         await tx`UPDATE clients SET is_online = ${isOnline} WHERE id = ${c.id}`;
       }
 
+      const syncDay = dhakaToday();
       for (const a of actives) {
         const uname = a["name"];
         const ip = a["address"];
         if (!uname || !ip) continue;
         const cl = billingByName.get(uname.toLowerCase());
+        const rawUp = Number(/^\d+$/.test((a["bytes-in"] ?? a["rx-byte"] ?? "").trim()) ? (a["bytes-in"] ?? a["rx-byte"])!.trim() : "0");
+        const rawDown = Number(/^\d+$/.test((a["bytes-out"] ?? a["tx-byte"] ?? "").trim()) ? (a["bytes-out"] ?? a["tx-byte"])!.trim() : "0");
         await tx`
           INSERT INTO ip_sessions (tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address, started_at)
           VALUES (${tenantId}, ${routerId}, ${cl?.id ?? null}, ${uname}, ${ip}::inet, ${a["caller-id"] ?? null}, now())`;
+
+        const [prevSess] = await tx<{ id: string; synced_upload_bytes: string; synced_download_bytes: string }[]>`
+          SELECT id::text, synced_upload_bytes::text, synced_download_bytes::text
+          FROM open_sessions
+          WHERE router_id = ${routerId} AND LOWER(pppoe_username::text) = LOWER(${uname}) AND assigned_ip = ${ip}::inet`;
+        if (prevSess) {
+          const dUp = Math.max(0, rawUp - Number(prevSess.synced_upload_bytes ?? 0));
+          const dDown = Math.max(0, rawDown - Number(prevSess.synced_download_bytes ?? 0));
+          await tx`
+            UPDATE open_sessions
+            SET last_seen_at = now(), client_id = COALESCE(${cl?.id ?? null}, client_id),
+                upload_bytes = GREATEST(upload_bytes, ${rawUp}),
+                download_bytes = GREATEST(download_bytes, ${rawDown}),
+                synced_upload_bytes = GREATEST(synced_upload_bytes, ${rawUp}),
+                synced_download_bytes = GREATEST(synced_download_bytes, ${rawDown})
+            WHERE id = ${prevSess.id}`;
+          if (cl?.id && (dUp > 0 || dDown > 0)) {
+            await tx`
+              INSERT INTO bandwidth_daily_aggregates (tenant_id, client_id, day, upload_bytes, download_bytes, session_count)
+              VALUES (${tenantId}, ${cl.id}, ${syncDay}::date, ${dUp}, ${dDown}, 0)
+              ON CONFLICT (client_id, day) DO UPDATE SET
+                upload_bytes = bandwidth_daily_aggregates.upload_bytes + EXCLUDED.upload_bytes,
+                download_bytes = bandwidth_daily_aggregates.download_bytes + EXCLUDED.download_bytes`;
+          }
+        } else {
+          await tx`
+            INSERT INTO open_sessions (
+              tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
+              started_at, last_seen_at, upload_bytes, download_bytes, synced_upload_bytes, synced_download_bytes
+            )
+            VALUES (
+              ${tenantId}, ${routerId}, ${cl?.id ?? null}, ${uname}, ${ip}::inet, ${a["caller-id"] ?? null},
+              now(), now(), ${rawUp}, ${rawDown}, ${rawUp}, ${rawDown}
+            )
+            ON CONFLICT (router_id, pppoe_username, assigned_ip) DO NOTHING`;
+          if (cl?.id) {
+            await tx`
+              INSERT INTO bandwidth_daily_aggregates (tenant_id, client_id, day, upload_bytes, download_bytes, session_count)
+              VALUES (${tenantId}, ${cl.id}, ${syncDay}::date, ${rawUp}, ${rawDown}, 1)
+              ON CONFLICT (client_id, day) DO UPDATE SET
+                upload_bytes = bandwidth_daily_aggregates.upload_bytes + EXCLUDED.upload_bytes,
+                download_bytes = bandwidth_daily_aggregates.download_bytes + EXCLUDED.download_bytes,
+                session_count = bandwidth_daily_aggregates.session_count + 1`;
+          }
+        }
       }
 
       return { secrets, actives };

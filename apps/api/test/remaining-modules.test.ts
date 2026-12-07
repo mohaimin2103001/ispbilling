@@ -114,6 +114,11 @@ describe("Remaining Modules — Accounts, Payment Replace, Bulk, Backup, Bandwid
     expect(rst.json.safetyBackupId).toBeTruthy();
 
     // 6. Bandwidth Monitor
+    const bwIngestNov = await call("POST", "/v1/merchant/bandwidth/ingest", {
+      token,
+      body: { clientId: seed.clientIds.active, day: "2026-11-28", uploadBytes: 400000, downloadBytes: 1600000 },
+    });
+    expect(bwIngestNov.status).toBe(201);
     const bwIngest = await call("POST", "/v1/merchant/bandwidth/ingest", {
       token,
       body: { clientId: seed.clientIds.active, day: "2026-12-05", uploadBytes: 1000000, downloadBytes: 5000000 },
@@ -121,7 +126,26 @@ describe("Remaining Modules — Accounts, Payment Replace, Bulk, Backup, Bandwid
     expect(bwIngest.status).toBe(201);
     const bwMonth = await call("GET", "/v1/merchant/bandwidth/monthly?month=2026-12", { token });
     expect(bwMonth.status).toBe(200);
+    expect(bwMonth.json.availableMonths).toContain("2026-12");
+    expect(bwMonth.json.availableMonths).toContain("2026-11");
     expect(bwMonth.json.days.length).toBe(1);
+    expect(bwMonth.json.summary.totalUploadBytes).toBe(1000000);
+    expect(bwMonth.json.summary.totalDownloadBytes).toBe(5000000);
+    expect(bwMonth.json.summary.totalUsageBytes).toBe(6000000);
+    expect(bwMonth.json.topUsers.length).toBe(1);
+    expect(bwMonth.json.topUsers[0].sharePercent).toBe(100);
+    const activeClientBw = bwMonth.json.clients.find((c: { id: string }) => c.id === seed.clientIds.active);
+    expect(activeClientBw).toBeTruthy();
+    expect(activeClientBw.totalBytes).toBe(6000000);
+    expect(activeClientBw.lifetimeBytes).toBe(8000000);
+
+    const bwNov = await call("GET", "/v1/merchant/bandwidth/monthly?month=2026-11", { token });
+    expect(bwNov.status).toBe(200);
+    expect(bwNov.json.summary.totalUsageBytes).toBe(2000000);
+
+    const bwLive = await call("GET", `/v1/merchant/bandwidth/client/${seed.clientIds.active}/live`, { token });
+    expect(bwLive.status).toBe(200);
+    expect(bwLive.json.hasLiveData).toBe(false);
 
     // 7. Reseller CRUD, Transfer, Panel OFF, and Delete guard
     const resAdd = await call("POST", "/v1/merchant/resellers", {

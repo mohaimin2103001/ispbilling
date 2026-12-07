@@ -395,6 +395,9 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       lm_down: string;
       life_up: string;
       life_down: string;
+      tm_sessions: string;
+      lm_sessions: string;
+      life_sessions: string;
     }[]>`
       SELECT
         COALESCE(SUM(upload_bytes + download_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date)), 0) AS this_month_bytes,
@@ -405,9 +408,16 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         COALESCE(SUM(upload_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date - interval '1 month')), 0) AS lm_up,
         COALESCE(SUM(download_bytes) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date - interval '1 month')), 0) AS lm_down,
         COALESCE(SUM(upload_bytes), 0) AS life_up,
-        COALESCE(SUM(download_bytes), 0) AS life_down
+        COALESCE(SUM(download_bytes), 0) AS life_down,
+        COALESCE(SUM(session_count) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date)), 0) AS tm_sessions,
+        COALESCE(SUM(session_count) FILTER (WHERE date_trunc('month', day) = date_trunc('month', current_date - interval '1 month')), 0) AS lm_sessions,
+        COALESCE(SUM(session_count), 0) AS life_sessions
       FROM bandwidth_daily_aggregates
       WHERE client_id = ${id}`;
+
+    const [liveSess] = await tx<{ rxBps: string | null; txBps: string | null }[]>`
+      SELECT rx_bps::text AS "rxBps", tx_bps::text AS "txBps"
+      FROM open_sessions WHERE client_id = ${id} ORDER BY last_seen_at DESC LIMIT 1`;
 
     const clientNotes = await tx<{
       id: string;
@@ -479,6 +489,11 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         lastMonthDownloadBytes: Number(usageRow?.lm_down ?? 0),
         lifetimeUploadBytes: Number(usageRow?.life_up ?? 0),
         lifetimeDownloadBytes: Number(usageRow?.life_down ?? 0),
+        thisMonthSessions: Number(usageRow?.tm_sessions ?? 0),
+        lastMonthSessions: Number(usageRow?.lm_sessions ?? 0),
+        lifetimeSessions: Number(usageRow?.life_sessions ?? 0),
+        liveRxBps: liveSess?.rxBps != null ? Number(liveSess.rxBps) : null,
+        liveTxBps: liveSess?.txBps != null ? Number(liveSess.txBps) : null,
       },
       clientNotes,
       billPaisa: Number(curInv?.due_paisa ?? 0),

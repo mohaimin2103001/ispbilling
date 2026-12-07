@@ -66,6 +66,11 @@ interface ProfileResponse {
     lastMonthDownloadBytes: number;
     lifetimeUploadBytes: number;
     lifetimeDownloadBytes: number;
+    thisMonthSessions?: number;
+    lastMonthSessions?: number;
+    lifetimeSessions?: number;
+    liveRxBps?: number | null;
+    liveTxBps?: number | null;
   };
   clientNotes: NoteItem[];
   activities?: ActivityItem[];
@@ -394,27 +399,36 @@ export default function ClientProfilePage() {
             {/* Bandwidth Usage */}
             <div className="card">
               <h3>{t(lang, "bandwidthUsageTitle")}</h3>
-              {totalUsage === 0 ? (
+              {totalUsage === 0 && (data.usage.lifetimeSessions ?? 0) === 0 && data.usage.liveRxBps == null && data.usage.liveTxBps == null ? (
                 <p style={{ color: "var(--muted)", marginTop: 10 }}>{t(lang, "noLiveDataMsg")}</p>
               ) : (
                 <>
                   <div style={{ display: "grid", gap: 6, marginTop: 10, fontSize: 13.5 }}>
-                    <div><strong>{t(lang, "thisMonthLabel")}:</strong> ↑ {fmtBytes(data.usage.thisMonthUploadBytes)} · ↓ {fmtBytes(data.usage.thisMonthDownloadBytes)}</div>
-                    <div><strong>{t(lang, "lastMonthLabel")}:</strong> ↑ {fmtBytes(data.usage.lastMonthUploadBytes)} · ↓ {fmtBytes(data.usage.lastMonthDownloadBytes)}</div>
-                    <div><strong>{t(lang, "lifetimeLabel")}:</strong> ↑ {fmtBytes(data.usage.lifetimeUploadBytes)} · ↓ {fmtBytes(data.usage.lifetimeDownloadBytes)}</div>
-                  </div>
-                  <div className="bars" style={{ marginTop: 12, height: 80 }}>
-                    {[
-                      { lbl: t(lang, "thisMonthLabel"), v: data.usage.thisMonthBytes },
-                      { lbl: t(lang, "lastMonthLabel"), v: data.usage.lastMonthBytes },
-                      { lbl: t(lang, "lifetimeLabel"), v: data.usage.lifetimeBytes },
-                    ].map((b) => (
-                      <div key={b.lbl} style={{ flex: 1 }}>
-                        <div className="bar" style={{ height: `${Math.max(8, (b.v / totalUsage) * 70)}px` }} />
-                        <div className="bar-label">{b.lbl}</div>
+                    {(data.usage.liveRxBps != null || data.usage.liveTxBps != null) && (
+                      <div>
+                        <strong>{t(lang, "bwLiveTrafficTitle")}:</strong>{" "}
+                        Download {data.usage.liveRxBps != null ? `${formatNum(Math.round(data.usage.liveRxBps / 1000), lang)} Kbps` : "—"} ·{" "}
+                        Upload {data.usage.liveTxBps != null ? `${formatNum(Math.round(data.usage.liveTxBps / 1000), lang)} Kbps` : "—"}
                       </div>
-                    ))}
+                    )}
+                    <div><strong>{t(lang, "thisMonthLabel")}:</strong> Upload {fmtBytes(data.usage.thisMonthUploadBytes)} · Download {fmtBytes(data.usage.thisMonthDownloadBytes)}</div>
+                    <div><strong>{t(lang, "lastMonthLabel")}:</strong> Upload {fmtBytes(data.usage.lastMonthUploadBytes)} · Download {fmtBytes(data.usage.lastMonthDownloadBytes)}</div>
+                    <div><strong>{t(lang, "lifetimeLabel")}:</strong> Upload {fmtBytes(data.usage.lifetimeUploadBytes)} · Download {fmtBytes(data.usage.lifetimeDownloadBytes)}</div>
                   </div>
+                  {totalUsage > 0 && (
+                    <div className="bars" style={{ marginTop: 12, height: 80 }}>
+                      {[
+                        { lbl: t(lang, "thisMonthLabel"), v: data.usage.thisMonthBytes },
+                        { lbl: t(lang, "lastMonthLabel"), v: data.usage.lastMonthBytes },
+                        { lbl: t(lang, "lifetimeLabel"), v: data.usage.lifetimeBytes },
+                      ].map((b) => (
+                        <div key={b.lbl} style={{ flex: 1 }}>
+                          <div className="bar" style={{ height: `${Math.max(8, (b.v / totalUsage) * 70)}px` }} />
+                          <div className="bar-label">{b.lbl}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </>
               )}
             </div>

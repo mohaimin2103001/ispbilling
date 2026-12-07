@@ -83,6 +83,27 @@ interface OpenSessionRow {
   last_seen_at: Date;
   upload_bytes: string;
   download_bytes: string;
+  synced_upload_bytes?: string;
+  synced_download_bytes?: string;
+}
+
+async function flushClientDailyBandwidth(
+  tx: Tx,
+  tenantId: string,
+  clientId: string,
+  day: string,
+  deltaUploadBytes: number,
+  deltaDownloadBytes: number,
+  sessionIncrement: number,
+) {
+  if (deltaUploadBytes <= 0 && deltaDownloadBytes <= 0 && sessionIncrement <= 0) return;
+  await tx`
+    INSERT INTO bandwidth_daily_aggregates (tenant_id, client_id, day, upload_bytes, download_bytes, session_count)
+    VALUES (${tenantId}, ${clientId}, ${day}::date, ${Math.max(0, deltaUploadBytes)}, ${Math.max(0, deltaDownloadBytes)}, ${Math.max(0, sessionIncrement)})
+    ON CONFLICT (client_id, day) DO UPDATE SET
+      upload_bytes = bandwidth_daily_aggregates.upload_bytes + EXCLUDED.upload_bytes,
+      download_bytes = bandwidth_daily_aggregates.download_bytes + EXCLUDED.download_bytes,
+      session_count = bandwidth_daily_aggregates.session_count + EXCLUDED.session_count`;
 }
 
 async function closeOpenSession(
@@ -106,14 +127,9 @@ async function closeOpenSession(
     )`;
 
   if (row.client_id) {
-    const day = dhakaToday(now);
-    await tx`
-      INSERT INTO bandwidth_daily_aggregates (tenant_id, client_id, day, upload_bytes, download_bytes, session_count)
-      VALUES (${tenantId}, ${row.client_id}, ${day}::date, ${row.upload_bytes}::bigint, ${row.download_bytes}::bigint, 1)
-      ON CONFLICT (client_id, day) DO UPDATE SET
-        upload_bytes = bandwidth_daily_aggregates.upload_bytes + EXCLUDED.upload_bytes,
-        download_bytes = bandwidth_daily_aggregates.download_bytes + EXCLUDED.download_bytes,
-        session_count = bandwidth_daily_aggregates.session_count + 1`;
+    const remUp = Math.max(0, Number(row.upload_bytes) - Number(row.synced_upload_bytes ?? 0));
+    const remDown = Math.max(0, Number(row.download_bytes) - Number(row.synced_download_bytes ?? 0));
+    await flushClientDailyBandwidth(tx, tenantId, row.client_id, dhakaToday(now), remUp, remDown, 0);
 
     const [remaining] = await tx<{ cnt: string }[]>`
       SELECT COUNT(*) AS cnt FROM open_sessions
@@ -225,7 +241,8 @@ export async function pollRouterActiveSessions(
 
   const existingRows = await tx<OpenSessionRow[]>`
     SELECT id::text, router_id, client_id, pppoe_username, host(assigned_ip) AS assigned_ip, mac_address,
-           router_session_id, started_at, last_seen_at, upload_bytes::text, download_bytes::text
+           router_session_id, started_at, last_seen_at, upload_bytes::text, download_bytes::text,
+           synced_upload_bytes::text, synced_download_bytes::text
     FROM open_sessions
     WHERE tenant_id = ${tenantId} AND router_id = ${routerId}`;
   const existingByKey = new Map(
@@ -235,6 +252,7 @@ export async function pollRouterActiveSessions(
   const seenKeys = new Set<string>();
   let opened = 0;
   let closed = 0;
+  const today = dhakaToday(now);
 
   for (const a of actives) {
     const uname = (a["name"] ?? "").trim();
@@ -246,36 +264,58 @@ export async function pollRouterActiveSessions(
     const cl = clientByName.get(uname.toLowerCase());
     const mac = a["caller-id"] ?? null;
     const routerSessionId = a[".id"] ?? null;
-    const upBytes = parseExactBytes(a, ["bytes-in", "rx-byte", "upload-bytes"]);
-    const downBytes = parseExactBytes(a, ["bytes-out", "tx-byte", "download-bytes"]);
+    const upBytesStr = parseExactBytes(a, ["bytes-in", "rx-byte", "upload-bytes"]);
+    const downBytesStr = parseExactBytes(a, ["bytes-out", "tx-byte", "download-bytes"]);
+    const upNum = Number(upBytesStr);
+    const downNum = Number(downBytesStr);
 
     const prev = existingByKey.get(key);
     if (prev) {
+      const prevSyncedUp = Number(prev.synced_upload_bytes ?? 0);
+      const prevSyncedDown = Number(prev.synced_download_bytes ?? 0);
+      const deltaUp = Math.max(0, upNum - prevSyncedUp);
+      const deltaDown = Math.max(0, downNum - prevSyncedDown);
+      const elapsedSec = (now.getTime() - new Date(prev.last_seen_at).getTime()) / 1000;
+      const txBps = elapsedSec >= 1 ? Math.round((deltaUp * 8) / elapsedSec) : null;
+      const rxBps = elapsedSec >= 1 ? Math.round((deltaDown * 8) / elapsedSec) : null;
+
       await tx`
         UPDATE open_sessions
         SET last_seen_at = ${now},
             client_id = COALESCE(${cl?.id ?? null}, client_id),
             mac_address = COALESCE(${mac}, mac_address),
             router_session_id = COALESCE(${routerSessionId}, router_session_id),
-            upload_bytes = GREATEST(upload_bytes, ${upBytes}::bigint),
-            download_bytes = GREATEST(download_bytes, ${downBytes}::bigint)
+            upload_bytes = GREATEST(upload_bytes, ${upBytesStr}::bigint),
+            download_bytes = GREATEST(download_bytes, ${downBytesStr}::bigint),
+            synced_upload_bytes = GREATEST(synced_upload_bytes, ${upNum}),
+            synced_download_bytes = GREATEST(synced_download_bytes, ${downNum}),
+            rx_bps = COALESCE(${rxBps}, rx_bps),
+            tx_bps = COALESCE(${txBps}, tx_bps)
         WHERE id = ${prev.id}`;
+      if (cl?.id) {
+        await flushClientDailyBandwidth(tx, tenantId, cl.id, today, deltaUp, deltaDown, 0);
+      }
     } else {
       const uptimeMs = parseRouterOsUptimeMs(a["uptime"]);
       const startedAt = new Date(now.getTime() - uptimeMs);
       await tx`
         INSERT INTO open_sessions (
           tenant_id, router_id, client_id, pppoe_username, assigned_ip, mac_address,
-          router_session_id, started_at, last_seen_at, upload_bytes, download_bytes
+          router_session_id, started_at, last_seen_at, upload_bytes, download_bytes,
+          synced_upload_bytes, synced_download_bytes
         )
         VALUES (
           ${tenantId}, ${routerId}, ${cl?.id ?? null}, ${uname}, ${ip}::inet, ${mac},
-          ${routerSessionId}, ${startedAt}, ${now}, ${upBytes}::bigint, ${downBytes}::bigint
+          ${routerSessionId}, ${startedAt}, ${now}, ${upBytesStr}::bigint, ${downBytesStr}::bigint,
+          ${upBytesStr}::bigint, ${downBytesStr}::bigint
         )
         ON CONFLICT (router_id, pppoe_username, assigned_ip) DO UPDATE SET
           last_seen_at = EXCLUDED.last_seen_at,
           upload_bytes = GREATEST(open_sessions.upload_bytes, EXCLUDED.upload_bytes),
           download_bytes = GREATEST(open_sessions.download_bytes, EXCLUDED.download_bytes)`;
+      if (cl?.id) {
+        await flushClientDailyBandwidth(tx, tenantId, cl.id, today, upNum, downNum, 1);
+      }
       opened++;
     }
 

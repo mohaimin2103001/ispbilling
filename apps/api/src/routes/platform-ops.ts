@@ -413,31 +413,175 @@ platformOps.post(
 );
 
 platformOps.get("/bandwidth/monthly", requirePermission("bandwidth.view"), async (c) => {
-  const month = c.req.query("month") ?? dhakaToday().slice(0, 7);
-  const days = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT to_char(day, 'YYYY-MM-DD') AS day,
-           SUM(upload_bytes)::bigint AS "uploadBytes",
-           SUM(download_bytes)::bigint AS "downloadBytes"
-    FROM bandwidth_daily_aggregates
-    WHERE to_char(day, 'YYYY-MM') = ${month}
-    GROUP BY day ORDER BY day`);
-  const clients = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT cl.id, cl.code, cl.name, cl.pppoe_username AS "pppoeUsername", pk.name AS "packageName",
-           COALESCE(SUM(b.upload_bytes), 0)::bigint AS "uploadBytes",
-           COALESCE(SUM(b.download_bytes), 0)::bigint AS "downloadBytes",
-           COALESCE(SUM(b.session_count), 0)::int AS sessions,
-           cl.last_logout_at AS "lastLoggedOutAt"
-    FROM clients cl
-    JOIN packages pk ON pk.id = cl.package_id
-    LEFT JOIN bandwidth_daily_aggregates b ON b.client_id = cl.id AND to_char(b.day, 'YYYY-MM') = ${month}
-    WHERE cl.deleted_at IS NULL
-    GROUP BY cl.id, cl.code, cl.name, cl.pppoe_username, pk.name, cl.last_logout_at
-    ORDER BY "downloadBytes" DESC LIMIT 100`);
-  return c.json({
-    month,
-    days: days.map((d: any) => ({ day: d.day, uploadBytes: Number(d.uploadBytes), downloadBytes: Number(d.downloadBytes) })),
-    clients: clients.map((cl: any) => ({ ...cl, uploadBytes: Number(cl.uploadBytes), downloadBytes: Number(cl.downloadBytes) })),
+  const currentMonth = dhakaToday().slice(0, 7);
+  const month = /^\d{4}-\d{2}$/.test(c.req.query("month") ?? "") ? c.req.query("month")! : currentMonth;
+  const q = (c.req.query("q") ?? "").trim();
+  const sort = c.req.query("sort") === "asc" ? "asc" : "desc";
+  const like = q ? `%${q}%` : null;
+
+  const result = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
+    const monthRows = await tx<{ m: string }[]>`
+      SELECT DISTINCT to_char(day, 'YYYY-MM') AS m
+      FROM bandwidth_daily_aggregates
+      ORDER BY m DESC`;
+    const availableMonths = [...new Set([currentMonth, ...monthRows.map((r) => r.m)])].sort().reverse();
+
+    const days = await tx<{ day: string; uploadBytes: string; downloadBytes: string }[]>`
+      SELECT to_char(day, 'YYYY-MM-DD') AS day,
+             SUM(upload_bytes)::bigint AS "uploadBytes",
+             SUM(download_bytes)::bigint AS "downloadBytes"
+      FROM bandwidth_daily_aggregates
+      WHERE to_char(day, 'YYYY-MM') = ${month}
+      GROUP BY day ORDER BY day ASC`;
+
+    const clients = await tx<{
+      id: string;
+      code: string;
+      name: string;
+      pppoeUsername: string;
+      packageName: string;
+      uploadBytes: string;
+      downloadBytes: string;
+      sessions: number;
+      hasMonthData: boolean;
+      hasLiveSession: boolean;
+      lastLoggedOutAt: string | null;
+      lifetimeUploadBytes: string;
+      lifetimeDownloadBytes: string;
+    }[]>`
+      SELECT cl.id, cl.code, cl.name, cl.pppoe_username AS "pppoeUsername", pk.name AS "packageName",
+             COALESCE(SUM(b.upload_bytes) FILTER (WHERE to_char(b.day, 'YYYY-MM') = ${month}), 0)::bigint AS "uploadBytes",
+             COALESCE(SUM(b.download_bytes) FILTER (WHERE to_char(b.day, 'YYYY-MM') = ${month}), 0)::bigint AS "downloadBytes",
+             COALESCE(SUM(b.session_count) FILTER (WHERE to_char(b.day, 'YYYY-MM') = ${month}), 0)::int AS sessions,
+             (COUNT(b.day) FILTER (WHERE to_char(b.day, 'YYYY-MM') = ${month}) > 0) AS "hasMonthData",
+             EXISTS (SELECT 1 FROM open_sessions os WHERE os.client_id = cl.id) AS "hasLiveSession",
+             (
+               SELECT MAX(s.ended_at)
+               FROM ip_sessions s
+               WHERE s.client_id = cl.id AND s.ended_at IS NOT NULL
+                 AND to_char(s.ended_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = ${month}
+             ) AS "lastLoggedOutAt",
+             COALESCE(SUM(b.upload_bytes), 0)::bigint AS "lifetimeUploadBytes",
+             COALESCE(SUM(b.download_bytes), 0)::bigint AS "lifetimeDownloadBytes"
+      FROM clients cl
+      JOIN packages pk ON pk.id = cl.package_id
+      LEFT JOIN bandwidth_daily_aggregates b ON b.client_id = cl.id
+      WHERE cl.deleted_at IS NULL
+      GROUP BY cl.id, cl.code, cl.name, cl.pppoe_username, pk.name`;
+
+    const formattedDays = days.map((d) => {
+      const up = Number(d.uploadBytes);
+      const down = Number(d.downloadBytes);
+      return { day: d.day, uploadBytes: up, downloadBytes: down, totalBytes: up + down };
+    });
+
+    const allClients = clients.map((cl) => {
+      const up = Number(cl.uploadBytes);
+      const down = Number(cl.downloadBytes);
+      const lifeUp = Number(cl.lifetimeUploadBytes);
+      const lifeDown = Number(cl.lifetimeDownloadBytes);
+      return {
+        id: cl.id,
+        code: cl.code,
+        name: cl.name,
+        pppoeUsername: cl.pppoeUsername,
+        packageName: cl.packageName,
+        uploadBytes: up,
+        downloadBytes: down,
+        totalBytes: up + down,
+        sessions: Number(cl.sessions),
+        hasMonthData: Boolean(cl.hasMonthData) || Number(cl.sessions) > 0,
+        hasLiveSession: Boolean(cl.hasLiveSession),
+        lastLoggedOutAt: cl.lastLoggedOutAt,
+        lifetimeUploadBytes: lifeUp,
+        lifetimeDownloadBytes: lifeDown,
+        lifetimeBytes: lifeUp + lifeDown,
+      };
+    });
+
+    const totalUploadBytes = formattedDays.reduce((s, d) => s + d.uploadBytes, 0);
+    const totalDownloadBytes = formattedDays.reduce((s, d) => s + d.downloadBytes, 0);
+    const totalUsageBytes = totalUploadBytes + totalDownloadBytes;
+    const activeClients = allClients.filter((c) => c.sessions > 0 || c.totalBytes > 0);
+    const ranked = [...activeClients].sort((a, b) => b.totalBytes - a.totalBytes);
+    const topUsers = ranked.slice(0, 10).map((u, idx) => ({
+      rank: idx + 1,
+      id: u.id,
+      code: u.code,
+      name: u.name,
+      pppoeUsername: u.pppoeUsername,
+      packageName: u.packageName,
+      totalBytes: u.totalBytes,
+      sharePercent: totalUsageBytes > 0 ? Math.round((u.totalBytes / totalUsageBytes) * 1000) / 10 : 0,
+    }));
+
+    const filteredClients = (like
+      ? allClients.filter((x) => x.name.toLowerCase().includes(q.toLowerCase()) || x.pppoeUsername.toLowerCase().includes(q.toLowerCase()) || x.code.toLowerCase().includes(q.toLowerCase()))
+      : allClients
+    ).sort((a, b) => (sort === "asc" ? a.totalBytes - b.totalBytes : b.totalBytes - a.totalBytes));
+
+    return {
+      month,
+      availableMonths,
+      summary: {
+        totalUploadBytes,
+        totalDownloadBytes,
+        totalUsageBytes,
+        activeUsers: activeClients.length,
+        topUser: topUsers[0] ?? null,
+      },
+      days: formattedDays,
+      topUsers,
+      clients: filteredClients,
+    };
   });
+  return c.json(result);
+});
+
+platformOps.get("/bandwidth/client/:clientId/live", requirePermission("bandwidth.view"), async (c) => {
+  const clientId = c.req.param("clientId");
+  const out = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
+    const [cl] = await tx<{ id: string; name: string; pppoeUsername: string }[]>`
+      SELECT id, name, pppoe_username AS "pppoeUsername" FROM clients WHERE id = ${clientId} AND deleted_at IS NULL`;
+    if (!cl) throw new HTTPException(404, { message: "client not found" });
+
+    const sessions = await tx<{
+      routerId: string;
+      routerName: string | null;
+      assignedIp: string;
+      startedAt: string;
+      lastSeenAt: string;
+      uploadBytes: string;
+      downloadBytes: string;
+      rxBps: string | null;
+      txBps: string | null;
+    }[]>`
+      SELECT os.router_id AS "routerId", r.name AS "routerName", host(os.assigned_ip) AS "assignedIp",
+             os.started_at AS "startedAt", os.last_seen_at AS "lastSeenAt",
+             os.upload_bytes::text AS "uploadBytes", os.download_bytes::text AS "downloadBytes",
+             os.rx_bps::text AS "rxBps", os.tx_bps::text AS "txBps"
+      FROM open_sessions os
+      LEFT JOIN routers r ON r.id = os.router_id
+      WHERE os.client_id = ${clientId} AND r.poll_reachable IS DISTINCT FROM FALSE`;
+
+    const hasLiveRate = sessions.some((s) => s.rxBps !== null || s.txBps !== null || Number(s.downloadBytes) > 0 || Number(s.uploadBytes) > 0);
+    return {
+      client: cl,
+      hasLiveData: sessions.length > 0 && hasLiveRate,
+      sessions: sessions.map((s) => ({
+        routerId: s.routerId,
+        routerName: s.routerName,
+        assignedIp: s.assignedIp,
+        startedAt: s.startedAt,
+        lastSeenAt: s.lastSeenAt,
+        uploadBytes: Number(s.uploadBytes),
+        downloadBytes: Number(s.downloadBytes),
+        rxBps: s.rxBps !== null ? Number(s.rxBps) : null,
+        txBps: s.txBps !== null ? Number(s.txBps) : null,
+      })),
+    };
+  });
+  return c.json(out);
 });
 
 /* ───────── 6. Customer App & Portal Settings ───────── */
