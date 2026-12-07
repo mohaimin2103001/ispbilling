@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
 import { t } from "../../../lib/i18n";
@@ -12,8 +12,23 @@ export default function NewClientPage() {
   const { lang } = useAppShell();
   const router = useRouter();
   const { data } = useApi<{ items: Pkg[] }>("/v1/merchant/packages");
+  const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
+  const [zones, setZones] = useState<{ id: string; popId: string; name: string }[]>([]);
+  const [areas, setAreas] = useState<{ id: string; popId: string; zoneId: string | null; name: string }[]>([]);
+  const [popId, setPopId] = useState("");
+  const [zoneId, setZoneId] = useState("");
+  const [areaId, setAreaId] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy/options")
+      .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); })
+      .catch(() => {});
+  }, []);
+
+  const filteredZones = popId ? zones.filter((z) => z.popId === popId) : [];
+  const filteredAreas = zoneId ? areas.filter((a) => a.zoneId === zoneId) : [];
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -24,9 +39,16 @@ export default function NewClientPage() {
       await api("/v1/merchant/clients", {
         method: "POST",
         json: {
-          name: f.get("name"), phone: f.get("phone"), address: f.get("address") || undefined,
-          pppoeUsername: f.get("pppoeUsername"), pppoePassword: f.get("pppoePassword"),
-          packageId: f.get("packageId"), billDay: Number(f.get("billDay")),
+          name: f.get("name"),
+          phone: f.get("phone"),
+          address: f.get("address") || undefined,
+          pppoeUsername: f.get("pppoeUsername"),
+          pppoePassword: f.get("pppoePassword"),
+          packageId: f.get("packageId"),
+          billDay: Number(f.get("billDay")),
+          popId: popId || undefined,
+          zoneId: zoneId || undefined,
+          areaId: areaId || undefined,
         },
       });
       router.replace("/clients/");
@@ -42,6 +64,24 @@ export default function NewClientPage() {
       <form className="card form" onSubmit={submit}>
         <label>{t(lang, "fullName")}<input name="name" required /></label>
         <label>{t(lang, "phone")}<input name="phone" inputMode="tel" placeholder="017XXXXXXXX" required /></label>
+        <label>{t(lang, "popLabel")}
+          <select value={popId} onChange={(e) => { setPopId(e.target.value); setZoneId(""); setAreaId(""); }}>
+            <option value="">—</option>
+            {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+        <label>{t(lang, "zoneLabel")}
+          <select value={zoneId} disabled={!popId} onChange={(e) => { setZoneId(e.target.value); setAreaId(""); }}>
+            <option value="">—</option>
+            {filteredZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+          </select>
+        </label>
+        <label>{t(lang, "areaLabel")}
+          <select value={areaId} disabled={!zoneId} onChange={(e) => setAreaId(e.target.value)}>
+            <option value="">—</option>
+            {filteredAreas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+        </label>
         <label>{t(lang, "addressLabel")}<input name="address" /></label>
         <label>{t(lang, "pppoeUsername")}<input name="pppoeUsername" required pattern="[A-Za-z0-9._-]{3,64}" /></label>
         <label>{t(lang, "pppoePassword")}<input name="pppoePassword" type="password" minLength={6} required autoComplete="new-password" /></label>

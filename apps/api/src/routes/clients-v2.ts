@@ -1,6 +1,14 @@
 import { isResellerRole } from "@isp/authz";
 import { encrypt } from "@isp/crypto";
-import { appendActivity, collectPaymentV2, createProRataFirstInvoice, enqueue, pushClientSecretLive, tenantTx } from "@isp/db";
+import {
+  appendActivity,
+  collectPaymentV2,
+  createProRataFirstInvoice,
+  enqueue,
+  pushClientSecretLive,
+  resolveHierarchyPath,
+  tenantTx,
+} from "@isp/db";
 import { computeFixedDateRenewal, dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -128,6 +136,14 @@ clientsV2.post(
       const nidLast4 = b.nidNumber ? b.nidNumber.slice(-4) : null;
       const nidDocEnc = b.nidDocBase64 ? encrypt(b.nidDocBase64, dek) : null;
 
+      const resolved = await resolveHierarchyPath(tx, user.tenantId, {
+        popId: b.popId ?? null,
+        zoneId: b.zoneId ?? null,
+        areaId: b.areaId ?? null,
+      }).catch((e: Error) => {
+        throw new HTTPException(400, { message: e.message });
+      });
+
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
           tenant_id, branch_id, reseller_id, router_id, pop_id, zone_id, area_id, sub_area,
@@ -137,8 +153,8 @@ clientsV2.post(
           nid_enc, nid_last4, photo_data_url, nid_doc_enc, onu_vendor, onu_mac, fiber_meters_used, notes
         )
         VALUES (
-          ${user.tenantId}, ${branchId}, ${resellerId}, ${b.routerId ?? null}, ${b.popId ?? null},
-          ${b.zoneId ?? null}, ${b.areaId ?? null}, ${b.subArea ?? null},
+          ${user.tenantId}, ${resolved.branchId ?? branchId}, ${resellerId}, ${b.routerId ?? null}, ${resolved.popId},
+          ${resolved.zoneId}, ${resolved.areaId}, ${b.subArea ?? null},
           ${code}, ${b.name}, ${b.phone}, ${b.altPhone ?? null}, ${b.email ?? null}, ${b.address ?? null},
           ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate},
           ${b.clientType}, 'fixed_date', 'full',
@@ -314,8 +330,11 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const [cl] = await tx<Record<string, unknown>[]>`
       SELECT c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "pppoeUsername",
-             c.branch_id AS "branchId", c.pop_id AS "popId", c.zone_id AS "zoneId",
-             c.area_id AS "areaId", c.splitter_box_id AS "splitterBoxId",
+             c.branch_id AS "branchId", br.name AS "branchName",
+             c.pop_id AS "popId", pop.name AS "popName",
+             c.zone_id AS "zoneId", z.name AS "zoneName",
+             c.area_id AS "areaId", a.name AS "areaName",
+             c.splitter_box_id AS "splitterBoxId",
              c.status, c.client_type AS "clientType", c.billing_system AS "billingSystem",
              c.creation_mode AS "creationMode", c.bill_day AS "billDay",
              c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
@@ -336,6 +355,10 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
              p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps"
       FROM clients c
       JOIN packages p ON p.id = c.package_id
+      LEFT JOIN branches br ON br.id = c.branch_id
+      LEFT JOIN pops pop ON pop.id = c.pop_id
+      LEFT JOIN zones z ON z.id = c.zone_id
+      LEFT JOIN areas a ON a.id = c.area_id
       LEFT JOIN routers r ON r.id = c.router_id
       WHERE c.id = ${id} AND c.deleted_at IS NULL
         AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
@@ -957,6 +980,9 @@ clientsV2.post(
       address: z.string().max(300).optional(),
       billDay: z.number().int().min(1).max(31).optional(),
       expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      popId: z.string().uuid().optional(),
+      zoneId: z.string().uuid().optional(),
+      areaId: z.string().uuid().optional(),
     })).min(1).max(2000),
   })),
   async (c) => {
@@ -981,6 +1007,20 @@ clientsV2.post(
             continue;
           }
         }
+        const hasHierarchy = Boolean(r.popId || r.zoneId || r.areaId);
+        let hPath: { branchId: string | null; popId: string | null; zoneId: string | null; areaId: string | null } | null = null;
+        if (hasHierarchy) {
+          try {
+            hPath = await resolveHierarchyPath(tx, user.tenantId, {
+              popId: r.popId ?? null,
+              zoneId: r.zoneId ?? null,
+              areaId: r.areaId ?? null,
+            });
+          } catch {
+            unmatched.push({ pppoeUsername: r.pppoeUsername, reason: "invalid_hierarchy_path" });
+            continue;
+          }
+        }
         const isMac = r.connectionType ? r.connectionType === "mac" : null;
         await tx`
           UPDATE clients
@@ -991,6 +1031,10 @@ clientsV2.post(
               expires_on = COALESCE(${r.expireDate ?? null}::date, expires_on),
               package_id = COALESCE(${r.packageId ?? null}::uuid, package_id),
               is_mac_user = COALESCE(${isMac}, is_mac_user),
+              branch_id = CASE WHEN ${hasHierarchy}::boolean THEN COALESCE(${hPath?.branchId ?? null}::uuid, branch_id) ELSE branch_id END,
+              pop_id = CASE WHEN ${hasHierarchy}::boolean THEN ${hPath?.popId ?? null}::uuid ELSE pop_id END,
+              zone_id = CASE WHEN ${hasHierarchy}::boolean THEN ${hPath?.zoneId ?? null}::uuid ELSE zone_id END,
+              area_id = CASE WHEN ${hasHierarchy}::boolean THEN ${hPath?.areaId ?? null}::uuid ELSE area_id END,
               version = version + 1
           WHERE id = ${cl.id}`;
         if (r.pppoePassword) {
@@ -1024,6 +1068,7 @@ const BulkActionEnum = z.enum([
   "package_change",
   "zone_transfer",
   "pop_transfer",
+  "area_transfer",
   "box_assign",
   "reseller_assign",
   "line_enable",
@@ -1081,6 +1126,7 @@ clientsV2.post(
     packageId: z.string().uuid().optional(),
     zoneId: z.string().uuid().optional(),
     popId: z.string().uuid().optional(),
+    areaId: z.string().uuid().optional(),
     boxId: z.string().uuid().optional(),
     resellerId: z.string().uuid().nullable().optional(),
     templateCode: z.string().optional(),
@@ -1140,9 +1186,26 @@ clientsV2.post(
           } else if (b.action === "package_change" && b.packageId) {
             await tx`UPDATE clients SET package_id = ${b.packageId}, version = version + 1 WHERE id = ${cid}`;
           } else if (b.action === "zone_transfer" && b.zoneId) {
-            await tx`UPDATE clients SET zone_id = ${b.zoneId}, version = version + 1 WHERE id = ${cid}`;
+            const h = await resolveHierarchyPath(tx, user.tenantId, { zoneId: b.zoneId });
+            await tx`
+              UPDATE clients
+              SET zone_id = ${h.zoneId}, pop_id = ${h.popId}, branch_id = COALESCE(${h.branchId}, branch_id),
+                  area_id = NULL, version = version + 1
+              WHERE id = ${cid}`;
           } else if (b.action === "pop_transfer" && b.popId) {
-            await tx`UPDATE clients SET pop_id = ${b.popId}, version = version + 1 WHERE id = ${cid}`;
+            const h = await resolveHierarchyPath(tx, user.tenantId, { popId: b.popId });
+            await tx`
+              UPDATE clients
+              SET pop_id = ${h.popId}, branch_id = COALESCE(${h.branchId}, branch_id),
+                  zone_id = NULL, area_id = NULL, version = version + 1
+              WHERE id = ${cid}`;
+          } else if (b.action === "area_transfer" && b.areaId) {
+            const h = await resolveHierarchyPath(tx, user.tenantId, { areaId: b.areaId });
+            await tx`
+              UPDATE clients
+              SET area_id = ${h.areaId}, zone_id = ${h.zoneId}, pop_id = ${h.popId},
+                  branch_id = COALESCE(${h.branchId}, branch_id), version = version + 1
+              WHERE id = ${cid}`;
           } else if (b.action === "box_assign" && b.boxId) {
             await tx`UPDATE clients SET splitter_box_id = ${b.boxId}, version = version + 1 WHERE id = ${cid}`;
           } else if (b.action === "reseller_assign") {
@@ -1215,27 +1278,43 @@ clientsV2.post(
   requirePermission("clients.edit"),
   zValidator("json", z.object({
     resellerId: z.string().uuid().nullable().optional(),
+    popId: z.string().uuid().nullable().optional(),
     zoneId: z.string().uuid().nullable().optional(),
+    areaId: z.string().uuid().nullable().optional(),
     reason: z.string().max(250).optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
     const b = c.req.valid("json");
-    if (b.resellerId === undefined && b.zoneId === undefined) {
-      throw new HTTPException(400, { message: "resellerId or zoneId is required" });
+    if (b.resellerId === undefined && b.popId === undefined && b.zoneId === undefined && b.areaId === undefined) {
+      throw new HTTPException(400, { message: "resellerId, popId, zoneId, or areaId is required" });
     }
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [prev] = await tx<{ reseller_id: string | null; zone_id: string | null }[]>`
-        SELECT reseller_id, zone_id FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      const [prev] = await tx<{ reseller_id: string | null; pop_id: string | null; zone_id: string | null; area_id: string | null; branch_id: string | null }[]>`
+        SELECT reseller_id, pop_id, zone_id, area_id, branch_id FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
       if (!prev) throw new HTTPException(404, { message: "client not found" });
 
       const nextReseller = b.resellerId !== undefined ? b.resellerId : prev.reseller_id;
-      const nextZone = b.zoneId !== undefined ? b.zoneId : prev.zone_id;
+      const hierarchyTouched = b.popId !== undefined || b.zoneId !== undefined || b.areaId !== undefined;
+      const resolved = hierarchyTouched
+        ? await resolveHierarchyPath(tx, user.tenantId, {
+            popId: b.popId ?? null,
+            zoneId: b.zoneId ?? null,
+            areaId: b.areaId ?? null,
+          }).catch((e: Error) => {
+            throw new HTTPException(400, { message: e.message });
+          })
+        : { branchId: prev.branch_id, popId: prev.pop_id, zoneId: prev.zone_id, areaId: prev.area_id };
 
       await tx`
         UPDATE clients
-        SET reseller_id = ${nextReseller}, zone_id = ${nextZone}, version = version + 1
+        SET reseller_id = ${nextReseller},
+            branch_id = COALESCE(${resolved.branchId}, branch_id),
+            pop_id = ${resolved.popId},
+            zone_id = ${resolved.zoneId},
+            area_id = ${resolved.areaId},
+            version = version + 1
         WHERE id = ${id}`;
 
       await appendActivity(tx, user.tenantId, {
@@ -1246,12 +1325,16 @@ clientsV2.post(
         diff: {
           fromResellerId: prev.reseller_id,
           toResellerId: nextReseller,
+          fromPopId: prev.pop_id,
+          toPopId: resolved.popId,
           fromZoneId: prev.zone_id,
-          toZoneId: nextZone,
+          toZoneId: resolved.zoneId,
+          fromAreaId: prev.area_id,
+          toAreaId: resolved.areaId,
           reason: b.reason ?? null,
         },
       });
-      return { ok: true, resellerId: nextReseller, zoneId: nextZone };
+      return { ok: true, resellerId: nextReseller, popId: resolved.popId, zoneId: resolved.zoneId, areaId: resolved.areaId };
     });
     return c.json(out);
   },
@@ -1328,12 +1411,26 @@ clientsV2.patch(
     address: z.string().max(300).nullable().optional(),
     latitude: z.number().min(-90).max(90).nullable().optional(),
     longitude: z.number().min(-180).max(180).nullable().optional(),
+    popId: z.string().uuid().nullable().optional(),
+    zoneId: z.string().uuid().nullable().optional(),
+    areaId: z.string().uuid().nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const hierarchyTouched = b.popId !== undefined || b.zoneId !== undefined || b.areaId !== undefined;
+      let resolved: { branchId: string | null; popId: string | null; zoneId: string | null; areaId: string | null } | null = null;
+      if (hierarchyTouched) {
+        resolved = await resolveHierarchyPath(tx, user.tenantId, {
+          popId: b.popId ?? null,
+          zoneId: b.zoneId ?? null,
+          areaId: b.areaId ?? null,
+        }).catch((e: Error) => {
+          throw new HTTPException(400, { message: e.message });
+        });
+      }
       await tx`
         UPDATE clients
         SET name = COALESCE(${b.name ?? null}, name),
@@ -1341,6 +1438,10 @@ clientsV2.patch(
             address = COALESCE(${b.address ?? null}, address),
             latitude = COALESCE(${b.latitude ?? null}, latitude),
             longitude = COALESCE(${b.longitude ?? null}, longitude),
+            branch_id = CASE WHEN ${hierarchyTouched}::boolean THEN COALESCE(${resolved?.branchId ?? null}::uuid, branch_id) ELSE branch_id END,
+            pop_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.popId ?? null}::uuid ELSE pop_id END,
+            zone_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.zoneId ?? null}::uuid ELSE zone_id END,
+            area_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.areaId ?? null}::uuid ELSE area_id END,
             version = version + 1
         WHERE id = ${id} AND deleted_at IS NULL`;
       await appendActivity(tx, user.tenantId, {

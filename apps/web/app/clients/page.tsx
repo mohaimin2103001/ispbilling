@@ -20,9 +20,13 @@ interface ClientRow {
   packageId?: string | null;
   packageName?: string | null;
   displaySpeedMbps?: number | null;
+  popId?: string | null;
   popName?: string | null;
   zoneId?: string | null;
   zoneName?: string | null;
+  areaId?: string | null;
+  areaName?: string | null;
+  branchName?: string | null;
   resellerId?: string | null;
   resellerName?: string | null;
   clientType?: "regular" | "free" | "vip";
@@ -83,7 +87,9 @@ export default function ClientsPage() {
     return new URLSearchParams(window.location.search).get("status") ?? "";
   });
   const [rows, setRows] = useState<ClientRow[]>([]);
+  const [popFilter, setPopFilter] = useState("");
   const [zoneFilter, setZoneFilter] = useState("");
+  const [areaFilter, setAreaFilter] = useState("");
   const [pkgFilter, setPkgFilter] = useState("");
   const [resellerFilter, setResellerFilter] = useState("");
   const [page, setPage] = useState(1);
@@ -116,6 +122,9 @@ export default function ClientsPage() {
   const [editClient, setEditClient] = useState<ClientRow | null>(null);
   const [editName, setEditName] = useState("");
   const [editPhone, setEditPhone] = useState("");
+  const [editPopId, setEditPopId] = useState("");
+  const [editZoneId, setEditZoneId] = useState("");
+  const [editAreaId, setEditAreaId] = useState("");
 
   // Less Info modal on Clients page
   const [lessOpen, setLessOpen] = useState(false);
@@ -183,7 +192,9 @@ export default function ClientsPage() {
     const params = new URLSearchParams();
     if (q) params.set("q", q);
     if (status) params.set("status", status);
+    if (popFilter) params.set("popId", popFilter);
     if (zoneFilter) params.set("zoneId", zoneFilter);
+    if (areaFilter) params.set("areaId", areaFilter);
     if (pkgFilter) params.set("packageId", pkgFilter);
     if (resellerFilter) params.set("resellerId", resellerFilter);
     params.set("page", String(page));
@@ -197,7 +208,7 @@ export default function ClientsPage() {
         setErr(null);
       })
       .catch((e: Error) => setErr(e.message === "query_too_short" ? t(lang, "searchMin3Err") : e.message));
-  }, [q, status, zoneFilter, pkgFilter, resellerFilter, page, lang]);
+  }, [q, status, popFilter, zoneFilter, areaFilter, pkgFilter, resellerFilter, page, lang]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -380,8 +391,12 @@ export default function ClientsPage() {
     !dupOwner;
 
   const canCreate = !me || me.role === "merchant" || me.permissions.includes("clients.create");
-  const filteredZones = popId ? zones.filter((z) => z.popId === popId) : zones;
-  const filteredAreas = zoneId ? areas.filter((a) => a.zoneId === zoneId) : popId ? areas.filter((a) => a.popId === popId) : areas;
+  const filteredZones = popId ? zones.filter((z) => z.popId === popId) : [];
+  const filteredAreas = zoneId ? areas.filter((a) => a.zoneId === zoneId) : [];
+  const filterBarZones = popFilter ? zones.filter((z) => z.popId === popFilter) : zones;
+  const filterBarAreas = zoneFilter ? areas.filter((a) => a.zoneId === zoneFilter) : popFilter ? areas.filter((a) => a.popId === popFilter) : areas;
+  const editModalZones = editPopId ? zones.filter((z) => z.popId === editPopId) : [];
+  const editModalAreas = editZoneId ? areas.filter((a) => a.zoneId === editZoneId) : [];
 
   const BULK_ACTIONS = [
     { key: "expire_update", label: t(lang, "bulkExpireUpdate") },
@@ -390,6 +405,7 @@ export default function ClientsPage() {
     { key: "package_change", label: t(lang, "bulkPkgChange") },
     { key: "zone_transfer", label: t(lang, "bulkZoneTransfer") },
     { key: "pop_transfer", label: t(lang, "bulkPopTransfer") },
+    { key: "area_transfer", label: t(lang, "bulkAreaTransfer") },
     { key: "box_assign", label: t(lang, "bulkBoxAssign") },
     { key: "reseller_assign", label: t(lang, "bulkResellerAssign") },
     { key: "line_enable", label: t(lang, "bulkLineEnable") },
@@ -462,6 +478,7 @@ export default function ClientsPage() {
       else if (bulkPreview.action === "package_change") payload.packageId = bulkValue;
       else if (bulkPreview.action === "zone_transfer") payload.zoneId = bulkValue;
       else if (bulkPreview.action === "pop_transfer") payload.popId = bulkValue;
+      else if (bulkPreview.action === "area_transfer") payload.areaId = bulkValue;
       else if (bulkPreview.action === "box_assign") payload.boxId = bulkValue;
       else if (bulkPreview.action === "reseller_assign") payload.resellerId = bulkValue;
       else if (bulkPreview.action === "sms") payload.templateCode = bulkValue || "payment_reminder";
@@ -583,9 +600,17 @@ export default function ClientsPage() {
 
       {filterOpen && (
         <div className="toolbar" style={{ marginBottom: 10 }}>
-          <select value={zoneFilter} onChange={(e) => { setZoneFilter(e.target.value); setPage(1); }}>
+          <select value={popFilter} onChange={(e) => { setPopFilter(e.target.value); setZoneFilter(""); setAreaFilter(""); setPage(1); }}>
+            <option value="">{t(lang, "hierAllPopOpt")}</option>
+            {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <select value={zoneFilter} onChange={(e) => { setZoneFilter(e.target.value); setAreaFilter(""); setPage(1); }}>
             <option value="">{t(lang, "allZoneOpt")}</option>
-            {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+            {filterBarZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+          </select>
+          <select value={areaFilter} onChange={(e) => { setAreaFilter(e.target.value); setPage(1); }}>
+            <option value="">{t(lang, "hierAllAreaOpt")}</option>
+            {filterBarAreas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
           </select>
           <select value={pkgFilter} onChange={(e) => { setPkgFilter(e.target.value); setPage(1); }}>
             <option value="">{t(lang, "allPkgOpt")}</option>
@@ -688,7 +713,10 @@ export default function ClientsPage() {
                           </button>
                         </div>
                       </td>
-                      <td>{c.zoneName ?? "—"}</td>
+                      <td>
+                        <div>{c.zoneName ?? "—"}</div>
+                        {c.areaName && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{c.areaName}</div>}
+                      </td>
                       <td style={{ whiteSpace: "nowrap" }}>
                         <div><strong>{formatMoney(Number(c.billPaisa ?? 0), lang)}</strong></div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>
@@ -725,7 +753,14 @@ export default function ClientsPage() {
                             setRechargeClient(c);
                             setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100));
                           }}>💳</button>
-                          <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => { setEditClient(c); setEditName(c.name); setEditPhone(c.phone); }}>✎</button>
+                          <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => {
+                            setEditClient(c);
+                            setEditName(c.name);
+                            setEditPhone(c.phone);
+                            setEditPopId(c.popId ?? "");
+                            setEditZoneId(c.zoneId ?? "");
+                            setEditAreaId(c.areaId ?? "");
+                          }}>✎</button>
                           <button type="button" className="sc-btn" title={c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")} onClick={() =>
                             runRowPost(`/v1/merchant/clients/${c.id}/${c.status === "blocked" ? "unlock" : "lock"}`, c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn"))
                           }>{c.status === "blocked" ? "🔓" : "🔒"}</button>
@@ -760,7 +795,15 @@ export default function ClientsPage() {
 
                             <div style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)", marginTop: 6 }}>{t(lang, "groupProfile")}</div>
                             <button type="button" className="sc-btn" onClick={() => router.push(`/clients/profile/?id=${c.id}`)}>{t(lang, "viewProfileBtn")}</button>
-                            <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setEditClient(c); setEditName(c.name); setEditPhone(c.phone); }}>{t(lang, "editBtn")}</button>
+                            <button type="button" className="sc-btn" onClick={() => {
+                              setOpenMenuId(null);
+                              setEditClient(c);
+                              setEditName(c.name);
+                              setEditPhone(c.phone);
+                              setEditPopId(c.popId ?? "");
+                              setEditZoneId(c.zoneId ?? "");
+                              setEditAreaId(c.areaId ?? "");
+                            }}>{t(lang, "editBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("password"))}>{t(lang, "pppoePassBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("cycle"))}>{t(lang, "billCycleBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("transfer"))}>{t(lang, "transferTitle")}</button>
@@ -834,6 +877,14 @@ export default function ClientsPage() {
                     <select value={bulkValue} onChange={(e) => setBulkValue(e.target.value)}>
                       <option value="">{t(lang, "selectShort")}</option>
                       {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
+                  </label>
+                )}
+                {bulkPreview.action === "area_transfer" && (
+                  <label>{t(lang, "areaLabel")}
+                    <select value={bulkValue} onChange={(e) => setBulkValue(e.target.value)}>
+                      <option value="">{t(lang, "selectShort")}</option>
+                      {areas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
                     </select>
                   </label>
                 )}
@@ -920,7 +971,16 @@ export default function ClientsPage() {
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
-                await api(`/v1/merchant/clients/${editClient.id}`, { method: "PATCH", json: { name: editName, phone: editPhone } });
+                await api(`/v1/merchant/clients/${editClient.id}`, {
+                  method: "PATCH",
+                  json: {
+                    name: editName,
+                    phone: editPhone,
+                    popId: editPopId || null,
+                    zoneId: editZoneId || null,
+                    areaId: editAreaId || null,
+                  },
+                });
                 setActionNotice(`${editName}: ✓`);
                 setEditClient(null);
                 reloadClients();
@@ -928,6 +988,24 @@ export default function ClientsPage() {
             }}>
               <label>{t(lang, "fullName")}<input required value={editName} onChange={(e) => setEditName(e.target.value)} /></label>
               <label>{t(lang, "phone")}<input required value={editPhone} onChange={(e) => setEditPhone(e.target.value)} /></label>
+              <label>{t(lang, "popLabel")}
+                <select value={editPopId} onChange={(e) => { setEditPopId(e.target.value); setEditZoneId(""); setEditAreaId(""); }}>
+                  <option value="">—</option>
+                  {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "zoneLabel")}
+                <select value={editZoneId} disabled={!editPopId} onChange={(e) => { setEditZoneId(e.target.value); setEditAreaId(""); }}>
+                  <option value="">—</option>
+                  {editModalZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "areaLabel")}
+                <select value={editAreaId} disabled={!editZoneId} onChange={(e) => setEditAreaId(e.target.value)}>
+                  <option value="">—</option>
+                  {editModalAreas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              </label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setEditClient(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>

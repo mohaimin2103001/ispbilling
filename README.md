@@ -18,6 +18,7 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 |---|---|
 | Client management (2) | PPPoE Clients redesign (+ Add Client, totals/counts cards, inline password reveal, status pills, 23 row/profile actions, 14 bulk actions, Pending Imports, Bulk CSV Data linked by package ID); PPPoE passwords encrypted at rest (AES-256-GCM, per-tenant key) |
 | Packages (3) | Create/list with Package DB ID, real speed vs Display Speed and MikroTik profile mapping |
+| POP / Zone / Area (4) | Fixed `Branch → POP → Zone → Area` hierarchy (`/hierarchy/`): 4 summary cards, real hierarchy strip, branch filter, 3-tab (`POP` / `Zone` / `Sub-Zone / Area`) CRUD + Move + Rename + Delete guards with child/client counts, exact Area → Zone → POP collection/due rollups, and cascading `POP → Zone → Area` selectors across Client Add/Edit/Profile/List/Bulk/Transfer |
 | Billing & invoice (5) | Fixed-day nightly billing run (idempotent, bill-day clamping, permanent discount, advance auto-applied) |
 | Collection & payment (6) | Cash/bKash/Nagad collection; FIFO allocation; partial/advance; idempotency keys; duplicate TrxID blocked by the database; concurrent payments safe |
 | Webhook payment system (6) | HMAC-signed send-money webhook (replay window), match username → mobile → amount, never guesses; Unmatched Payments list + manual assign |

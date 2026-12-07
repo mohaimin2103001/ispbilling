@@ -144,11 +144,18 @@ export default function ClientProfilePage() {
   const [advTarget, setAdvTarget] = useState<"bill" | "due">("bill");
   const [discType, setDiscType] = useState<"this_month" | "permanent">("this_month");
 
-  // Transfer options
+  // Transfer & Location hierarchy options
   const [resellers, setResellers] = useState<{ id: string; name: string }[]>([]);
-  const [zones, setZones] = useState<{ id: string; name: string }[]>([]);
+  const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
+  const [zones, setZones] = useState<{ id: string; popId: string; name: string }[]>([]);
+  const [areas, setAreas] = useState<{ id: string; popId: string; zoneId: string | null; name: string }[]>([]);
   const [targetResellerId, setTargetResellerId] = useState("");
+  const [targetPopId, setTargetPopId] = useState("");
   const [targetZoneId, setTargetZoneId] = useState("");
+  const [targetAreaId, setTargetAreaId] = useState("");
+  const [locPopId, setLocPopId] = useState("");
+  const [locZoneId, setLocZoneId] = useState("");
+  const [locAreaId, setLocAreaId] = useState("");
   const [transferReason, setTransferReason] = useState("");
 
   // Replace state
@@ -182,7 +189,9 @@ export default function ClientProfilePage() {
     setClientId(id);
     load(id);
     api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items)).catch(() => {});
-    api<{ zones: typeof zones }>("/v1/merchant/hierarchy/options").then((r) => setZones(r.zones)).catch(() => {});
+    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy/options")
+      .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); })
+      .catch(() => {});
     api<{ items: typeof packages }>("/v1/merchant/packages").then((r) => setPackages(r.items)).catch(() => {});
     if (act === "due" || act === "advance" || act === "discount" || act === "transfer" || act === "extend" || act === "package" || act === "password" || act === "cycle" || act === "location" || act === "sms") {
       setActiveModal(act);
@@ -311,7 +320,15 @@ export default function ClientProfilePage() {
             <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.duePaisa / 100)); setPromiseDate(""); setErr(null); setActiveModal("due"); }}>{t(lang, "duePromiseTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.advancePaisa / 100)); setErr(null); setActiveModal("advance"); }}>{t(lang, "advanceApplyTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => { setAmt(""); setErr(null); setActiveModal("discount"); }}>{t(lang, "discountTitle")}</button>
-            <button type="button" className="sc-btn" onClick={() => { setTargetResellerId(""); setTargetZoneId(""); setTransferReason(""); setErr(null); setActiveModal("transfer"); }}>{t(lang, "transferTitle")}</button>
+            <button type="button" className="sc-btn" onClick={() => {
+              setTargetResellerId("");
+              setTargetPopId(String(data.client.popId ?? ""));
+              setTargetZoneId(String(data.client.zoneId ?? ""));
+              setTargetAreaId(String(data.client.areaId ?? ""));
+              setTransferReason("");
+              setErr(null);
+              setActiveModal("transfer");
+            }}>{t(lang, "transferTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOnBtn"), { enabled: true })}>{t(lang, "lineOnBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOffBtn"), { enabled: false })}>{t(lang, "lineOffBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/${data.client.status === "blocked" ? "unlock" : "lock"}`, data.client.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn"))}>
@@ -326,7 +343,16 @@ export default function ClientProfilePage() {
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/push-secret`, t(lang, "mikrotikResyncBtn"))}>{t(lang, "mikrotikResyncBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => { setRevealedPass(null); setNewPppoePass(""); setErr(null); setActiveModal("password"); }}>{t(lang, "pppoePassBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => { setCycleDay(String(data.client.billDay ?? 1)); setWaiveDiff(false); setErr(null); setActiveModal("cycle"); }}>{t(lang, "billCycleBtn")}</button>
-            <button type="button" className="sc-btn" onClick={() => { setEditAddr(String(data.client.address ?? "")); setEditLat(data.client.latitude != null ? String(data.client.latitude) : ""); setEditLng(data.client.longitude != null ? String(data.client.longitude) : ""); setErr(null); setActiveModal("location"); }}>{t(lang, "editLocationBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => {
+              setEditAddr(String(data.client.address ?? ""));
+              setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
+              setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
+              setLocPopId(String(data.client.popId ?? ""));
+              setLocZoneId(String(data.client.zoneId ?? ""));
+              setLocAreaId(String(data.client.areaId ?? ""));
+              setErr(null);
+              setActiveModal("location");
+            }}>{t(lang, "editLocationBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => { setSmsBody(""); setErr(null); setActiveModal("sms"); }}>{t(lang, "sendSmsTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${clientId}&clientName=${encodeURIComponent(data.client.name)}&pppoe=${encodeURIComponent(data.client.pppoeUsername)}`)}>{t(lang, "createTicketBtn")}</button>
             <button type="button" className="sc-btn" style={{ color: "var(--red)" }} onClick={() => { if (window.confirm(t(lang, "confirmTrashMsg"))) quickPost(`/v1/merchant/clients/${clientId}`, t(lang, "trashBtn"), undefined, "DELETE"); }}>{t(lang, "trashBtn")}</button>
@@ -436,7 +462,15 @@ export default function ClientProfilePage() {
             {/* Location */}
             <div className="card">
               <h3>{t(lang, "locationTitle")}</h3>
-              <p style={{ marginTop: 8 }}>{t(lang, "addressLabel")}: {data.client.address || "—"}</p>
+              <p style={{ marginTop: 8 }}>
+                {t(lang, "hierPathLabel")}:{" "}
+                <strong>
+                  {[data.client.branchName, data.client.popName, data.client.zoneName, data.client.areaName]
+                    .filter(Boolean)
+                    .join(" → ") || "—"}
+                </strong>
+              </p>
+              <p>{t(lang, "addressLabel")}: {data.client.address || "—"}</p>
               <p>{t(lang, "latitudeLabel")}: {data.client.latitude ?? "—"} · {t(lang, "longitudeLabel")}: {data.client.longitude ?? "—"}</p>
               {data.googleMapsUrl && (
                 <a className="sc-btn" href={data.googleMapsUrl} target="_blank" rel="noreferrer">{t(lang, "openInGoogleMaps")}</a>
@@ -700,7 +734,11 @@ export default function ClientProfilePage() {
                   method: "POST",
                   json: {
                     ...(targetResellerId ? { resellerId: targetResellerId } : {}),
-                    ...(targetZoneId ? { zoneId: targetZoneId } : {}),
+                    ...(targetPopId || targetZoneId || targetAreaId ? {
+                      popId: targetPopId || null,
+                      zoneId: targetZoneId || null,
+                      areaId: targetAreaId || null,
+                    } : {}),
                     ...(transferReason ? { reason: transferReason } : {}),
                   },
                 });
@@ -715,10 +753,22 @@ export default function ClientProfilePage() {
                   {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
                 </select>
               </label>
-              <label>{t(lang, "targetZoneLabel")}
-                <select value={targetZoneId} onChange={(e) => setTargetZoneId(e.target.value)}>
+              <label>{t(lang, "popLabel")}
+                <select value={targetPopId} onChange={(e) => { setTargetPopId(e.target.value); setTargetZoneId(""); setTargetAreaId(""); }}>
                   <option value="">—</option>
-                  {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                  {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "targetZoneLabel")}
+                <select value={targetZoneId} disabled={!targetPopId} onChange={(e) => { setTargetZoneId(e.target.value); setTargetAreaId(""); }}>
+                  <option value="">—</option>
+                  {zones.filter((z) => z.popId === targetPopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "areaLabel")}
+                <select value={targetAreaId} disabled={!targetZoneId} onChange={(e) => setTargetAreaId(e.target.value)}>
+                  <option value="">—</option>
+                  {areas.filter((a) => a.zoneId === targetZoneId).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
                 </select>
               </label>
               <label>{t(lang, "noteLabel")}<input value={transferReason} onChange={(e) => setTransferReason(e.target.value)} /></label>
@@ -908,6 +958,9 @@ export default function ClientProfilePage() {
                 await api(`/v1/merchant/clients/${clientId}`, {
                   method: "PATCH",
                   json: {
+                    popId: locPopId || null,
+                    zoneId: locZoneId || null,
+                    areaId: locAreaId || null,
                     address: editAddr || null,
                     latitude: editLat ? Number(editLat) : null,
                     longitude: editLng ? Number(editLng) : null,
@@ -918,6 +971,24 @@ export default function ClientProfilePage() {
                 load(clientId!);
               } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
             }}>
+              <label>{t(lang, "popLabel")}
+                <select value={locPopId} onChange={(e) => { setLocPopId(e.target.value); setLocZoneId(""); setLocAreaId(""); }}>
+                  <option value="">—</option>
+                  {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "zoneLabel")}
+                <select value={locZoneId} disabled={!locPopId} onChange={(e) => { setLocZoneId(e.target.value); setLocAreaId(""); }}>
+                  <option value="">—</option>
+                  {zones.filter((z) => z.popId === locPopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "areaLabel")}
+                <select value={locAreaId} disabled={!locZoneId} onChange={(e) => setLocAreaId(e.target.value)}>
+                  <option value="">—</option>
+                  {areas.filter((a) => a.zoneId === locZoneId).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              </label>
               <label>{t(lang, "addressLabel")}<input value={editAddr} onChange={(e) => setEditAddr(e.target.value)} /></label>
               <label>{t(lang, "latitudeLabel")}<input type="number" step="any" value={editLat} onChange={(e) => setEditLat(e.target.value)} /></label>
               <label>{t(lang, "longitudeLabel")}<input type="number" step="any" value={editLng} onChange={(e) => setEditLng(e.target.value)} /></label>

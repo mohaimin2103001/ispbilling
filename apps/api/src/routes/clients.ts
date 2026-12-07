@@ -1,6 +1,6 @@
 import { clientQueryPolicy } from "@isp/authz";
 import { decrypt, encrypt } from "@isp/crypto";
-import { appendActivity, enqueue, removeClientSecretLive, setPromiseDate, tenantTx } from "@isp/db";
+import { appendActivity, enqueue, removeClientSecretLive, resolveHierarchyPath, setPromiseDate, tenantTx } from "@isp/db";
 import { tenantDek } from "../secrets.js";
 import { normalizeBdPhone } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
@@ -17,8 +17,10 @@ const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "
   c.package_id AS "packageId", p.name AS "packageName", p.price_paisa AS "packagePricePaisa",
   p.display_speed_mbps AS "displaySpeedMbps",
   c.discount_paisa AS "discountPaisa", GREATEST(0, p.price_paisa - c.discount_paisa) AS "billPaisa",
+  c.branch_id AS "branchId", br.name AS "branchName",
   c.pop_id AS "popId", pop.name AS "popName",
   c.zone_id AS "zoneId", z.name AS "zoneName",
+  c.area_id AS "areaId", a.name AS "areaName",
   c.reseller_id AS "resellerId", u.name AS "resellerName",
   c.client_type AS "clientType", c.billing_system AS "billingSystem",
   c.bill_day AS "billDay", c.status, c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
@@ -28,22 +30,26 @@ const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "
 
 const CLIENT_FROM = `FROM clients c
   JOIN packages p ON p.id = c.package_id
+  LEFT JOIN branches br ON br.id = c.branch_id
   LEFT JOIN pops pop ON pop.id = c.pop_id
   LEFT JOIN zones z ON z.id = c.zone_id
+  LEFT JOIN areas a ON a.id = c.area_id
   LEFT JOIN users u ON u.id = c.reseller_id`;
 
 clients.get("/", requirePermission("clients.view"), zValidator("query", z.object({
   q: z.string().trim().max(100).optional(),
   status: z.enum(["active", "expired", "due", "paid", "unpaid", "free", "inactive", "blocked", "disabled", "left", "online", "offline"]).optional(),
   due: z.coerce.boolean().optional(),
+  popId: z.string().uuid().optional(),
   zoneId: z.string().uuid().optional(),
+  areaId: z.string().uuid().optional(),
   packageId: z.string().uuid().optional(),
   resellerId: z.string().uuid().optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(200).optional(),
 })), async (c) => {
   const user = c.get("user");
-  const { q, status, due, zoneId, packageId, resellerId, page, pageSize } = c.req.valid("query");
+  const { q, status, due, popId, zoneId, areaId, packageId, resellerId, page, pageSize } = c.req.valid("query");
   const policy = clientQueryPolicy({ granted: user.permissions, entitlements: new Set() }, q);
   if (!policy.allowed) throw new HTTPException(403, { message: policy.reason });
   const branchScope = getBranchScope(user);
@@ -57,8 +63,10 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
          AND ($1::uuid IS NULL OR c.branch_id = $1)
          AND ($2::uuid IS NULL OR c.zone_id = $2)
          AND ($3::uuid IS NULL OR c.package_id = $3)
-         AND ($4::uuid IS NULL OR c.reseller_id = $4)`;
-    const scopeParams = [branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null];
+         AND ($4::uuid IS NULL OR c.reseller_id = $4)
+         AND ($5::uuid IS NULL OR c.pop_id = $5)
+         AND ($6::uuid IS NULL OR c.area_id = $6)`;
+    const scopeParams = [branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null, popId ?? null, areaId ?? null];
     const [sum] = await tx.unsafe<Record<string, string>[]>(
       `SELECT COUNT(*) AS all_cnt,
               COUNT(*) FILTER (WHERE c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active') AS paid_cnt,
@@ -79,16 +87,16 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
 
     const whereSql = `
        ${scopeWhere}
-         AND ($5::text IS NULL OR c.name ILIKE '%'||$5||'%' OR c.pppoe_username::text ILIKE '%'||$5||'%' OR c.phone LIKE '%'||$5||'%' OR c.address ILIKE '%'||$5||'%' OR c.code ILIKE '%'||$5||'%')
-         AND ($6::text IS NULL
-              OR ($6 = 'paid' AND c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
-              OR ($6 = 'unpaid' AND c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive'))
-              OR ($6 = 'due' AND c.status IN ('active', 'due') AND c.due_paisa > 0 AND c.client_type <> 'free')
-              OR ($6 = 'free' AND c.client_type = 'free')
-              OR ($6 = 'online' AND c.is_online = true)
-              OR ($6 = 'offline' AND c.is_online = false AND c.is_inactive = false)
-              OR ($6 NOT IN ('paid', 'unpaid', 'due', 'free', 'online', 'offline') AND c.status = $6))
-         AND (NOT $7::boolean OR c.due_paisa > 0)`;
+         AND ($7::text IS NULL OR c.name ILIKE '%'||$7||'%' OR c.pppoe_username::text ILIKE '%'||$7||'%' OR c.phone LIKE '%'||$7||'%' OR c.address ILIKE '%'||$7||'%' OR c.code ILIKE '%'||$7||'%')
+         AND ($8::text IS NULL
+              OR ($8 = 'paid' AND c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
+              OR ($8 = 'unpaid' AND c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive'))
+              OR ($8 = 'due' AND c.status IN ('active', 'due') AND c.due_paisa > 0 AND c.client_type <> 'free')
+              OR ($8 = 'free' AND c.client_type = 'free')
+              OR ($8 = 'online' AND c.is_online = true)
+              OR ($8 = 'offline' AND c.is_online = false AND c.is_inactive = false)
+              OR ($8 NOT IN ('paid', 'unpaid', 'due', 'free', 'online', 'offline') AND c.status = $8))
+         AND (NOT $9::boolean OR c.due_paisa > 0)`;
     const params = [...scopeParams, q ?? null, status ?? null, due ?? false];
     const [cnt] = await tx.unsafe<{ total: string }[]>(
       `SELECT COUNT(*) AS total FROM clients c ${whereSql}`,
@@ -98,7 +106,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       `SELECT ${COLUMNS}
        ${CLIENT_FROM}
        ${whereSql}
-       ORDER BY c.created_at DESC LIMIT $8 OFFSET $9`,
+       ORDER BY c.created_at DESC LIMIT $10 OFFSET $11`,
       [...params, limit, offset],
     );
     return { rows: items, total: Number(cnt?.total ?? 0), summary: sum ?? {} };
@@ -148,6 +156,8 @@ const CreateClient = z.object({
   pppoePassword: z.string().min(6).max(64),
   packageId: z.string().uuid(),
   billDay: z.number().int().min(1).max(31),
+  popId: z.string().uuid().optional(),
+  zoneId: z.string().uuid().optional(),
   areaId: z.string().uuid().optional(),
 });
 
@@ -155,17 +165,23 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
   const user = c.get("user");
   const body = c.req.valid("json");
   const { sql, kek } = c.get("deps");
+  const branchScope = getBranchScope(user);
 
   const created = await tenantTx(sql, user, async (tx) => {
+    const resolved = await resolveHierarchyPath(tx, user.tenantId, {
+      popId: body.popId ?? null,
+      zoneId: body.zoneId ?? null,
+      areaId: body.areaId ?? null,
+    });
     const dek = await tenantDek(tx, user.tenantId, kek);
     const [{ value } = { value: "1" }] = await tx<{ value: string }[]>`
       INSERT INTO counters (tenant_id, name, value) VALUES (${user.tenantId}, 'client_code', 1)
       ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
     const code = `C-${String(value).padStart(5, "0")}`;
     const [row] = await tx<{ id: string }[]>`
-      INSERT INTO clients (tenant_id, code, name, phone, address, pppoe_username, package_id, bill_day, area_id)
-      VALUES (${user.tenantId}, ${code}, ${body.name}, ${body.phone}, ${body.address ?? null}, ${body.pppoeUsername},
-              ${body.packageId}, ${body.billDay}, ${body.areaId ?? null})
+      INSERT INTO clients (tenant_id, branch_id, pop_id, zone_id, area_id, code, name, phone, address, pppoe_username, package_id, bill_day)
+      VALUES (${user.tenantId}, ${resolved.branchId ?? branchScope}, ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${code}, ${body.name}, ${body.phone}, ${body.address ?? null}, ${body.pppoeUsername},
+              ${body.packageId}, ${body.billDay})
       RETURNING id`;
     await tx`INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc) VALUES (${row!.id}, ${user.tenantId}, ${encrypt(body.pppoePassword, dek)})`;
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.created", entity: "client", entityId: row!.id, diff: { code, pppoeUsername: body.pppoeUsername } });

@@ -2,8 +2,10 @@ import { isResellerRole } from "@isp/authz";
 import { decrypt, encrypt, sha256Hex } from "@isp/crypto";
 import {
   appendActivity,
+  getHierarchyOverview,
   probeOltStaged,
   raiseOrUpdateNetworkAlert,
+  resolveHierarchyPath,
   resolveOltConnectivityAlert,
   runRouterUserSync,
   snmpGetSystemInfo,
@@ -148,6 +150,25 @@ network.put(
 );
 
 /* ───────── Module 6: Hierarchy (Branch → POP → Zone → Area → Splitter Box) ───────── */
+function throwIfUniqueViolation(e: unknown, msg: string): never {
+  if (e && typeof e === "object" && "code" in e && e.code === "23505") {
+    throw new HTTPException(409, { message: msg });
+  }
+  throw e;
+}
+
+network.get("/hierarchy/overview", requirePermission("settings.view"), async (c) => {
+  const user = c.get("user");
+  if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
+  const branchScope = user.role === "merchant" ? null : getBranchScope(user);
+  const rawBranch = c.req.query("branchId") ?? "";
+  const branchFilter = rawBranch && /^[0-9a-f-]{36}$/i.test(rawBranch) ? rawBranch : null;
+  const data = await tenantTx(c.get("deps").sql, user, (tx) =>
+    getHierarchyOverview(tx, user.tenantId, { branchScope, branchFilter }),
+  );
+  return c.json(data);
+});
+
 network.get("/hierarchy/branches", requirePermission("settings.view"), async (c) => {
   const user = c.get("user");
   if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
@@ -164,8 +185,18 @@ network.post(
     const user = c.get("user");
     if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
     const { name } = c.req.valid("json");
-    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-      INSERT INTO branches (tenant_id, name) VALUES (${user.tenantId}, ${name}) RETURNING id, name`);
+    const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const res = await tx<{ id: string; name: string }[]>`
+        INSERT INTO branches (tenant_id, name) VALUES (${user.tenantId}, ${name}) RETURNING id, name`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "hierarchy.branch_created",
+        entity: "branch",
+        entityId: res[0]!.id,
+        diff: { name },
+      });
+      return res;
+    }).catch((e) => throwIfUniqueViolation(e, "A Branch with this name already exists."));
     return c.json(row, 201);
   },
 );
@@ -173,42 +204,320 @@ network.post(
 network.post(
   "/hierarchy/pops",
   requirePermission("settings.manage"),
-  zValidator("json", z.object({ branchId: z.string().uuid(), name: z.string().trim().min(1).max(80) })),
+  zValidator("json", z.object({
+    branchId: z.string().uuid(),
+    name: z.string().trim().min(1).max(80),
+    note: z.string().trim().max(300).nullable().optional(),
+  })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
-    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-      INSERT INTO pops (tenant_id, branch_id, name) VALUES (${user.tenantId}, ${b.branchId}, ${b.name}) RETURNING id, name`);
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [br] = await tx`SELECT id FROM branches WHERE id = ${b.branchId}`;
+      if (!br) throw new HTTPException(404, { message: "Branch not found" });
+      const [ins] = await tx<{ id: string; branchId: string; name: string; note: string | null }[]>`
+        INSERT INTO pops (tenant_id, branch_id, name, note)
+        VALUES (${user.tenantId}, ${b.branchId}, ${b.name}, ${b.note ?? null})
+        RETURNING id, branch_id AS "branchId", name, note`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "hierarchy.pop_created",
+        entity: "pop",
+        entityId: ins!.id,
+        diff: { name: b.name, branchId: b.branchId },
+      });
+      return ins!;
+    }).catch((e) => throwIfUniqueViolation(e, "A POP with this name already exists in this Branch."));
     return c.json(row, 201);
   },
 );
+
+network.patch(
+  "/hierarchy/pops/:id",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    branchId: z.string().uuid().optional(),
+    name: z.string().trim().min(1).max(80).optional(),
+    note: z.string().trim().max(300).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cur] = await tx<{ id: string; branch_id: string; name: string; note: string | null }[]>`
+        SELECT id, branch_id, name, note FROM pops WHERE id = ${id}`;
+      if (!cur) throw new HTTPException(404, { message: "POP not found" });
+      if (b.branchId) {
+        const [br] = await tx`SELECT id FROM branches WHERE id = ${b.branchId}`;
+        if (!br) throw new HTTPException(404, { message: "Branch not found" });
+      }
+      const nextBranch = b.branchId ?? cur.branch_id;
+      const nextName = b.name ?? cur.name;
+      const nextNote = b.note !== undefined ? b.note : cur.note;
+      const [upd] = await tx<{ id: string; branchId: string; name: string; note: string | null }[]>`
+        UPDATE pops SET branch_id = ${nextBranch}, name = ${nextName}, note = ${nextNote}
+        WHERE id = ${id}
+        RETURNING id, branch_id AS "branchId", name, note`;
+      if (b.branchId && b.branchId !== cur.branch_id) {
+        await tx`UPDATE clients SET branch_id = ${nextBranch}, version = version + 1 WHERE pop_id = ${id} AND deleted_at IS NULL`;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: b.branchId && b.branchId !== cur.branch_id ? "hierarchy.pop_moved" : "hierarchy.pop_updated",
+        entity: "pop",
+        entityId: id,
+        diff: { fromName: cur.name, toName: nextName, fromBranchId: cur.branch_id, toBranchId: nextBranch },
+      });
+      return upd!;
+    }).catch((e) => throwIfUniqueViolation(e, "A POP with this name already exists in this Branch."));
+    return c.json(row);
+  },
+);
+
+network.delete("/hierarchy/pops/:id", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cur] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM pops WHERE id = ${id}`;
+    if (!cur) throw new HTTPException(404, { message: "POP not found" });
+    const [counts] = await tx<{ zones_cnt: string; clients_cnt: string }[]>`
+      SELECT
+        (SELECT COUNT(*) FROM zones WHERE pop_id = ${id})::text AS zones_cnt,
+        (SELECT COUNT(*) FROM clients WHERE pop_id = ${id} AND deleted_at IS NULL)::text AS clients_cnt`;
+    const zCnt = Number(counts?.zones_cnt ?? 0);
+    const cCnt = Number(counts?.clients_cnt ?? 0);
+    if (zCnt > 0 || cCnt > 0) {
+      throw new HTTPException(409, {
+        message: `This POP has ${zCnt} Zones and ${cCnt} clients. Move them first.`,
+      });
+    }
+    await tx`DELETE FROM splitter_boxes WHERE pop_id = ${id}`;
+    await tx`DELETE FROM areas WHERE pop_id = ${id} AND zone_id IS NULL`;
+    await tx`DELETE FROM pops WHERE id = ${id}`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "hierarchy.pop_deleted",
+      entity: "pop",
+      entityId: id,
+      diff: { name: cur.name },
+    });
+  });
+  return c.json({ ok: true });
+});
 
 network.post(
   "/hierarchy/zones",
   requirePermission("settings.manage"),
-  zValidator("json", z.object({ popId: z.string().uuid(), name: z.string().trim().min(1).max(80) })),
+  zValidator("json", z.object({
+    popId: z.string().uuid(),
+    name: z.string().trim().min(1).max(80),
+    note: z.string().trim().max(300).nullable().optional(),
+  })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
-    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-      INSERT INTO zones (tenant_id, pop_id, name) VALUES (${user.tenantId}, ${b.popId}, ${b.name}) RETURNING id, name`);
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [pop] = await tx`SELECT id FROM pops WHERE id = ${b.popId}`;
+      if (!pop) throw new HTTPException(404, { message: "POP not found" });
+      const [ins] = await tx<{ id: string; popId: string; name: string; note: string | null }[]>`
+        INSERT INTO zones (tenant_id, pop_id, name, note)
+        VALUES (${user.tenantId}, ${b.popId}, ${b.name}, ${b.note ?? null})
+        RETURNING id, pop_id AS "popId", name, note`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "hierarchy.zone_created",
+        entity: "zone",
+        entityId: ins!.id,
+        diff: { name: b.name, popId: b.popId },
+      });
+      return ins!;
+    }).catch((e) => throwIfUniqueViolation(e, "A Zone with this name already exists under this POP."));
     return c.json(row, 201);
   },
 );
 
+network.patch(
+  "/hierarchy/zones/:id",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    popId: z.string().uuid().optional(),
+    name: z.string().trim().min(1).max(80).optional(),
+    note: z.string().trim().max(300).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cur] = await tx<{ id: string; pop_id: string; name: string; note: string | null }[]>`
+        SELECT id, pop_id, name, note FROM zones WHERE id = ${id}`;
+      if (!cur) throw new HTTPException(404, { message: "Zone not found" });
+      const nextPop = b.popId ?? cur.pop_id;
+      const [pop] = await tx<{ id: string; branch_id: string }[]>`
+        SELECT id, branch_id FROM pops WHERE id = ${nextPop}`;
+      if (!pop) throw new HTTPException(404, { message: "Target POP not found" });
+      const nextName = b.name ?? cur.name;
+      const nextNote = b.note !== undefined ? b.note : cur.note;
+      const [upd] = await tx<{ id: string; popId: string; name: string; note: string | null }[]>`
+        UPDATE zones SET pop_id = ${nextPop}, name = ${nextName}, note = ${nextNote}
+        WHERE id = ${id}
+        RETURNING id, pop_id AS "popId", name, note`;
+      const moved = b.popId !== undefined && b.popId !== cur.pop_id;
+      if (moved) {
+        await tx`UPDATE areas SET pop_id = ${nextPop} WHERE zone_id = ${id}`;
+        await tx`
+          UPDATE clients
+          SET pop_id = ${nextPop}, branch_id = ${pop.branch_id}, version = version + 1
+          WHERE deleted_at IS NULL AND (zone_id = ${id} OR area_id IN (SELECT id FROM areas WHERE zone_id = ${id}))`;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: moved ? "hierarchy.zone_moved" : "hierarchy.zone_updated",
+        entity: "zone",
+        entityId: id,
+        diff: { fromName: cur.name, toName: nextName, fromPopId: cur.pop_id, toPopId: nextPop },
+      });
+      return upd!;
+    }).catch((e) => throwIfUniqueViolation(e, "A Zone with this name already exists under this POP."));
+    return c.json(row);
+  },
+);
+
+network.delete("/hierarchy/zones/:id", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cur] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM zones WHERE id = ${id}`;
+    if (!cur) throw new HTTPException(404, { message: "Zone not found" });
+    const [counts] = await tx<{ areas_cnt: string; clients_cnt: string }[]>`
+      SELECT
+        (SELECT COUNT(*) FROM areas WHERE zone_id = ${id})::text AS areas_cnt,
+        (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL AND (zone_id = ${id} OR area_id IN (SELECT id FROM areas WHERE zone_id = ${id})))::text AS clients_cnt`;
+    const aCnt = Number(counts?.areas_cnt ?? 0);
+    const cCnt = Number(counts?.clients_cnt ?? 0);
+    if (aCnt > 0 || cCnt > 0) {
+      throw new HTTPException(409, {
+        message: `This Zone has ${aCnt} Areas and ${cCnt} clients. Move them first.`,
+      });
+    }
+    await tx`DELETE FROM zones WHERE id = ${id}`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "hierarchy.zone_deleted",
+      entity: "zone",
+      entityId: id,
+      diff: { name: cur.name },
+    });
+  });
+  return c.json({ ok: true });
+});
+
 network.post(
   "/hierarchy/areas",
   requirePermission("settings.manage"),
-  zValidator("json", z.object({ popId: z.string().uuid(), zoneId: z.string().uuid().optional(), name: z.string().trim().min(1).max(80) })),
+  zValidator("json", z.object({
+    zoneId: z.string().uuid(),
+    name: z.string().trim().min(1).max(80),
+    note: z.string().trim().max(300).nullable().optional(),
+  })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
-    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-      INSERT INTO areas (tenant_id, pop_id, zone_id, name)
-      VALUES (${user.tenantId}, ${b.popId}, ${b.zoneId ?? null}, ${b.name}) RETURNING id, name`);
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [zRow] = await tx<{ id: string; pop_id: string }[]>`SELECT id, pop_id FROM zones WHERE id = ${b.zoneId}`;
+      if (!zRow) throw new HTTPException(404, { message: "Zone not found" });
+      const [ins] = await tx<{ id: string; zoneId: string; popId: string; name: string; note: string | null }[]>`
+        INSERT INTO areas (tenant_id, pop_id, zone_id, name, note)
+        VALUES (${user.tenantId}, ${zRow.pop_id}, ${b.zoneId}, ${b.name}, ${b.note ?? null})
+        RETURNING id, zone_id AS "zoneId", pop_id AS "popId", name, note`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "hierarchy.area_created",
+        entity: "area",
+        entityId: ins!.id,
+        diff: { name: b.name, zoneId: b.zoneId, popId: zRow.pop_id },
+      });
+      return ins!;
+    }).catch((e) => throwIfUniqueViolation(e, "An Area with this name already exists under this Zone."));
     return c.json(row, 201);
   },
 );
+
+network.patch(
+  "/hierarchy/areas/:id",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    zoneId: z.string().uuid().optional(),
+    name: z.string().trim().min(1).max(80).optional(),
+    note: z.string().trim().max(300).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cur] = await tx<{ id: string; zone_id: string | null; pop_id: string; name: string; note: string | null }[]>`
+        SELECT id, zone_id, pop_id, name, note FROM areas WHERE id = ${id}`;
+      if (!cur) throw new HTTPException(404, { message: "Area not found" });
+      const nextZone = b.zoneId ?? cur.zone_id;
+      if (!nextZone) throw new HTTPException(400, { message: "Area must belong to a Zone" });
+      const [zRow] = await tx<{ id: string; pop_id: string; branch_id: string }[]>`
+        SELECT z.id, z.pop_id, p.branch_id
+        FROM zones z JOIN pops p ON p.id = z.pop_id
+        WHERE z.id = ${nextZone}`;
+      if (!zRow) throw new HTTPException(404, { message: "Target Zone not found" });
+      const nextName = b.name ?? cur.name;
+      const nextNote = b.note !== undefined ? b.note : cur.note;
+      const [upd] = await tx<{ id: string; zoneId: string; popId: string; name: string; note: string | null }[]>`
+        UPDATE areas SET zone_id = ${nextZone}, pop_id = ${zRow.pop_id}, name = ${nextName}, note = ${nextNote}
+        WHERE id = ${id}
+        RETURNING id, zone_id AS "zoneId", pop_id AS "popId", name, note`;
+      const moved = b.zoneId !== undefined && b.zoneId !== cur.zone_id;
+      if (moved) {
+        await tx`
+          UPDATE clients
+          SET zone_id = ${nextZone}, pop_id = ${zRow.pop_id}, branch_id = ${zRow.branch_id}, version = version + 1
+          WHERE area_id = ${id} AND deleted_at IS NULL`;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: moved ? "hierarchy.area_moved" : "hierarchy.area_updated",
+        entity: "area",
+        entityId: id,
+        diff: { fromName: cur.name, toName: nextName, fromZoneId: cur.zone_id, toZoneId: nextZone },
+      });
+      return upd!;
+    }).catch((e) => throwIfUniqueViolation(e, "An Area with this name already exists under this Zone."));
+    return c.json(row);
+  },
+);
+
+network.delete("/hierarchy/areas/:id", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cur] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM areas WHERE id = ${id}`;
+    if (!cur) throw new HTTPException(404, { message: "Area not found" });
+    const [counts] = await tx<{ clients_cnt: string }[]>`
+      SELECT COUNT(*)::text AS clients_cnt FROM clients WHERE area_id = ${id} AND deleted_at IS NULL`;
+    const cCnt = Number(counts?.clients_cnt ?? 0);
+    if (cCnt > 0) {
+      throw new HTTPException(409, {
+        message: `This Area has ${cCnt} clients. Move them first.`,
+      });
+    }
+    await tx`DELETE FROM areas WHERE id = ${id}`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "hierarchy.area_deleted",
+      entity: "area",
+      entityId: id,
+      diff: { name: cur.name },
+    });
+  });
+  return c.json({ ok: true });
+});
 
 network.post(
   "/hierarchy/splitter-boxes",
@@ -229,11 +538,24 @@ network.get("/hierarchy/options", requirePermission("clients.view"), async (c) =
   const branchScope = getBranchScope(user);
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const pops = await tx`
-      SELECT id, name FROM pops
-      WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
-      ORDER BY name`;
-    const zones = await tx`SELECT id, pop_id AS "popId", name FROM zones ORDER BY name`;
-    const areas = await tx`SELECT id, pop_id AS "popId", zone_id AS "zoneId", name FROM areas ORDER BY name`;
+      SELECT p.id, p.branch_id AS "branchId", b.name AS "branchName", p.name
+      FROM pops p
+      JOIN branches b ON b.id = p.branch_id
+      WHERE (${branchScope}::uuid IS NULL OR p.branch_id = ${branchScope})
+      ORDER BY p.name`;
+    const zones = await tx`
+      SELECT z.id, z.pop_id AS "popId", z.name
+      FROM zones z
+      JOIN pops p ON p.id = z.pop_id
+      WHERE (${branchScope}::uuid IS NULL OR p.branch_id = ${branchScope})
+      ORDER BY z.name`;
+    const areas = await tx`
+      SELECT a.id, COALESCE(z.pop_id, a.pop_id) AS "popId", a.zone_id AS "zoneId", a.name
+      FROM areas a
+      LEFT JOIN zones z ON z.id = a.zone_id
+      JOIN pops p ON p.id = COALESCE(z.pop_id, a.pop_id)
+      WHERE (${branchScope}::uuid IS NULL OR p.branch_id = ${branchScope})
+      ORDER BY a.name`;
     const boxes = await tx`SELECT id, pop_id AS "popId", area_id AS "areaId", name FROM splitter_boxes ORDER BY name`;
     return { pops, zones, areas, boxes };
   });
@@ -243,18 +565,18 @@ network.get("/hierarchy/options", requirePermission("clients.view"), async (c) =
 network.get("/hierarchy/accounting", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
-  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-    SELECT p.id AS "popId", p.name AS "popName",
-           COUNT(cl.id) AS "clientCount",
-           COALESCE(SUM(cl.due_paisa) FILTER (WHERE cl.client_type <> 'free'), 0) AS "totalDuePaisa",
-           COALESCE((SELECT SUM(pay.amount_paisa) FROM payments pay
-                     JOIN clients c2 ON c2.id = pay.client_id
-                     WHERE c2.pop_id = p.id), 0) AS "totalCollectionPaisa"
-    FROM pops p
-    LEFT JOIN clients cl ON cl.pop_id = p.id AND cl.deleted_at IS NULL
-    WHERE (${branchScope}::uuid IS NULL OR p.branch_id = ${branchScope})
-    GROUP BY p.id, p.name ORDER BY p.name`);
-  return c.json({ items: rows.map((r) => sanitizeForReseller(user, r as Record<string, unknown>)) });
+  const ov = await tenantTx(c.get("deps").sql, user, (tx) =>
+    getHierarchyOverview(tx, user.tenantId, { branchScope }),
+  );
+  return c.json({
+    items: ov.pops.map((p) => sanitizeForReseller(user, {
+      popId: p.id,
+      popName: p.name,
+      clientCount: p.clientCount,
+      totalDuePaisa: p.totalDuePaisa,
+      totalCollectionPaisa: p.totalCollectionPaisa,
+    })),
+  });
 });
 
 /* ───────── Module 4: MikroTik & Sync ───────── */
