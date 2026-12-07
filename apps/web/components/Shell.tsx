@@ -73,7 +73,8 @@ export function Shell({ children }: { children: ReactNode }) {
   // Topbar data
   const [smsBalancePaisa, setSmsBalancePaisa] = useState<number | null>(null);
   const [unmatchedCount, setUnmatchedCount] = useState(0);
-  const [oltAlertsCount, setOltAlertsCount] = useState(0);
+  const [activeAlertsCount, setActiveAlertsCount] = useState(0);
+  const [criticalAlertsCount, setCriticalAlertsCount] = useState(0);
   const [branches, setBranches] = useState<BranchItem[]>([]);
   const [currentBranchId, setCurrentBranchId] = useState<string | null>(null);
   const [bizName, setBizName] = useState("AutoNovaQ ISP");
@@ -118,15 +119,26 @@ export function Shell({ children }: { children: ReactNode }) {
         if (e instanceof ApiError && e.status === 401) router.replace("/login/");
       });
 
-    api<{ smsBalancePaisa: number; actionCounters: { unmatchedPaymentsWaiting: number } }>("/v1/merchant/billing/dashboard")
+    api<{
+      smsBalancePaisa: number;
+      actionCounters: { unmatchedPaymentsWaiting: number };
+      networkAlertsSummary?: { activeAlerts: number; critical: number };
+    }>("/v1/merchant/billing/dashboard")
       .then((d) => {
         setSmsBalancePaisa(d.smsBalancePaisa);
         setUnmatchedCount(d.actionCounters?.unmatchedPaymentsWaiting ?? 0);
+        if (d.networkAlertsSummary) {
+          setActiveAlertsCount(d.networkAlertsSummary.activeAlerts);
+          setCriticalAlertsCount(d.networkAlertsSummary.critical);
+        }
       })
       .catch(() => {});
 
-    api<{ items: unknown[] }>("/v1/merchant/olts/alerts")
-      .then((a) => setOltAlertsCount(a.items.length))
+    api<{ summary: { activeAlerts: number; critical: number } }>("/v1/merchant/alerts")
+      .then((a) => {
+        setActiveAlertsCount(a.summary.activeAlerts);
+        setCriticalAlertsCount(a.summary.critical);
+      })
       .catch(() => {});
 
     api<{ profile: { companyName: string; logoDataUrl: string | null; planName: string }; usedClients: number; effectiveClientLimit: number }>("/v1/merchant/profile")
@@ -147,6 +159,16 @@ export function Shell({ children }: { children: ReactNode }) {
     if (savedLang === "bn" || savedLang === "en") setLang(savedLang);
     if (savedTheme === "dark" || savedTheme === "light") setTheme(savedTheme);
     loadContext();
+    const onAlertsUpdated = () => {
+      api<{ summary: { activeAlerts: number; critical: number } }>("/v1/merchant/alerts")
+        .then((a) => {
+          setActiveAlertsCount(a.summary.activeAlerts);
+          setCriticalAlertsCount(a.summary.critical);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("alerts-updated", onAlertsUpdated);
+    return () => window.removeEventListener("alerts-updated", onAlertsUpdated);
   }, [router]);
 
   useEffect(() => {
@@ -232,7 +254,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const isReseller = me?.role === "reseller" || me?.role === "sub_reseller" || me?.role === "retailer";
   const currentBranchName = branches.find((b) => b.id === currentBranchId)?.name ?? "Main Branch";
   const initials = (bizName || me?.name || "AN").slice(0, 2).toUpperCase();
-  const totalNotifs = unmatchedCount + oltAlertsCount;
+  const totalNotifs = unmatchedCount + activeAlertsCount;
 
   return (
     <Ctx.Provider value={{ me, lang, theme, toggleLang, toggleTheme }}>
@@ -304,10 +326,15 @@ export function Shell({ children }: { children: ReactNode }) {
                   {totalNotifs > 0 && <span className="badge-dot">{totalNotifs}</span>}
                 </button>
                 {notifOpen && (
-                  <div className="card" style={{ position: "absolute", top: 44, right: 0, width: 260, zIndex: 70, padding: 12 }}>
-                    <div style={{ fontWeight: 700, marginBottom: 8 }}>Notifications</div>
-                    <div style={{ fontSize: 13 }}><Link href="/payments/">Unmatched Payments: {unmatchedCount}</Link></div>
-                    <div style={{ fontSize: 13, marginTop: 6 }}><Link href="/olt/">OLT Alerts: {oltAlertsCount}</Link></div>
+                  <div className="card" style={{ position: "absolute", top: 44, right: 0, width: 280, zIndex: 70, padding: 12 }}>
+                    <div style={{ fontWeight: 700, marginBottom: 8 }}>{t(lang, "notificationsTitle")}</div>
+                    <div style={{ fontSize: 13 }}><Link href="/payments/">{t(lang, "unmatchedPaymentsLabel")}: {lang === "bn" ? String(unmatchedCount).replace(/\d/g, (d) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(d)]!) : unmatchedCount}</Link></div>
+                    <div style={{ fontSize: 13, marginTop: 6 }}>
+                      <Link href="/alerts/" onClick={() => setNotifOpen(false)}>
+                        {t(lang, "activeNetworkAlertsLabel")}: {lang === "bn" ? String(activeAlertsCount).replace(/\d/g, (d) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(d)]!) : activeAlertsCount}
+                        {criticalAlertsCount > 0 ? ` (${lang === "bn" ? String(criticalAlertsCount).replace(/\d/g, (d) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(d)]!) : criticalAlertsCount} ${t(lang, "criticalAlertsLabel")})` : ""}
+                      </Link>
+                    </div>
                   </div>
                 )}
               </div>

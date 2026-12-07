@@ -152,12 +152,18 @@ export default function MikrotikPage() {
 
   useEffect(() => {
     load();
+    if (typeof window !== "undefined") {
+      const qs = new URLSearchParams(window.location.search);
+      const rid = qs.get("routerId");
+      if (rid) setSyncRouterId(rid);
+    }
   }, [load]);
 
   const reasonText = (reasonKey?: string) => {
     if (reasonKey === "bad_credentials") return t(lang, "reasonBadCreds");
     if (reasonKey === "api_disabled") return t(lang, "reasonApiDisabled");
     if (reasonKey === "wrong_port") return t(lang, "reasonWrongPort");
+    if (reasonKey === "connection_timeout") return t(lang, "alertReason_connection_timeout");
     return t(lang, "reasonUnreachable");
   };
 
@@ -290,6 +296,7 @@ export default function MikrotikPage() {
         setErr(`${t(lang, "connFailed")}: ${reasonText(res.reasonKey)}`);
       }
       load();
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("alerts-updated"));
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
     }
@@ -365,8 +372,11 @@ export default function MikrotikPage() {
       const res = await api<UserImportReport>(`/v1/merchant/routers/${r.id}/sync-users-live`, { method: "POST" });
       setImportReport({ ...res, routerName: r.name });
       load();
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("alerts-updated"));
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      load();
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("alerts-updated"));
     }
   };
 

@@ -6,6 +6,11 @@ import {
   diagnoseOltDownCause,
   isWeakOpticalSignal,
 } from "@isp/domain";
+import {
+  raiseOrUpdateNetworkAlert,
+  resolveNetworkAlertByDedup,
+  resolveOltConnectivityAlert,
+} from "./alerts.js";
 import { appendActivity, enqueue } from "./ledger.js";
 import { unwrapDekFromMaster } from "./seed-helpers.js";
 import { probeOltStaged } from "./snmp.js";
@@ -160,8 +165,8 @@ export async function syncOltOnus(
   oltReachable: boolean,
   readings: RawOnuReading[],
 ) {
-  const [olt] = await tx<{ id: string; sys_object_id: string | null }[]>`
-    SELECT id, sys_object_id FROM olts WHERE id = ${oltId} AND tenant_id = ${tenantId}`;
+  const [olt] = await tx<{ id: string; name: string; host: string; sys_object_id: string | null }[]>`
+    SELECT id, name, host, sys_object_id FROM olts WHERE id = ${oltId} AND tenant_id = ${tenantId}`;
   if (!olt) throw new Error("OLT not found");
 
   const profile = detectOltVendorProfile(olt.sys_object_id);
@@ -171,8 +176,23 @@ export async function syncOltOnus(
     await tx`
       INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
       VALUES (${tenantId}, ${oltId}, 'olt_down', 'olt_pop_down', '{}'::jsonb)`;
+    await raiseOrUpdateNetworkAlert(tx, {
+      tenantId,
+      category: "olt",
+      alertType: "olt_down",
+      severity: "critical",
+      dedupKey: `olt:${oltId}:connectivity`,
+      oltId,
+      deviceName: olt.name,
+      deviceIp: olt.host,
+      reasonKey: "olt_pop_down",
+      reasonText: "OLT unreachable / POP down",
+      details: {},
+    });
     return { brand: profile.brand, synced: 0, found: 0, newCount: 0, goneCount: 0, syncedAt: new Date().toISOString(), diagnosis: "olt_pop_down" };
   }
+
+  await resolveOltConnectivityAlert(tx, tenantId, oltId);
 
   const prevOnus = await tx<{ id: string; pon_port: string; onu_index: number }[]>`
     SELECT id, pon_port, onu_index FROM olt_onus WHERE olt_id = ${oltId}`;
@@ -230,7 +250,7 @@ export async function syncOltOnus(
     const normMac = r.macAddress ? r.macAddress.replace(/[^0-9a-fA-F]/g, "").toLowerCase() : "";
     const autoClientId = normMac ? (macToClient.get(normMac) ?? null) : null;
 
-    const [onu] = await tx<{ id: string }[]>`
+    const [onu] = await tx<{ id: string; client_id: string | null }[]>`
       INSERT INTO olt_onus (
         tenant_id, olt_id, pon_port, onu_index, mac_address, serial_number, vendor, vlan, ip_address,
         status, rx_power_dbm, tx_power_dbm, weak_signal, distance_meters,
@@ -257,21 +277,65 @@ export async function syncOltOnus(
         last_down_cause = EXCLUDED.last_down_cause,
         last_seen_at = COALESCE(EXCLUDED.last_seen_at, olt_onus.last_seen_at),
         updated_at = now()
-      RETURNING id`;
+      RETURNING id, client_id`;
+
+    const onuLabel = r.serialNumber ?? r.macAddress ?? `ONU-${r.onuIndex}`;
+    const linkedClientId = onu!.client_id ?? autoClientId;
 
     if (rx !== null) {
       const [histAvg] = await tx<{ avg_rx: number | null }[]>`
         SELECT AVG(rx_power_dbm) AS avg_rx
         FROM olt_optical_history
         WHERE onu_id = ${onu!.id} AND rx_power_dbm IS NOT NULL AND recorded_at >= now() - interval '7 days'`;
-      if (histAvg?.avg_rx !== null && histAvg?.avg_rx !== undefined && Number(histAvg.avg_rx) - rx >= 3) {
+      const avg7d = histAvg?.avg_rx !== null && histAvg?.avg_rx !== undefined ? Math.round(Number(histAvg.avg_rx) * 100) / 100 : null;
+      const dropDb = avg7d !== null ? Math.round((avg7d - rx) * 100) / 100 : null;
+      const watchlist = (dropDb !== null && dropDb >= 3) || (r.status === "online" && rx < -25);
+      await tx`UPDATE olt_onus SET watchlist = ${watchlist} WHERE id = ${onu!.id}`;
+
+      if (dropDb !== null && dropDb >= 3) {
         await tx`
           INSERT INTO olt_alerts (tenant_id, olt_id, onu_id, alert_type, message_key, details)
-          VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'power_drop_3db', 'onu_power_drop_3db', ${tx.json({ avg7d: Math.round(Number(histAvg.avg_rx) * 100) / 100, currentRx: rx } as unknown as never)})`;
+          VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'power_drop_3db', 'onu_power_drop_3db', ${tx.json({ avg7d, currentRx: rx, dropDb } as unknown as never)})`;
+        await raiseOrUpdateNetworkAlert(tx, {
+          tenantId,
+          category: "olt",
+          alertType: "power_drop_3db",
+          severity: "warning",
+          dedupKey: `onu:${onu!.id}:degradation`,
+          oltId,
+          onuId: onu!.id,
+          clientId: linkedClientId,
+          deviceName: olt.name,
+          deviceIp: olt.host,
+          ponPort: r.ponPort,
+          onuLabel,
+          reasonKey: "onu_power_drop_3db",
+          reasonText: `Optical signal dropped by ${dropDb} dB over 7 days`,
+          details: { avg7d, currentRx: rx, dropDb, watchlist: true },
+        });
       } else if (r.status === "online" && rx < -25 && rx >= -27) {
         await tx`
           INSERT INTO olt_alerts (tenant_id, olt_id, onu_id, alert_type, message_key, details)
           VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'below_minus_25', 'onu_below_minus_25', ${tx.json({ rxPowerDbm: rx } as unknown as never)})`;
+        await raiseOrUpdateNetworkAlert(tx, {
+          tenantId,
+          category: "olt",
+          alertType: "below_minus_25",
+          severity: "warning",
+          dedupKey: `onu:${onu!.id}:degradation`,
+          oltId,
+          onuId: onu!.id,
+          clientId: linkedClientId,
+          deviceName: olt.name,
+          deviceIp: olt.host,
+          ponPort: r.ponPort,
+          onuLabel,
+          reasonKey: "onu_below_minus_25",
+          reasonText: `Optical signal trending below -25 dBm (${rx} dBm)`,
+          details: { rxPowerDbm: rx, watchlist: true },
+        });
+      } else if (r.status === "online" && rx >= -25 && (dropDb === null || dropDb < 3)) {
+        await resolveNetworkAlertByDedup(tx, tenantId, `onu:${onu!.id}:degradation`);
       }
     }
 
@@ -280,18 +344,89 @@ export async function syncOltOnus(
         INSERT INTO olt_optical_history (tenant_id, onu_id, granularity, rx_power_dbm, tx_power_dbm)
         VALUES (${tenantId}, ${onu!.id}, 'raw', ${rx}, ${txPwr})`;
     }
-    if (weak) {
+    if (weak && rx !== null) {
+      const weakSeverity = rx < -30 ? "critical" : "warning";
       await tx`
         INSERT INTO olt_alerts (tenant_id, olt_id, onu_id, alert_type, message_key, details)
         VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'weak_signal', 'onu_weak_signal', ${tx.json({ rxPowerDbm: rx } as unknown as never)})`;
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId,
+        category: "olt",
+        alertType: "weak_signal",
+        severity: weakSeverity,
+        dedupKey: `onu:${onu!.id}:weak_signal`,
+        oltId,
+        onuId: onu!.id,
+        clientId: linkedClientId,
+        deviceName: olt.name,
+        deviceIp: olt.host,
+        ponPort: r.ponPort,
+        onuLabel,
+        reasonKey: rx < -30 ? "onu_weak_signal_critical" : "onu_weak_signal",
+        reasonText: rx < -30 ? `Critical weak optical signal (${rx} dBm)` : `Weak optical signal (${rx} dBm)`,
+        details: { rxPowerDbm: rx },
+      });
+    } else if (r.status === "online" && rx !== null && rx >= -27) {
+      await resolveNetworkAlertByDedup(tx, tenantId, `onu:${onu!.id}:weak_signal`);
     }
+
+    if (r.status === "dying_gasp") {
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId,
+        category: "olt",
+        alertType: "power_off",
+        severity: "warning",
+        dedupKey: `onu:${onu!.id}:power_off`,
+        oltId,
+        onuId: onu!.id,
+        clientId: linkedClientId,
+        deviceName: olt.name,
+        deviceIp: olt.host,
+        ponPort: r.ponPort,
+        onuLabel,
+        reasonKey: "onu_power_off",
+        reasonText: "ONU reported dying-gasp power off",
+        details: { ponPort: r.ponPort },
+      });
+    } else if (r.status === "online") {
+      await resolveNetworkAlertByDedup(tx, tenantId, `onu:${onu!.id}:power_off`);
+    }
+
     if (diag?.causeKey === "fiber_cut" && !alertedFiberPons.has(r.ponPort)) {
       alertedFiberPons.add(r.ponPort);
       await tx`
         INSERT INTO olt_alerts (tenant_id, olt_id, onu_id, alert_type, message_key, details)
-        VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'fiber_cut', 'pon_fiber_cut', ${tx.json({ ponPort: r.ponPort, cutLocationHintMeters: diag.cutLocationHintMeters ?? null } as unknown as never)})`;
+        VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'fiber_cut', 'pon_fiber_cut', ${tx.json({ ponPort: r.ponPort, offlineCount: offlineNoGasp.length, totalOnPon: ponList.length, cutLocationHintMeters: diag.cutLocationHintMeters ?? null } as unknown as never)})`;
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId,
+        category: "olt",
+        alertType: "fiber_cut",
+        severity: "critical",
+        dedupKey: `pon:${oltId}:${r.ponPort}:fiber_cut`,
+        oltId,
+        onuId: null,
+        clientId: null,
+        deviceName: olt.name,
+        deviceIp: olt.host,
+        ponPort: r.ponPort,
+        onuLabel: `${offlineNoGasp.length} / ${ponList.length} ONUs`,
+        reasonKey: "pon_fiber_cut",
+        reasonText: `Fiber cut on ${r.ponPort}: ${offlineNoGasp.length} of ${ponList.length} ONUs offline`,
+        details: {
+          ponPort: r.ponPort,
+          offlineCount: offlineNoGasp.length,
+          totalOnPon: ponList.length,
+          cutLocationHintMeters: diag.cutLocationHintMeters ?? null,
+        },
+      });
     }
     synced++;
+  }
+
+  for (const ponPort of ponGroups.keys()) {
+    if (!alertedFiberPons.has(ponPort)) {
+      await resolveNetworkAlertByDedup(tx, tenantId, `pon:${oltId}:${ponPort}:fiber_cut`);
+    }
   }
 
   await tx`
@@ -325,6 +460,7 @@ export async function rollupOpticalHistory(tx: Tx, tenantId: string) {
 export async function pollTenantOlts(tx: Tx, tenantId: string, kek: Buffer) {
   const olts = await tx<{
     id: string;
+    name: string;
     host: string;
     snmp_port: number;
     connection_method: "auto" | "snmp" | "telnet";
@@ -332,7 +468,7 @@ export async function pollTenantOlts(tx: Tx, tenantId: string, kek: Buffer) {
     snmp_community_enc: Buffer | null;
     password_enc: Buffer | null;
   }[]>`
-    SELECT id, host, snmp_port, connection_method, username, snmp_community_enc, password_enc
+    SELECT id, name, host, snmp_port, connection_method, username, snmp_community_enc, password_enc
     FROM olts
     WHERE tenant_id = ${tenantId} AND consecutive_auth_failures = 0`;
   if (olts.length === 0) return [];
@@ -358,6 +494,7 @@ export async function pollTenantOlts(tx: Tx, tenantId: string, kek: Buffer) {
             brand = ${probe.brand}, pon_type = ${probe.ponType},
             consecutive_auth_failures = 0, last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL
         WHERE id = ${o.id}`;
+      await resolveOltConnectivityAlert(tx, tenantId, o.id);
       results.push({ id: o.id, ok: true });
     } else if (probe.reasonKey === "bad_credentials") {
       await tx`
@@ -368,6 +505,19 @@ export async function pollTenantOlts(tx: Tx, tenantId: string, kek: Buffer) {
       await tx`
         INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
         VALUES (${tenantId}, ${o.id}, 'login_failed', 'olt_login_failed', ${tx.json({ error: probe.detail } as unknown as never)})`;
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId,
+        category: "olt",
+        alertType: "login_failed",
+        severity: "critical",
+        dedupKey: `olt:${o.id}:connectivity`,
+        oltId: o.id,
+        deviceName: o.name,
+        deviceIp: o.host,
+        reasonKey: "olt_login_failed",
+        reasonText: probe.detail ?? "OLT login failed (invalid credentials or SNMP community)",
+        details: { error: probe.detail ?? "Login failed" },
+      });
       results.push({ id: o.id, ok: false, reasonKey: "bad_credentials" });
     } else {
       await tx`
@@ -377,6 +527,19 @@ export async function pollTenantOlts(tx: Tx, tenantId: string, kek: Buffer) {
       await tx`
         INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
         VALUES (${tenantId}, ${o.id}, 'olt_down', 'olt_pop_down', '{}'::jsonb)`;
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId,
+        category: "olt",
+        alertType: "olt_down",
+        severity: "critical",
+        dedupKey: `olt:${o.id}:connectivity`,
+        oltId: o.id,
+        deviceName: o.name,
+        deviceIp: o.host,
+        reasonKey: "olt_pop_down",
+        reasonText: probe.detail ?? "OLT unreachable / POP down",
+        details: { error: probe.detail ?? "Unreachable" },
+      });
       results.push({ id: o.id, ok: false, reasonKey: "unreachable" });
     }
   }

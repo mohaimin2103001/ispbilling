@@ -37,6 +37,24 @@ interface DashboardData {
   smsBalancePaisa: number;
   routers: RouterSummary[];
   routerSync: RouterSummary | null;
+  networkAlertsSummary?: {
+    activeAlerts: number;
+    mikrotikAlerts: number;
+    oltOnuAlerts: number;
+    critical: number;
+    acknowledgedToday: number;
+  };
+  activeNetworkAlerts?: {
+    id: string;
+    category: "mikrotik" | "olt";
+    alertType: string;
+    severity: "critical" | "warning" | "info";
+    deviceName: string;
+    ponPort?: string | null;
+    onuLabel?: string | null;
+    reasonText: string;
+    startedAt: string;
+  }[];
   oltAlerts?: { id: string; oltName: string; ponPort?: string | null; onuSerial?: string | null; alertType: string; createdAt: string }[];
   expiryForecast: { date: string; count: number; totalBillPaisa: number }[];
   actionCounters: {
@@ -235,17 +253,21 @@ export default function DashboardPage() {
             )}
           </div>
 
-          {d.oltAlerts && d.oltAlerts.length > 0 && (
-            <div className="banner" style={{ marginTop: 10, borderColor: "var(--red)" }}>
-              <div>
-                <strong>{t(lang, "oltAlertsBanner")}:</strong>{" "}
-                {d.oltAlerts.slice(0, 3).map((a) => (
-                  <span key={a.id} className="pill red" style={{ marginLeft: 6 }}>
-                    {a.oltName} · {a.alertType}
-                  </span>
+          {d.networkAlertsSummary && (d.networkAlertsSummary.activeAlerts > 0 || d.networkAlertsSummary.critical > 0) && (
+            <div className="banner" style={{ marginTop: 10, borderColor: d.networkAlertsSummary.critical > 0 ? "var(--red)" : "var(--amber)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <strong>{t(lang, "activeNetworkAlertsLabel")}:</strong>
+                <Link className="pill red" style={{ textDecoration: "none" }} href="/alerts/">
+                  {lang === "bn" ? String(d.networkAlertsSummary.activeAlerts).replace(/\d/g, (x) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(x)]!) : d.networkAlertsSummary.activeAlerts} {t(lang, "alertStateActive")}
+                  {d.networkAlertsSummary.critical > 0 ? ` · ${lang === "bn" ? String(d.networkAlertsSummary.critical).replace(/\d/g, (x) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(x)]!) : d.networkAlertsSummary.critical} ${t(lang, "criticalAlertsLabel")}` : ""}
+                </Link>
+                {(d.activeNetworkAlerts ?? []).slice(0, 3).map((a) => (
+                  <Link key={a.id} href="/alerts/" className={`pill ${a.severity === "critical" ? "red" : a.severity === "warning" ? "amber" : "blue"}`} style={{ textDecoration: "none" }}>
+                    {a.deviceName} · {t(lang, `alertType_${a.alertType}` as Parameters<typeof t>[1]) === `alertType_${a.alertType}` ? a.alertType : t(lang, `alertType_${a.alertType}` as Parameters<typeof t>[1])}
+                  </Link>
                 ))}
               </div>
-              <Link className="sc-btn" href="/olt/">{t(lang, "olt")}</Link>
+              <Link className="sc-btn" href="/alerts/">{t(lang, "viewAlertCenter")}</Link>
             </div>
           )}
 

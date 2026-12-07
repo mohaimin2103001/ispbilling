@@ -1,8 +1,13 @@
 import { decrypt } from "@isp/crypto";
 import { dhakaToday } from "@isp/domain";
+import {
+  classifyRouterErrorReason,
+  raiseOrUpdateNetworkAlert,
+  resolveRouterConnectivityAlert,
+} from "./alerts.js";
 import { appendActivity } from "./ledger.js";
 import { syncRouterUsersLive } from "./mikrotik-service.js";
-import { withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
+import { RouterOsError, withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
 import { unwrapDekFromMaster } from "./seed-helpers.js";
 import type { Tx } from "./tenant.js";
 
@@ -176,14 +181,32 @@ export async function pollRouterActiveSessions(
   kek: Buffer,
   now = new Date(),
 ): Promise<{ ok: boolean; activeCount?: number; opened?: number; closed?: number; error?: string }> {
+  const [routerMeta] = await tx<{ id: string; name: string; host: string; status: string }[]>`
+    SELECT id, name, host, status FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  if (!routerMeta) return { ok: false, error: "router_not_found" };
+
   let opts: RouterConnectOpts;
   try {
     opts = await getRouterConnectOpts(tx, tenantId, routerId, kek);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    const classified = classifyRouterErrorReason(e instanceof RouterOsError ? e.reasonKey : "unreachable", msg);
     await tx`
-      UPDATE routers SET poll_reachable = false, last_polled_at = ${now}, last_poll_error = ${msg}
+      UPDATE routers SET poll_reachable = false, last_polled_at = ${now}, last_poll_error = ${classified.reasonText}
       WHERE id = ${routerId}`;
+    await raiseOrUpdateNetworkAlert(tx, {
+      tenantId,
+      category: "mikrotik",
+      alertType: "router_unreachable",
+      severity: "critical",
+      dedupKey: `router:${routerId}:down`,
+      routerId,
+      deviceName: routerMeta.name,
+      deviceIp: routerMeta.host,
+      reasonKey: classified.reasonKey,
+      reasonText: classified.reasonText,
+      details: { detail: msg, routerStatus: routerMeta.status === "unknown" ? "unknown" : "down" },
+    });
     return { ok: false, error: msg };
   }
 
@@ -226,10 +249,24 @@ export async function pollRouterActiveSessions(
     pppLogs = res.logs;
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    const classified = classifyRouterErrorReason(e instanceof RouterOsError ? e.reasonKey : "unreachable", msg);
     // Do NOT close open_sessions when router is unreachable; mark poll_reachable = false -> Unknown
     await tx`
-      UPDATE routers SET poll_reachable = false, status = 'failed', last_polled_at = ${now}, last_poll_error = ${msg}
+      UPDATE routers SET poll_reachable = false, status = 'failed', last_polled_at = ${now}, last_poll_error = ${classified.reasonText}
       WHERE id = ${routerId}`;
+    await raiseOrUpdateNetworkAlert(tx, {
+      tenantId,
+      category: "mikrotik",
+      alertType: "router_unreachable",
+      severity: "critical",
+      dedupKey: `router:${routerId}:down`,
+      routerId,
+      deviceName: routerMeta.name,
+      deviceIp: routerMeta.host,
+      reasonKey: classified.reasonKey,
+      reasonText: classified.reasonText,
+      details: { detail: msg, routerStatus: "down" },
+    });
     return { ok: false, error: msg };
   }
 
@@ -238,6 +275,7 @@ export async function pollRouterActiveSessions(
     SET poll_reachable = true, last_polled_at = ${now}, last_poll_error = NULL,
         status = 'connected', last_seen = ${now}
     WHERE id = ${routerId}`;
+  await resolveRouterConnectivityAlert(tx, tenantId, routerId);
 
   const existingRows = await tx<OpenSessionRow[]>`
     SELECT id::text, router_id, client_id, pppoe_username, host(assigned_ip) AS assigned_ip, mac_address,

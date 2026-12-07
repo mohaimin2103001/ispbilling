@@ -1,58 +1,210 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatNum, formatStatusLabel } from "../../lib/format";
-import { t } from "../../lib/i18n";
+import { formatNum } from "../../lib/format";
+import { t, type Lang } from "../../lib/i18n";
 
-interface OltAlertRow {
-  id: string;
-  oltName?: string;
-  onuSerial?: string;
-  ponPort?: string;
-  clientName?: string | null;
-  pppoeUsername?: string | null;
-  alertType: string;
-  rxPowerDbm?: number | null;
+interface AlertSummary {
+  activeAlerts: number;
+  mikrotikAlerts: number;
+  oltOnuAlerts: number;
+  critical: number;
+  acknowledgedToday: number;
 }
 
-interface RouterRow {
+interface OpenAlertRow {
   id: string;
-  name: string;
-  host: string;
-  status: string;
-  lastError?: string | null;
+  category: "mikrotik" | "olt";
+  alertType: string;
+  severity: "critical" | "warning" | "info";
+  state: "active" | "acknowledged";
+  routerId: string | null;
+  oltId: string | null;
+  onuId: string | null;
+  clientId: string | null;
+  deviceName: string;
+  deviceIp: string | null;
+  routerStatus: string | null;
+  ponPort: string | null;
+  onuLabel: string | null;
+  pppoeUsername: string | null;
+  clientName: string | null;
+  reasonKey: string;
+  reasonText: string;
+  details: Record<string, unknown>;
+  startedAt: string;
+  lastSeenAt: string;
+  acknowledgedBy: string | null;
+  acknowledgedByName: string | null;
+  acknowledgedAt: string | null;
 }
 
-interface RouterAlertRow {
+interface ResolvedAlertRow {
   id: string;
-  routerName: string;
+  category: "mikrotik" | "olt";
   alertType: string;
-  message: string;
-  createdAt: string;
+  severity: "critical" | "warning" | "info";
+  deviceName: string;
+  deviceIp: string | null;
+  ponPort: string | null;
+  onuLabel: string | null;
+  reasonKey: string;
+  reasonText: string;
+  details: Record<string, unknown>;
+  startedAt: string;
+  resolvedAt: string;
+  durationSeconds: number;
+}
+
+type FilterTab = "all" | "mikrotik" | "olt" | "critical" | "acknowledged";
+
+function sevPillClass(severity: string): string {
+  if (severity === "critical") return "pill red";
+  if (severity === "warning") return "pill amber";
+  return "pill blue";
+}
+
+function formatDateTime(iso: string, lang: Lang): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString(lang === "bn" ? "bn-BD" : "en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatAgo(iso: string, lang: Lang): string {
+  const diffMin = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 60000));
+  if (diffMin < 1) return t(lang, "alertAgoJustNow");
+  if (diffMin < 60) return `${formatNum(diffMin, lang)} ${t(lang, "alertAgoMin")}`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${formatNum(diffHr, lang)} ${t(lang, "alertAgoHr")}`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${formatNum(diffDay, lang)} ${t(lang, "alertAgoDay")}`;
+}
+
+function formatDuration(sec: number, lang: Lang): string {
+  if (sec < 60) return `${formatNum(sec, lang)} ${t(lang, "alertDurSec")}`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${formatNum(min, lang)} ${t(lang, "alertDurMin")}`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0
+    ? `${formatNum(hr, lang)} ${t(lang, "alertDurHr")} ${formatNum(remMin, lang)} ${t(lang, "alertDurMin")}`
+    : `${formatNum(hr, lang)} ${t(lang, "alertDurHr")}`;
+}
+
+function localizedType(alertType: string, lang: Lang): string {
+  const key = `alertType_${alertType}` as Parameters<typeof t>[1];
+  const val = t(lang, key);
+  return val === key ? alertType : val;
+}
+
+function localizedReason(a: { reasonKey: string; reasonText: string; details?: Record<string, unknown> }, lang: Lang): string {
+  if (a.reasonKey === "auto_heal_restore" && a.details?.pppoeUsername) {
+    const base = t(lang, "alertReason_auto_heal_restore");
+    return `${base} (${String(a.details.pppoeUsername)})`;
+  }
+  const key = `alertReason_${a.reasonKey}` as Parameters<typeof t>[1];
+  const mapped = t(lang, key);
+  if (mapped !== key) return mapped;
+  return lang === "bn" ? formatNum(a.reasonText, lang) : a.reasonText;
+}
+
+function formatOltValue(a: OpenAlertRow, lang: Lang): string {
+  const d = a.details ?? {};
+  if ((a.alertType === "weak_signal" || a.alertType === "below_minus_25") && d.rxPowerDbm != null) {
+    return `${formatNum(Number(d.rxPowerDbm), lang)} dBm`;
+  }
+  if (a.alertType === "power_drop_3db" && d.dropDb != null) {
+    return `${formatNum(Number(d.dropDb), lang)} dB ${t(lang, "alertInSevenDays")}`;
+  }
+  if (a.alertType === "fiber_cut" && d.offlineCount != null && d.totalOnPon != null) {
+    return `${formatNum(Number(d.offlineCount), lang)}/${formatNum(Number(d.totalOnPon), lang)} ${t(lang, "alertOnusDownSuffix")}`;
+  }
+  return "—";
+}
+
+function routerStatusBadge(a: OpenAlertRow, lang: Lang): { label: string; cls: string } {
+  const raw = String(a.details?.routerStatus ?? a.routerStatus ?? "").toLowerCase();
+  if (raw === "unknown") return { label: t(lang, "alertStatusUnknown"), cls: "pill gray" };
+  if (raw === "connected") return { label: t(lang, "alertStatusConnected"), cls: "pill blue" };
+  if (a.alertType === "router_unreachable" || raw === "down" || raw === "offline") {
+    return { label: t(lang, "alertStatusDown"), cls: sevPillClass(a.severity) };
+  }
+  return { label: t(lang, "alertStatusFailed"), cls: sevPillClass(a.severity) };
 }
 
 export default function AlertsPage() {
-  const { lang } = useAppShell();
-  const [oltAlerts, setOltAlerts] = useState<OltAlertRow[]>([]);
-  const [routers, setRouters] = useState<RouterRow[]>([]);
-  const [routerAlerts, setRouterAlerts] = useState<RouterAlertRow[]>([]);
+  const { lang, me } = useAppShell();
+  const [summary, setSummary] = useState<AlertSummary>({
+    activeAlerts: 0,
+    mikrotikAlerts: 0,
+    oltOnuAlerts: 0,
+    critical: 0,
+    acknowledgedToday: 0,
+  });
+  const [openAlerts, setOpenAlerts] = useState<OpenAlertRow[]>([]);
+  const [resolvedAlerts, setResolvedAlerts] = useState<ResolvedAlertRow[]>([]);
+  const [tab, setTab] = useState<FilterTab>("all");
+  const [ackingId, setAckingId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  useEffect(() => {
-    Promise.all([
-      api<{ items: OltAlertRow[] }>("/v1/merchant/olts/alerts").then((r) => setOltAlerts(r.items)).catch(() => {}),
-      api<{ items: RouterRow[] }>("/v1/merchant/routers").then((r) => setRouters(r.items.filter((x) => x.status === "failed" || x.status === "offline"))).catch(() => {}),
-      api<{ items: RouterAlertRow[] }>("/v1/merchant/routers/alerts").then((r) => setRouterAlerts(r.items)).catch(() => {}),
-    ]).catch((e: Error) => setErr(e.message));
+  const canAck = !me || me.role === "merchant" || me.permissions.includes("mikrotik.manage") || me.permissions.includes("olt.manage");
+
+  const load = useCallback(() => {
+    api<{ summary: AlertSummary; open: OpenAlertRow[]; resolved: ResolvedAlertRow[] }>("/v1/merchant/alerts")
+      .then((res) => {
+        setSummary(res.summary);
+        setOpenAlerts(res.open);
+        setResolvedAlerts(res.resolved);
+        setErr(null);
+      })
+      .catch((e: Error) => setErr(e.message));
   }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const acknowledge = async (id: string) => {
+    setAckingId(id);
+    setErr(null);
+    try {
+      await api(`/v1/merchant/alerts/${id}/acknowledge`, { method: "POST" });
+      load();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("alerts-updated"));
+      }
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setAckingId(null);
+    }
+  };
+
+  const matchesTab = (a: OpenAlertRow) => {
+    if (tab === "all") return true;
+    if (tab === "mikrotik") return a.category === "mikrotik";
+    if (tab === "olt") return a.category === "olt";
+    if (tab === "critical") return a.severity === "critical";
+    if (tab === "acknowledged") return a.state === "acknowledged";
+    return true;
+  };
+
+  const mikrotikRows = openAlerts.filter((a) => a.category === "mikrotik" && matchesTab(a));
+  const oltRows = openAlerts.filter((a) => a.category === "olt" && matchesTab(a));
 
   return (
     <Shell>
-      <div className="toolbar" style={{ marginBottom: 14 }}>
+      <div className="toolbar" style={{ marginBottom: 14, alignItems: "center" }}>
         <h2 style={{ margin: 0 }}>{t(lang, "alertsTitle")}</h2>
-        <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+        <div style={{ marginLeft: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
           <Link className="sc-btn" href="/olt/">{t(lang, "olt")}</Link>
           <Link className="sc-btn" href="/network-diagram/">{t(lang, "networkDiagramNav")}</Link>
           <Link className="sc-btn" href="/mikrotik/">{t(lang, "mikrotik")}</Link>
@@ -61,101 +213,267 @@ export default function AlertsPage() {
 
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
+      {/* Part 1: 5 Summary Cards */}
       <div className="stats" style={{ marginBottom: 16 }}>
-        <div className="stat">
-          <div className="k">{t(lang, "oltSignalAlertsTitle")}</div>
-          <div className="v" style={{ color: oltAlerts.length > 0 ? "var(--red)" : "var(--green-600)" }}>
-            {formatNum(oltAlerts.length, lang)}
+        <div className="stat clickable" onClick={() => setTab("all")}>
+          <div className="k">{t(lang, "alertActiveCard")}</div>
+          <div className="v" style={{ color: summary.activeAlerts > 0 ? "var(--red)" : "var(--green-600)" }}>
+            {formatNum(summary.activeAlerts, lang)}
           </div>
         </div>
-        <div className="stat">
-          <div className="k">{t(lang, "routerStatusAlertsTitle")}</div>
-          <div className="v" style={{ color: routers.length > 0 ? "var(--amber, #d97706)" : "var(--green-600)" }}>
-            {formatNum(routers.length, lang)}
+        <div className="stat clickable" onClick={() => setTab("mikrotik")}>
+          <div className="k">{t(lang, "alertMikrotikCard")}</div>
+          <div className="v" style={{ color: summary.mikrotikAlerts > 0 ? "var(--amber)" : "var(--green-600)" }}>
+            {formatNum(summary.mikrotikAlerts, lang)}
           </div>
+        </div>
+        <div className="stat clickable" onClick={() => setTab("olt")}>
+          <div className="k">{t(lang, "alertOltOnuCard")}</div>
+          <div className="v" style={{ color: summary.oltOnuAlerts > 0 ? "var(--amber)" : "var(--green-600)" }}>
+            {formatNum(summary.oltOnuAlerts, lang)}
+          </div>
+        </div>
+        <div className="stat clickable" onClick={() => setTab("critical")}>
+          <div className="k">{t(lang, "alertCriticalCard")}</div>
+          <div className="v" style={{ color: summary.critical > 0 ? "var(--red)" : "var(--green-600)" }}>
+            {formatNum(summary.critical, lang)}
+          </div>
+        </div>
+        <div className="stat clickable" onClick={() => setTab("acknowledged")}>
+          <div className="k">{t(lang, "alertAckTodayCard")}</div>
+          <div className="v">{formatNum(summary.acknowledgedToday, lang)}</div>
         </div>
       </div>
 
-      {oltAlerts.length === 0 && routers.length === 0 && routerAlerts.length === 0 && (
+      {/* Part 1: Filter Tabs */}
+      <div className="toolbar" style={{ marginBottom: 14 }}>
+        {(["all", "mikrotik", "olt", "critical", "acknowledged"] as FilterTab[]).map((k) => {
+          const labelKey =
+            k === "all" ? "alertTabAll"
+              : k === "mikrotik" ? "alertTabMikrotik"
+                : k === "olt" ? "alertTabOlt"
+                  : k === "critical" ? "alertTabCritical"
+                    : "alertTabAck";
+          return (
+            <button
+              key={k}
+              type="button"
+              className={`sc-btn ${tab === k ? "primary" : ""}`}
+              onClick={() => setTab(k)}
+            >
+              {t(lang, labelKey)}
+            </button>
+          );
+        })}
+      </div>
+
+      {openAlerts.length === 0 && (
         <div className="banner" style={{ marginBottom: 16 }}>{t(lang, "allHealthyMsg")}</div>
       )}
 
-      <div className="grid-2">
-        <div className="card">
-          <h3>{t(lang, "oltSignalAlertsTitle")}</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>OLT</th>
-                  <th>PON / ONU</th>
-                  <th>PPPoE</th>
-                  <th>{t(lang, "statusCol")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {oltAlerts.map((a) => (
+      {/* Part 2: MikroTik Router Alerts */}
+      <div className="card" style={{ marginBottom: 16 }}>
+        <h3>{t(lang, "routerStatusAlertsTitle")} ({formatNum(mikrotikRows.length, lang)})</h3>
+        <div className="table-wrap" style={{ marginTop: 10 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>{t(lang, "alertRouterNameCol")}</th>
+                <th>IP</th>
+                <th>{t(lang, "alertStatusCol")}</th>
+                <th>{t(lang, "alertReasonCol")}</th>
+                <th>{t(lang, "alertSinceCol")}</th>
+                <th>{t(lang, "alertStateCol")}</th>
+                <th>{t(lang, "alertActionsCol")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {mikrotikRows.map((a) => {
+                const st = routerStatusBadge(a, lang);
+                return (
                   <tr key={a.id}>
-                    <td>{a.oltName ?? "—"}</td>
-                    <td><code>{a.ponPort ?? "—"}</code> · {a.onuSerial ?? "—"}</td>
-                    <td>{a.pppoeUsername ?? a.clientName ?? "—"}</td>
-                    <td><span className="pill red">{a.alertType}{a.rxPowerDbm != null ? ` (${a.rxPowerDbm} dBm)` : ""}</span></td>
+                    <td>
+                      <strong>{a.deviceName}</strong>
+                      <div><span className={sevPillClass(a.severity)} style={{ marginTop: 4 }}>{localizedType(a.alertType, lang)}</span></div>
+                    </td>
+                    <td><code>{a.deviceIp ?? "—"}</code></td>
+                    <td><span className={st.cls}>{st.label}</span></td>
+                    <td>{localizedReason(a, lang)}</td>
+                    <td style={{ fontSize: 12.5 }}>
+                      <div>{formatDateTime(a.startedAt, lang)}</div>
+                      <div style={{ color: "var(--muted)" }}>{formatAgo(a.startedAt, lang)}</div>
+                    </td>
+                    <td>
+                      {a.state === "acknowledged" ? (
+                        <div>
+                          <span className="pill gray">{t(lang, "alertStateAck")}</span>
+                          <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
+                            {t(lang, "alertAcknowledgedBy")} {a.acknowledgedByName ?? "—"}
+                            {a.acknowledgedAt ? ` · ${formatDateTime(a.acknowledgedAt, lang)}` : ""}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className={sevPillClass(a.severity)}>{t(lang, "alertStateActive")}</span>
+                      )}
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {a.state === "active" && canAck && (
+                          <button
+                            type="button"
+                            className="sc-btn"
+                            disabled={ackingId === a.id}
+                            onClick={() => acknowledge(a.id)}
+                          >
+                            {t(lang, "alertAckBtn")}
+                          </button>
+                        )}
+                        {a.routerId && (
+                          <Link className="sc-btn" href={`/mikrotik/?routerId=${encodeURIComponent(a.routerId)}`}>
+                            {t(lang, "alertViewRouterBtn")}
+                          </Link>
+                        )}
+                      </div>
+                    </td>
                   </tr>
-                ))}
-                {oltAlerts.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div className="card">
-          <h3>{t(lang, "routerStatusAlertsTitle")}</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>{t(lang, "nameCol")}</th>
-                  <th>IP</th>
-                  <th>{t(lang, "statusCol")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {routers.map((r) => (
-                  <tr key={r.id}>
-                    <td>{r.name}</td>
-                    <td><code>{r.host}</code></td>
-                    <td><span className="pill red">{formatStatusLabel(r.status, lang)}</span></td>
-                  </tr>
-                ))}
-                {routers.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
+                );
+              })}
+              {mikrotikRows.length === 0 && (
+                <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>
+              )}
+            </tbody>
+          </table>
         </div>
       </div>
 
-      {routerAlerts.length > 0 && (
-        <div className="card" style={{ marginTop: 16 }}>
-          <h3>{t(lang, "autoHealAlertsTitle")}</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
-            <table>
-              <thead>
-                <tr><th>MikroTik</th><th>{t(lang, "typeCol")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "dateCol")}</th></tr>
-              </thead>
-              <tbody>
-                {routerAlerts.map((a) => (
-                  <tr key={a.id}>
-                    <td>{a.routerName}</td>
-                    <td><code>{a.alertType}</code></td>
-                    <td>{a.message}</td>
-                    <td>{new Date(a.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+      {/* Part 3: OLT / ONU Alerts */}
+      <div className="card" style={{ marginBottom: 16 }}>
+        <h3>{t(lang, "oltSignalAlertsTitle")} ({formatNum(oltRows.length, lang)})</h3>
+        <div className="table-wrap" style={{ marginTop: 10 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>OLT</th>
+                <th>PON / ONU</th>
+                <th>PPPoE</th>
+                <th>{t(lang, "alertTypeCol")}</th>
+                <th>{t(lang, "alertValueCol")}</th>
+                <th>{t(lang, "alertSinceCol")}</th>
+                <th>{t(lang, "alertStateCol")}</th>
+                <th>{t(lang, "alertActionsCol")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {oltRows.map((a) => (
+                <tr key={a.id}>
+                  <td>
+                    <strong>{a.deviceName}</strong>
+                    {a.deviceIp && <div style={{ fontSize: 12, color: "var(--muted)" }}><code>{a.deviceIp}</code></div>}
+                  </td>
+                  <td>
+                    <code>{a.ponPort ?? "—"}</code>
+                    {a.onuLabel ? ` · ${a.onuLabel}` : ""}
+                  </td>
+                  <td>
+                    {a.clientId && a.pppoeUsername ? (
+                      <Link href={`/clients/profile/?id=${encodeURIComponent(a.clientId)}`} style={{ fontWeight: 700 }}>
+                        {a.pppoeUsername}
+                      </Link>
+                    ) : "—"}
+                  </td>
+                  <td>
+                    <span className={sevPillClass(a.severity)}>{localizedType(a.alertType, lang)}</span>
+                    <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>{localizedReason(a, lang)}</div>
+                  </td>
+                  <td><strong>{formatOltValue(a, lang)}</strong></td>
+                  <td style={{ fontSize: 12.5 }}>
+                    <div>{formatDateTime(a.startedAt, lang)}</div>
+                    <div style={{ color: "var(--muted)" }}>{formatAgo(a.startedAt, lang)}</div>
+                  </td>
+                  <td>
+                    {a.state === "acknowledged" ? (
+                      <div>
+                        <span className="pill gray">{t(lang, "alertStateAck")}</span>
+                        <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
+                          {t(lang, "alertAcknowledgedBy")} {a.acknowledgedByName ?? "—"}
+                          {a.acknowledgedAt ? ` · ${formatDateTime(a.acknowledgedAt, lang)}` : ""}
+                        </div>
+                      </div>
+                    ) : (
+                      <span className={sevPillClass(a.severity)}>{t(lang, "alertStateActive")}</span>
+                    )}
+                  </td>
+                  <td>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {a.state === "active" && canAck && (
+                        <button
+                          type="button"
+                          className="sc-btn"
+                          disabled={ackingId === a.id}
+                          onClick={() => acknowledge(a.id)}
+                        >
+                          {t(lang, "alertAckBtn")}
+                        </button>
+                      )}
+                      {a.oltId && (
+                        <Link
+                          className="sc-btn"
+                          href={a.onuId
+                            ? `/olt/?oltId=${encodeURIComponent(a.oltId)}&onuId=${encodeURIComponent(a.onuId)}`
+                            : `/olt/?oltId=${encodeURIComponent(a.oltId)}`}
+                        >
+                          {t(lang, "alertViewOnuBtn")}
+                        </Link>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {oltRows.length === 0 && (
+                <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>
+              )}
+            </tbody>
+          </table>
         </div>
-      )}
+      </div>
+
+      {/* Part 4: Resolved History */}
+      <div className="card">
+        <h3>{t(lang, "alertResolvedTitle")} ({formatNum(resolvedAlerts.length, lang)})</h3>
+        <div className="table-wrap" style={{ marginTop: 10 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>{t(lang, "alertDeviceCol")}</th>
+                <th>{t(lang, "alertTypeCol")}</th>
+                <th>{t(lang, "alertReasonCol")}</th>
+                <th>{t(lang, "alertStartedCol")}</th>
+                <th>{t(lang, "alertResolvedCol")}</th>
+                <th>{t(lang, "alertDurationCol")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {resolvedAlerts.map((a) => (
+                <tr key={a.id}>
+                  <td>
+                    <strong>{a.deviceName}</strong>
+                    {a.ponPort ? <span style={{ color: "var(--muted)", marginLeft: 6 }}><code>{a.ponPort}</code></span> : null}
+                    {a.onuLabel ? <span style={{ color: "var(--muted)", marginLeft: 6 }}>{a.onuLabel}</span> : null}
+                  </td>
+                  <td><span className={sevPillClass(a.severity)}>{localizedType(a.alertType, lang)}</span></td>
+                  <td>{localizedReason(a, lang)}</td>
+                  <td style={{ fontSize: 12.5 }}>{formatDateTime(a.startedAt, lang)}</td>
+                  <td style={{ fontSize: 12.5 }}>{formatDateTime(a.resolvedAt, lang)}</td>
+                  <td><span className="pill gray">{formatDuration(a.durationSeconds, lang)}</span></td>
+                </tr>
+              ))}
+              {resolvedAlerts.length === 0 && (
+                <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "alertNoResolved")}</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </Shell>
   );
 }

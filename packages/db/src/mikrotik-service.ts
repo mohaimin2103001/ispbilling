@@ -1,5 +1,10 @@
 import { decrypt, encrypt } from "@isp/crypto";
 import { dhakaToday } from "@isp/domain";
+import {
+  classifyRouterErrorReason,
+  raiseOrUpdateNetworkAlert,
+  resolveRouterConnectivityAlert,
+} from "./alerts.js";
 import { appendActivity } from "./ledger.js";
 import { RouterOsError, withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
 import { unwrapDekFromMaster } from "./seed-helpers.js";
@@ -47,8 +52,11 @@ export async function testUnsavedRouterConnection(opts: RouterConnectOpts) {
  * or exact failure reasonKey (unreachable | wrong_port | bad_credentials | api_disabled).
  */
 export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerId: string, kek: Buffer) {
-  const opts = await getRouterOpts(tx, tenantId, routerId, kek);
+  const [meta] = await tx<{ id: string; name: string; host: string }[]>`
+    SELECT id, name, host FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  if (!meta) throw new Error("router not found");
   try {
+    const opts = await getRouterOpts(tx, tenantId, routerId, kek);
     const info = await withRouterOs(opts, async (api) => {
       const [idRow] = await api.command(["/system/identity/print"]);
       const [resRow] = await api.command(["/system/resource/print"]);
@@ -66,14 +74,29 @@ export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerI
           routeros_version = ${info.version}, uptime = ${info.uptime},
           last_seen = now(), last_test_reason = 'ok'
       WHERE id = ${routerId}`;
+    await resolveRouterConnectivityAlert(tx, tenantId, routerId);
 
     return { ok: true as const, ...info };
   } catch (e) {
-    const reasonKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
+    const rawReasonKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
     const detail = e instanceof Error ? e.message : String(e);
+    const classified = classifyRouterErrorReason(rawReasonKey, detail);
     await tx`
-      UPDATE routers SET status = 'failed', last_test_reason = ${reasonKey} WHERE id = ${routerId}`;
-    return { ok: false as const, reasonKey, detail };
+      UPDATE routers SET status = 'failed', last_test_reason = ${classified.reasonKey} WHERE id = ${routerId}`;
+    await raiseOrUpdateNetworkAlert(tx, {
+      tenantId,
+      category: "mikrotik",
+      alertType: "router_test_failed",
+      severity: "critical",
+      dedupKey: `router:${routerId}:down`,
+      routerId,
+      deviceName: meta.name,
+      deviceIp: meta.host,
+      reasonKey: classified.reasonKey,
+      reasonText: classified.reasonText,
+      details: { detail, routerStatus: "failed" },
+    });
+    return { ok: false as const, reasonKey: classified.reasonKey, detail: classified.reasonText };
   }
 }
 
@@ -167,8 +190,8 @@ export async function syncRouterUsersLive(
   actorId: string | null,
   kek: Buffer,
 ) {
-  const [router] = await tx<{ id: string; branch_id: string | null; pop_id: string | null; auto_heal: boolean }[]>`
-    SELECT id, branch_id, pop_id, auto_heal FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  const [router] = await tx<{ id: string; name: string; host: string; branch_id: string | null; pop_id: string | null; auto_heal: boolean }[]>`
+    SELECT id, name, host, branch_id, pop_id, auto_heal FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
   if (!router) throw new Error("router not found");
 
   const [run] = await tx<{ id: string }[]>`
@@ -312,6 +335,20 @@ export async function syncRouterUsersLive(
           await tx`
             INSERT INTO router_alerts (tenant_id, router_id, client_id, alert_type, message)
             VALUES (${tenantId}, ${routerId}, ${c.id}, 'auto_heal_restore', ${`Auto-Heal restored PPPoE user ${c.pppoe_username} (${c.mikrotik_profile})`})`;
+          await raiseOrUpdateNetworkAlert(tx, {
+            tenantId,
+            category: "mikrotik",
+            alertType: "auto_heal_restore",
+            severity: "info",
+            dedupKey: `router:${routerId}:auto_heal:${c.id}`,
+            routerId,
+            clientId: c.id,
+            deviceName: router.name,
+            deviceIp: router.host,
+            reasonKey: "auto_heal_restore",
+            reasonText: `Auto-Heal restored PPPoE user ${c.pppoe_username} (${c.mikrotik_profile})`,
+            details: { pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, routerStatus: "connected" },
+          });
         }
       }
 
@@ -403,6 +440,7 @@ export async function syncRouterUsersLive(
           last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL,
           total_users = ${totalUsers}, online_users = ${onlineUsers}, offline_users = ${offlineUsers}
       WHERE id = ${routerId}`;
+    await resolveRouterConnectivityAlert(tx, tenantId, routerId);
 
     await appendActivity(tx, tenantId, {
       actorId,
@@ -431,8 +469,23 @@ export async function syncRouterUsersLive(
     await tx`
       UPDATE router_sync_runs SET status = 'failed', error_reason = ${reason}, finished_at = now() WHERE id = ${run!.id}`;
     if (reason !== "sync_packages_first") {
+      const rawKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
+      const classified = classifyRouterErrorReason(rawKey, reason);
       await tx`
-        UPDATE routers SET status = 'failed', poll_reachable = false, last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${reason} WHERE id = ${routerId}`;
+        UPDATE routers SET status = 'failed', poll_reachable = false, last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${classified.reasonText} WHERE id = ${routerId}`;
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId,
+        category: "mikrotik",
+        alertType: "router_sync_failed",
+        severity: "critical",
+        dedupKey: `router:${routerId}:down`,
+        routerId,
+        deviceName: router.name,
+        deviceIp: router.host,
+        reasonKey: classified.reasonKey,
+        reasonText: classified.reasonText,
+        details: { detail: reason, routerStatus: "failed" },
+      });
     }
     throw e;
   }

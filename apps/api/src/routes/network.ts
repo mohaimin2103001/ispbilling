@@ -1,6 +1,15 @@
 import { isResellerRole } from "@isp/authz";
 import { decrypt, encrypt, sha256Hex } from "@isp/crypto";
-import { appendActivity, probeOltStaged, runRouterUserSync, snmpGetSystemInfo, syncOltOnus, tenantTx } from "@isp/db";
+import {
+  appendActivity,
+  probeOltStaged,
+  raiseOrUpdateNetworkAlert,
+  resolveOltConnectivityAlert,
+  runRouterUserSync,
+  snmpGetSystemInfo,
+  syncOltOnus,
+  tenantTx,
+} from "@isp/db";
 import { detectOltVendorProfile, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -693,6 +702,7 @@ network.post("/olts/:id/test", requirePermission("olt.view"), async (c) => {
   const id = c.req.param("id");
   const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const [olt] = await tx<{
+      name: string;
       host: string;
       snmp_port: number;
       connection_method: "auto" | "snmp" | "telnet";
@@ -700,7 +710,7 @@ network.post("/olts/:id/test", requirePermission("olt.view"), async (c) => {
       snmp_community_enc: Buffer | null;
       password_enc: Buffer | null;
     }[]>`
-      SELECT host, snmp_port, connection_method, username, snmp_community_enc, password_enc
+      SELECT name, host, snmp_port, connection_method, username, snmp_community_enc, password_enc
       FROM olts WHERE id = ${id}`;
     if (!olt) throw new HTTPException(404, { message: "OLT not found" });
     const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
@@ -726,10 +736,39 @@ network.post("/olts/:id/test", requirePermission("olt.view"), async (c) => {
           consecutive_auth_failures = CASE WHEN ${probe.reasonKey === "bad_credentials"}::boolean THEN consecutive_auth_failures + 1 WHEN ${probe.ok}::boolean THEN 0 ELSE consecutive_auth_failures END,
           last_sync_error = ${probe.ok ? null : (probe.detail ?? "Connection failed")}
       WHERE id = ${id}`;
-    if (probe.reasonKey === "bad_credentials") {
+    if (probe.ok) {
+      await resolveOltConnectivityAlert(tx, user.tenantId, id);
+    } else if (probe.reasonKey === "bad_credentials") {
       await tx`
         INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
         VALUES (${user.tenantId}, ${id}, 'login_failed', 'olt_login_failed', ${tx.json({ detail: probe.detail } as unknown as never)})`;
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId: user.tenantId,
+        category: "olt",
+        alertType: "login_failed",
+        severity: "critical",
+        dedupKey: `olt:${id}:connectivity`,
+        oltId: id,
+        deviceName: olt.name,
+        deviceIp: olt.host,
+        reasonKey: "olt_login_failed",
+        reasonText: probe.detail ?? "OLT login failed (invalid credentials or SNMP community)",
+        details: { detail: probe.detail ?? "Login failed" },
+      });
+    } else {
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId: user.tenantId,
+        category: "olt",
+        alertType: "olt_down",
+        severity: "critical",
+        dedupKey: `olt:${id}:connectivity`,
+        oltId: id,
+        deviceName: olt.name,
+        deviceIp: olt.host,
+        reasonKey: "olt_pop_down",
+        reasonText: probe.detail ?? "OLT unreachable / POP down",
+        details: { detail: probe.detail ?? "Connection failed" },
+      });
     }
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
@@ -764,6 +803,7 @@ network.post("/olts/:id/sync-now", requirePermission("olt.manage"), async (c) =>
   const id = c.req.param("id");
   const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const [olt] = await tx<{
+      name: string;
       host: string;
       snmp_port: number;
       connection_method: "auto" | "snmp" | "telnet";
@@ -771,7 +811,7 @@ network.post("/olts/:id/sync-now", requirePermission("olt.manage"), async (c) =>
       snmp_community_enc: Buffer | null;
       password_enc: Buffer | null;
     }[]>`
-      SELECT host, snmp_port, connection_method, username, snmp_community_enc, password_enc
+      SELECT name, host, snmp_port, connection_method, username, snmp_community_enc, password_enc
       FROM olts WHERE id = ${id}`;
     if (!olt) throw new HTTPException(404, { message: "OLT not found" });
     const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
@@ -817,6 +857,19 @@ network.post("/olts/:id/sync-now", requirePermission("olt.manage"), async (c) =>
       await tx`
         INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
         VALUES (${user.tenantId}, ${id}, 'login_failed', 'olt_login_failed', ${tx.json({ error: probe.detail } as unknown as never)})`;
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId: user.tenantId,
+        category: "olt",
+        alertType: "login_failed",
+        severity: "critical",
+        dedupKey: `olt:${id}:connectivity`,
+        oltId: id,
+        deviceName: olt.name,
+        deviceIp: olt.host,
+        reasonKey: "olt_login_failed",
+        reasonText: probe.detail ?? "OLT login failed (invalid credentials or SNMP community)",
+        details: { error: probe.detail ?? "Login failed" },
+      });
     }
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
@@ -947,14 +1000,19 @@ network.get("/olts/onus/:onuId/history", requirePermission("olt.view"), async (c
 
 network.get("/olts/alerts", requirePermission("olt.view"), async (c) => {
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT a.id, a.olt_id AS "oltId", o.name AS "oltName", a.onu_id AS "onuId",
-           u.pon_port AS "ponPort", COALESCE(u.serial_number, u.mac_address) AS "onuSerial",
+    SELECT na.id, na.olt_id AS "oltId", COALESCE(o.name, na.device_name) AS "oltName", na.onu_id AS "onuId",
+           COALESCE(u.pon_port, na.pon_port) AS "ponPort",
+           COALESCE(u.serial_number, u.mac_address, na.onu_label) AS "onuSerial",
            u.rx_power_dbm AS "rxPowerDbm",
-           a.alert_type AS "alertType", a.message_key AS "messageKey", details, acknowledged, a.created_at AS "createdAt"
-    FROM olt_alerts a
-    JOIN olts o ON o.id = a.olt_id
-    LEFT JOIN olt_onus u ON u.id = a.onu_id
-    ORDER BY a.created_at DESC LIMIT 100`);
+           na.alert_type AS "alertType", na.severity, na.state,
+           na.reason_key AS "messageKey", na.reason_text AS "reasonText",
+           na.details, (na.state <> 'active') AS acknowledged,
+           na.started_at AS "createdAt"
+    FROM network_alerts na
+    LEFT JOIN olts o ON o.id = na.olt_id
+    LEFT JOIN olt_onus u ON u.id = na.onu_id
+    WHERE na.category = 'olt' AND na.state IN ('active', 'acknowledged')
+    ORDER BY na.started_at DESC LIMIT 100`);
   return c.json({ items });
 });
 
@@ -1081,10 +1139,10 @@ network.get("/network-diagram", requirePermission("olt.view"), async (c) => {
       createdAt: string;
     }[]>`
       SELECT id, olt_id AS "oltId", onu_id AS "onuId", alert_type AS "alertType",
-             message_key AS "messageKey", created_at AS "createdAt"
-      FROM olt_alerts
-      WHERE acknowledged = false AND alert_type IN ('fiber_cut', 'olt_down')
-      ORDER BY created_at DESC LIMIT 30`;
+             reason_key AS "messageKey", started_at AS "createdAt"
+      FROM network_alerts
+      WHERE state IN ('active', 'acknowledged') AND alert_type IN ('fiber_cut', 'olt_down', 'login_failed') AND olt_id IS NOT NULL
+      ORDER BY started_at DESC LIMIT 30`;
 
     const ponByOlt = new Map<string, { ponPort: string; onlineCount: number; totalCount: number; capacity: number }[]>();
     for (const p of ponAggs) {

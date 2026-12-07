@@ -6,6 +6,7 @@ import {
   collectPayment,
   collectPaymentV2,
   enqueue,
+  getNetworkAlertsSummary,
   pushClientSecretLive,
   tenantTx,
 } from "@isp/db";
@@ -193,16 +194,42 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       ? (routers.find((r) => r.id === routerId) ?? null)
       : (routers[0] ?? null);
 
-    const oltAlerts = await tx`
-      SELECT a.id, o.name AS "oltName", u.pon_port AS "ponPort",
-             COALESCE(u.serial_number, u.mac_address) AS "onuSerial",
-             a.alert_type AS "alertType", a.details, a.created_at AS "createdAt"
-      FROM olt_alerts a
-      JOIN olts o ON o.id = a.olt_id
-      LEFT JOIN olt_onus u ON u.id = a.onu_id
-      ORDER BY a.created_at DESC LIMIT 10`;
+    const networkAlertsSummary = await getNetworkAlertsSummary(tx, user.tenantId, branchScope);
 
-    return { t: t!, week, forecast, routers, routerSync, oltAlerts };
+    const activeNetworkAlerts = await tx`
+      SELECT na.id, na.category, na.alert_type AS "alertType", na.severity, na.state,
+             COALESCE(r.name, o.name, na.device_name) AS "deviceName",
+             COALESCE(u.pon_port, na.pon_port) AS "ponPort",
+             COALESCE(u.serial_number, u.mac_address, na.onu_label) AS "onuLabel",
+             na.reason_key AS "reasonKey", na.reason_text AS "reasonText",
+             na.started_at AS "startedAt"
+      FROM network_alerts na
+      LEFT JOIN routers r ON r.id = na.router_id
+      LEFT JOIN olts o ON o.id = na.olt_id
+      LEFT JOIN olt_onus u ON u.id = na.onu_id
+      WHERE na.state = 'active'
+        AND (
+          ${branchScope}::uuid IS NULL
+          OR r.branch_id = ${branchScope}
+          OR o.branch_id = ${branchScope}
+          OR (na.router_id IS NULL AND na.olt_id IS NULL)
+        )
+      ORDER BY CASE na.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, na.started_at DESC
+      LIMIT 10`;
+
+    const oltAlerts = await tx`
+      SELECT na.id, COALESCE(o.name, na.device_name) AS "oltName",
+             COALESCE(u.pon_port, na.pon_port) AS "ponPort",
+             COALESCE(u.serial_number, u.mac_address, na.onu_label) AS "onuSerial",
+             na.alert_type AS "alertType", na.severity, na.state,
+             na.reason_text AS "reasonText", na.details, na.started_at AS "createdAt"
+      FROM network_alerts na
+      LEFT JOIN olts o ON o.id = na.olt_id
+      LEFT JOIN olt_onus u ON u.id = na.onu_id
+      WHERE na.category = 'olt' AND na.state IN ('active', 'acknowledged')
+      ORDER BY na.started_at DESC LIMIT 10`;
+
+    return { t: t!, week, forecast, routers, routerSync, oltAlerts, networkAlertsSummary, activeNetworkAlerts };
   });
 
   return c.json({
@@ -224,6 +251,8 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
     routers: stats.routers,
     routerSync: stats.routerSync,
     oltAlerts: stats.oltAlerts,
+    networkAlertsSummary: stats.networkAlertsSummary,
+    activeNetworkAlerts: stats.activeNetworkAlerts,
     expiryForecast: stats.forecast.map((f) => ({
       date: f.day,
       count: Number(f.count),

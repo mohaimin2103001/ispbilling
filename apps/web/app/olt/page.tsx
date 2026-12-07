@@ -134,6 +134,16 @@ export default function OltPage() {
       .then((r) => {
         setOlts(r.items);
         if (r.summary) setSummary(r.summary);
+        if (typeof window !== "undefined") {
+          const qs = new URLSearchParams(window.location.search);
+          const targetOltId = qs.get("oltId");
+          const targetOnuId = qs.get("onuId");
+          if (targetOltId) {
+            const found = r.items.find((x) => x.id === targetOltId);
+            if (found) setSelectedOlt((prev) => prev ?? found);
+          }
+          if (targetOnuId) setExpandedOnuId((prev) => prev ?? targetOnuId);
+        }
       })
       .catch(() => {});
     api<{ items: typeof alerts }>("/v1/merchant/olts/alerts").then((r) => setAlerts(r.items)).catch(() => {});
@@ -340,6 +350,7 @@ export default function OltPage() {
       }
       loadOlts();
       if (selectedOlt?.id === o.id) loadOnus(o.id, onuTab, onuQ);
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("alerts-updated"));
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
     }

@@ -66,6 +66,15 @@ export const requirePermission = (perm: Permission) =>
     await next();
   });
 
+export const requireAnyPermission = (...perms: Permission[]) =>
+  createMiddleware<AppEnv>(async (c, next) => {
+    const userPerms = c.get("user").permissions;
+    if (!perms.some((p) => userPerms.has(p))) {
+      throw new HTTPException(403, { message: `missing one of permissions ${perms.join(", ")}` });
+    }
+    await next();
+  });
+
 /** Mutations from a browser must come from our web origin (CSRF defence with SameSite cookies). */
 export const csrfOriginCheck = createMiddleware<AppEnv>(async (c, next) => {
   const m = c.req.method;

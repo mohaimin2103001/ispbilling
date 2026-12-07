@@ -369,11 +369,13 @@ mikrotik.patch(
 
 mikrotik.get("/routers/alerts", requirePermission("mikrotik.view"), async (c) => {
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT ra.id, ra.router_id AS "routerId", r.name AS "routerName",
-           ra.client_id AS "clientId", ra.alert_type AS "alertType",
-           ra.message, ra.acknowledged, ra.created_at AS "createdAt"
-    FROM router_alerts ra
-    JOIN routers r ON r.id = ra.router_id
-    ORDER BY ra.created_at DESC LIMIT 50`);
+    SELECT na.id, na.router_id AS "routerId", COALESCE(r.name, na.device_name) AS "routerName",
+           na.client_id AS "clientId", na.alert_type AS "alertType", na.severity, na.state,
+           na.reason_text AS message, (na.state <> 'active') AS acknowledged,
+           na.started_at AS "createdAt"
+    FROM network_alerts na
+    LEFT JOIN routers r ON r.id = na.router_id
+    WHERE na.category = 'mikrotik' AND na.state IN ('active', 'acknowledged')
+    ORDER BY na.started_at DESC LIMIT 50`);
   return c.json({ items });
 });
