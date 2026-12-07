@@ -3,7 +3,6 @@ import {
   appendActivity,
   bulkPushClientsLive,
   createProfileOnRouterLive,
-  enqueue,
   fetchRouterProfilesLive,
   pushClientSecretLive,
   removeClientSecretLive,
@@ -55,12 +54,16 @@ mikrotik.patch(
   requirePermission("mikrotik.manage"),
   zValidator("json", z.object({
     name: z.string().trim().min(1).max(80).optional(),
-    host: z.string().trim().min(3).max(255).optional(),
+    host: z.string().trim().min(1).max(255).optional(),
     apiPort: z.number().int().min(1).max(65535).optional(),
     username: z.string().trim().min(1).max(64).optional(),
     password: z.string().min(1).max(128).optional(),
+    syncIntervalMinutes: z.union([z.literal(1), z.literal(5), z.literal(10), z.literal(30)]).optional(),
     autoHeal: z.boolean().optional(),
     useTls: z.boolean().optional(),
+    status: z.enum(["connected", "failed", "unknown"]).optional(),
+    boardModel: z.string().max(120).nullable().optional(),
+    routerosVersion: z.string().max(80).nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
@@ -81,8 +84,12 @@ mikrotik.patch(
           api_port = COALESCE(${b.apiPort ?? null}, api_port),
           username = COALESCE(${b.username ?? null}, username),
           password_enc = COALESCE(${pwEnc}, password_enc),
+          sync_interval_minutes = COALESCE(${b.syncIntervalMinutes ?? null}, sync_interval_minutes),
           auto_heal = COALESCE(${b.autoHeal ?? null}, auto_heal),
-          use_tls = COALESCE(${b.useTls ?? null}, use_tls)
+          use_tls = COALESCE(${b.useTls ?? null}, use_tls),
+          status = COALESCE(${b.status ?? null}, status),
+          board_model = COALESCE(${b.boardModel ?? null}, board_model),
+          routeros_version = COALESCE(${b.routerosVersion ?? null}, routeros_version)
         WHERE id = ${routerId}`;
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
@@ -145,9 +152,17 @@ mikrotik.post("/routers/:id/sync-mac-live", requirePermission("mikrotik.sync"), 
 mikrotik.post("/routers/:id/test-live", requirePermission("mikrotik.view"), async (c) => {
   const user = c.get("user");
   const routerId = c.req.param("id");
-  const res = await tenantTx(c.get("deps").sql, user, (tx) =>
-    testLiveRouterConnection(tx, user.tenantId, routerId, c.get("deps").kek),
-  );
+  const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const out = await testLiveRouterConnection(tx, user.tenantId, routerId, c.get("deps").kek);
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "router.tested",
+      entity: "router",
+      entityId: routerId,
+      diff: { ok: out.ok, reasonKey: out.ok ? "ok" : out.reasonKey },
+    });
+    return out;
+  });
   return c.json(res);
 });
 
@@ -198,7 +213,12 @@ mikrotik.post("/routers/:id/sync-users-live", requirePermission("mikrotik.sync")
   const routerId = c.req.param("id");
   const res = await tenantTx(c.get("deps").sql, user, (tx) =>
     syncRouterUsersLive(tx, user.tenantId, routerId, user.userId, c.get("deps").kek),
-  );
+  ).catch((e: Error) => {
+    if (e.message === "sync_packages_first") {
+      throw new HTTPException(400, { message: "Sync packages first." });
+    }
+    throw e;
+  });
   return c.json(res);
 });
 
@@ -265,9 +285,17 @@ mikrotik.post(
     const user = c.get("user");
     const routerId = c.req.param("id");
     const { packageId } = c.req.valid("json");
-    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
-      createProfileOnRouterLive(tx, user.tenantId, routerId, packageId, c.get("deps").kek),
-    );
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const out = await createProfileOnRouterLive(tx, user.tenantId, routerId, packageId, c.get("deps").kek);
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "router.profile_created",
+        entity: "router",
+        entityId: routerId,
+        diff: { packageId, profileName: out.profileName, rateLimit: out.rateLimit },
+      });
+      return out;
+    });
     return c.json(res, 201);
   },
 );
@@ -339,109 +367,13 @@ mikrotik.patch(
   },
 );
 
-/* ───────── Milestone 3: Path B — Built-in RADIUS (NAS, CoA, Accounting) ───────── */
-
-mikrotik.get("/radius/nas", requirePermission("mikrotik.view"), async (c) => {
-  const user = c.get("user");
-  const branchScope = getBranchScope(user);
-  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
-    SELECT id, branch_id AS "branchId", pop_id AS "popId", name, ip_address::text AS "ipAddress",
-           nas_type AS "nasType", nas_group AS "nasGroup", coa_port AS "coaPort", active, created_at AS "createdAt"
-    FROM radius_nas
-    WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
-    ORDER BY name`);
-  return c.json({ items: items.map((r) => sanitizeForReseller(user, r)) });
+mikrotik.get("/routers/alerts", requirePermission("mikrotik.view"), async (c) => {
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT ra.id, ra.router_id AS "routerId", r.name AS "routerName",
+           ra.client_id AS "clientId", ra.alert_type AS "alertType",
+           ra.message, ra.acknowledged, ra.created_at AS "createdAt"
+    FROM router_alerts ra
+    JOIN routers r ON r.id = ra.router_id
+    ORDER BY ra.created_at DESC LIMIT 50`);
+  return c.json({ items });
 });
-
-mikrotik.post(
-  "/radius/nas",
-  requirePermission("mikrotik.manage"),
-  zValidator("json", z.object({
-    name: z.string().trim().min(1).max(80),
-    ipAddress: z.string().trim().min(7).max(64),
-    secret: z.string().min(4).max(128),
-    nasType: z.enum(["mikrotik", "cisco", "juniper", "other"]).default("mikrotik"),
-    popId: z.string().uuid().optional(),
-    nasGroup: z.string().max(64).optional(),
-    coaPort: z.number().int().min(1).max(65535).default(3799),
-  })),
-  async (c) => {
-    const user = c.get("user");
-    const b = c.req.valid("json");
-    const branchId = getBranchScope(user);
-    const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
-      const enc = encrypt(b.secret, dek);
-      const [row] = await tx<{ id: string }[]>`
-        INSERT INTO radius_nas (tenant_id, branch_id, pop_id, name, ip_address, secret_enc, nas_type, nas_group, coa_port)
-        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.ipAddress}::inet, ${enc},
-                ${b.nasType}, ${b.nasGroup ?? null}, ${b.coaPort})
-        RETURNING id`;
-      return row!;
-    }).catch((e: unknown) => {
-      if (e && typeof e === "object" && "code" in e && e.code === "23505") {
-        throw new HTTPException(409, { message: "NAS IP already exists" });
-      }
-      throw e;
-    });
-    return c.json(created, 201);
-  },
-);
-
-mikrotik.post(
-  "/radius/coa/disconnect",
-  requirePermission("clients.session_clear"),
-  zValidator("json", z.object({ clientId: z.string().uuid(), reason: z.string().default("admin_coa") })),
-  async (c) => {
-    const user = c.get("user");
-    const b = c.req.valid("json");
-    await tenantTx(c.get("deps").sql, user, async (tx) => {
-      await enqueue(tx, user.tenantId, "radius.coa_disconnect", { clientId: b.clientId, reason: b.reason });
-      await appendActivity(tx, user.tenantId, {
-        actorId: user.userId,
-        action: "radius.coa_disconnect",
-        entity: "client",
-        entityId: b.clientId,
-        diff: { reason: b.reason },
-      });
-    });
-    return c.json({ ok: true, queued: true });
-  },
-);
-
-mikrotik.post(
-  "/radius/accounting",
-  requirePermission("mikrotik.manage"),
-  zValidator("json", z.object({
-    acctStatusType: z.enum(["Start", "Interim-Update", "Stop"]),
-    pppoeUsername: z.string().trim().min(1),
-    framedIpAddress: z.string().trim().min(7),
-    callingStationId: z.string().optional(),
-    nasIpAddress: z.string().optional(),
-    terminateCause: z.string().optional(),
-  })),
-  async (c) => {
-    const user = c.get("user");
-    const b = c.req.valid("json");
-    await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [cl] = await tx<{ id: string }[]>`
-        SELECT id FROM clients WHERE pppoe_username = ${b.pppoeUsername} AND deleted_at IS NULL`;
-      if (b.acctStatusType === "Start") {
-        await tx`
-          INSERT INTO ip_sessions (tenant_id, client_id, pppoe_username, assigned_ip, mac_address, started_at)
-          VALUES (${user.tenantId}, ${cl?.id ?? null}, ${b.pppoeUsername}, ${b.framedIpAddress}::inet, ${b.callingStationId ?? null}, now())`;
-        if (cl) await tx`UPDATE clients SET is_online = true WHERE id = ${cl.id}`;
-      } else if (b.acctStatusType === "Stop") {
-        await tx`
-          UPDATE ip_sessions SET ended_at = now(), terminate_cause = ${b.terminateCause ?? null}
-          WHERE id = (SELECT id FROM ip_sessions WHERE pppoe_username = ${b.pppoeUsername} AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1)`;
-        if (cl) {
-          await tx`
-            UPDATE clients SET is_online = false, last_logout_at = now(), last_terminate_cause = ${b.terminateCause ?? null}
-            WHERE id = ${cl.id}`;
-        }
-      }
-    });
-    return c.json({ ok: true });
-  },
-);

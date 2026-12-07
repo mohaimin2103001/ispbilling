@@ -1003,7 +1003,23 @@ export default function ClientsPage() {
                 try {
                   const lines = csvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
                   const rowsPayload = lines.map((line) => {
-                    const [pppoeUsername, name, phone, address, billDay, expireDate] = line.split(",").map((s) => s.trim());
+                    const cols = line.split(",").map((s) => s.trim());
+                    const isNineCol = /^[0-9a-f-]{36}$/i.test(cols[2] ?? "");
+                    if (isNineCol) {
+                      const [pppoeUsername, pppoePassword, pkgId, connType, name, phone, address, billDay, expireDate] = cols;
+                      return {
+                        pppoeUsername: pppoeUsername || "",
+                        ...(pppoePassword ? { pppoePassword } : {}),
+                        packageId: pkgId,
+                        ...(connType === "mac" || connType === "pppoe" ? { connectionType: connType } : { connectionType: "pppoe" }),
+                        ...(name ? { name } : {}),
+                        ...(phone ? { phone } : {}),
+                        ...(address ? { address } : {}),
+                        ...(billDay && Number(billDay) >= 1 && Number(billDay) <= 31 ? { billDay: Number(billDay) } : {}),
+                        ...(expireDate && /^\d{4}-\d{2}-\d{2}$/.test(expireDate) ? { expireDate } : {}),
+                      };
+                    }
+                    const [pppoeUsername, name, phone, address, billDay, expireDate] = cols;
                     return {
                       pppoeUsername: pppoeUsername || "",
                       ...(name ? { name } : {}),

@@ -924,6 +924,9 @@ clientsV2.post(
   zValidator("json", z.object({
     rows: z.array(z.object({
       pppoeUsername: z.string().trim().min(1),
+      pppoePassword: z.string().min(4).max(128).optional(),
+      packageId: z.string().uuid().optional(),
+      connectionType: z.enum(["pppoe", "mac"]).optional(),
       name: z.string().trim().min(1).max(120).optional(),
       phone: z.string().trim().min(6).max(30).optional(),
       address: z.string().max(300).optional(),
@@ -935,6 +938,7 @@ clientsV2.post(
     const user = c.get("user");
     const { rows } = c.req.valid("json");
     const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       let updatedCount = 0;
       const unmatched: { pppoeUsername: string; reason: string }[] = [];
       for (const r of rows) {
@@ -945,6 +949,14 @@ clientsV2.post(
           unmatched.push({ pppoeUsername: r.pppoeUsername, reason: "pppoe_username_not_found" });
           continue;
         }
+        if (r.packageId) {
+          const [pkg] = await tx`SELECT id FROM packages WHERE id = ${r.packageId}`;
+          if (!pkg) {
+            unmatched.push({ pppoeUsername: r.pppoeUsername, reason: "package_id_not_found" });
+            continue;
+          }
+        }
+        const isMac = r.connectionType ? r.connectionType === "mac" : null;
         await tx`
           UPDATE clients
           SET name = COALESCE(${r.name ?? null}, name),
@@ -952,8 +964,17 @@ clientsV2.post(
               address = COALESCE(${r.address ?? null}, address),
               bill_day = COALESCE(${r.billDay ?? null}, bill_day),
               expires_on = COALESCE(${r.expireDate ?? null}::date, expires_on),
+              package_id = COALESCE(${r.packageId ?? null}::uuid, package_id),
+              is_mac_user = COALESCE(${isMac}, is_mac_user),
               version = version + 1
           WHERE id = ${cl.id}`;
+        if (r.pppoePassword) {
+          const enc = encrypt(r.pppoePassword, dek);
+          await tx`
+            INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+            VALUES (${cl.id}, ${user.tenantId}, ${enc})
+            ON CONFLICT (client_id) DO UPDATE SET pppoe_password_enc = EXCLUDED.pppoe_password_enc`;
+        }
         updatedCount++;
       }
       await appendActivity(tx, user.tenantId, {

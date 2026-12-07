@@ -252,16 +252,44 @@ network.get("/hierarchy/accounting", requirePermission("billing.view"), async (c
 network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
-  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
-    SELECT id, branch_id AS "branchId", pop_id AS "popId", name, host, api_port AS "apiPort",
-           username, mode, auto_heal AS "autoHeal", status, last_seen AS "lastSeen",
-           last_sync_at AS "lastSyncAt", last_sync_status AS "lastSyncStatus",
-           total_users AS "totalUsers", online_users AS "onlineUsers", offline_users AS "offlineUsers"
-    FROM routers
-    WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
-    ORDER BY name`);
+  const { items, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const rows = await tx<Record<string, unknown>[]>`
+      SELECT r.id, r.branch_id AS "branchId", r.pop_id AS "popId", r.name, r.host, r.api_port AS "apiPort",
+             r.username, r.board_model AS "boardModel", r.routeros_version AS "routerosVersion",
+             r.sync_interval_minutes AS "syncIntervalMinutes", r.auto_heal AS "autoHeal",
+             r.status, r.poll_reachable AS "pollReachable",
+             r.last_seen AS "lastSeen", r.last_sync_at AS "lastSyncAt", r.last_sync_status AS "lastSyncStatus",
+             (SELECT COUNT(*)::int FROM clients cl WHERE cl.router_id = r.id AND cl.deleted_at IS NULL AND cl.approval_status = 'approved') AS "totalUsers",
+             CASE WHEN r.poll_reachable IS FALSE THEN 0 ELSE (
+               SELECT COUNT(*)::int FROM open_sessions os
+               JOIN clients cl ON cl.id = os.client_id
+               WHERE os.router_id = r.id AND cl.deleted_at IS NULL
+             ) END AS "onlineUsers",
+             CASE WHEN r.poll_reachable IS FALSE THEN (
+               SELECT COUNT(*)::int FROM clients cl WHERE cl.router_id = r.id AND cl.deleted_at IS NULL AND cl.approval_status = 'approved'
+             ) ELSE 0 END AS "unknownUsers",
+             (SELECT COUNT(*)::int FROM router_ppp_profiles rp WHERE rp.router_id = r.id AND rp.selected_for_sync = true AND rp.package_id IS NOT NULL) AS "syncedPackageCount"
+      FROM routers r
+      WHERE (${branchScope}::uuid IS NULL OR r.branch_id = ${branchScope})
+      ORDER BY r.name`;
+    const mapped = rows.map((r) => {
+      const total = Number(r["totalUsers"] ?? 0);
+      const unknown = Number(r["unknownUsers"] ?? 0);
+      const online = Math.min(total, Number(r["onlineUsers"] ?? 0));
+      const offline = r["pollReachable"] === false ? 0 : Math.max(0, total - online);
+      return sanitizeForReseller(user, { ...r, totalUsers: total, onlineUsers: online, offlineUsers: offline, unknownUsers: unknown });
+    });
+    const sum = {
+      totalRouters: mapped.length,
+      totalUsers: mapped.reduce((s, r) => s + Number(r["totalUsers"] ?? 0), 0),
+      onlineUsers: mapped.reduce((s, r) => s + Number(r["onlineUsers"] ?? 0), 0),
+      offlineUsers: mapped.reduce((s, r) => s + Number(r["offlineUsers"] ?? 0), 0),
+      unknownUsers: mapped.reduce((s, r) => s + Number(r["unknownUsers"] ?? 0), 0),
+    };
+    return { items: mapped, summary: sum };
+  });
   // Note: password_enc is NEVER selected or returned
-  return c.json({ items: items.map((r) => sanitizeForReseller(user, r)) });
+  return c.json({ items, summary });
 });
 
 network.post(
@@ -273,23 +301,27 @@ network.post(
     apiPort: z.number().int().min(1).max(65535).default(8728),
     username: z.string().trim().min(1).max(64).default("admin"),
     password: z.string().min(1).max(128),
+    syncIntervalMinutes: z.union([z.literal(1), z.literal(5), z.literal(10), z.literal(30)]).default(5),
     popId: z.string().uuid().optional(),
     autoHeal: z.boolean().default(true),
     status: z.enum(["connected", "failed", "unknown", "online", "offline"]).default("unknown"),
+    boardModel: z.string().max(120).nullable().optional(),
+    routerosVersion: z.string().max(80).nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
+    const normalizedStatus = b.status === "online" ? "connected" : b.status === "offline" ? "failed" : b.status;
     const branchId = getBranchScope(user);
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       const [r] = await tx<{ id: string; status: string }[]>`
-        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, auto_heal, status)
-        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.apiPort}, ${b.username}, ${b.autoHeal}, ${b.status})
+        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, sync_interval_minutes, auto_heal, status, board_model, routeros_version)
+        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.apiPort}, ${b.username}, ${b.syncIntervalMinutes}, ${b.autoHeal}, ${normalizedStatus}, ${b.boardModel ?? null}, ${b.routerosVersion ?? null})
         RETURNING id, status`;
       const enc = encrypt(b.password, dek);
       await tx`UPDATE routers SET password_enc = ${enc} WHERE id = ${r!.id}`;
-      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "router.created", entity: "router", entityId: r!.id, diff: { name: b.name, host: b.host } });
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "router.created", entity: "router", entityId: r!.id, diff: { name: b.name, host: b.host, syncIntervalMinutes: b.syncIntervalMinutes } });
       return r!;
     });
     return c.json(created, 201);

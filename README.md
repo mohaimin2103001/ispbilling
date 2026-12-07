@@ -9,15 +9,15 @@ Multi-tenant ISP billing and network-management platform for the Bangladesh mark
 
 ## Status
 
-The spec has 37 features. This repo implements the **Cleared Modules v1 backend, Live MikroTik RouterOS API + RADIUS, and the Dashboard UI**.
+The spec has 37 features. This repo implements the **Cleared Modules v1 backend, Live MikroTik RouterOS API (RouterOS API only — no RADIUS), and the Full Web UI**.
 Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including live RouterOS TCP protocol tests) verify all core paths.
 
 ### Built and tested
 
 | Feature (spec #) | What exists |
 |---|---|
-| Client management (2) | Create/search/trash clients; PPPoE password encrypted at rest (AES-256-GCM, per-tenant key), tap-to-show via an audited, permission-gated endpoint; never in lists/logs |
-| Packages (3) | Create/list with real speed vs Display Speed and MikroTik profile mapping |
+| Client management (2) | PPPoE Clients redesign (+ Add Client, totals/counts cards, inline password reveal, status pills, 23 row/profile actions, 14 bulk actions, Pending Imports, Bulk CSV Data linked by package ID); PPPoE passwords encrypted at rest (AES-256-GCM, per-tenant key) |
+| Packages (3) | Create/list with Package DB ID, real speed vs Display Speed and MikroTik profile mapping |
 | Billing & invoice (5) | Fixed-day nightly billing run (idempotent, bill-day clamping, permanent discount, advance auto-applied) |
 | Collection & payment (6) | Cash/bKash/Nagad collection; FIFO allocation; partial/advance; idempotency keys; duplicate TrxID blocked by the database; concurrent payments safe |
 | Webhook payment system (6) | HMAC-signed send-money webhook (replay window), match username → mobile → amount, never guesses; Unmatched Payments list + manual assign |
@@ -30,11 +30,12 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 | Activity log (22) | Hash-chained, append-only; `/activity/verify` pinpoints any tampering |
 | Trash (26) | Soft delete, restore, permanent delete only when there is no financial history |
 | Dashboard (1) | Role-scoped summary, user-chosen date range chart, clickable cards (Expired vs Due), MikroTik router selector, SMS balance, bn/en & dark/light toggles, Less-Info quick add, Global Search |
-| MikroTik & Sync (4) | Real RouterOS TCP/TLS binary API client, Connection Test (model/version/uptime or exact error), Selective Package Sync, User Sync + Auto-Heal, Bulk Push, MAC users, Built-in RADIUS NAS/CoA |
+| MikroTik & Sync (4) | Real RouterOS TCP/TLS binary API only (no RADIUS), Add/Edit with real Test Connection & Sync Time (1/5/10/30 min), Failed test still saves (`connected`/`failed`/`unknown`), router-first selective Package Sync, Order Rule (`Sync packages first`), Pending User Import + unmatched skip list, Bulk Push report, Auto-Heal + alerts + Trash exclusion |
+| Bandwidth & Alerts (10, 11) | Bandwidth & Traffic Monitor (`/bandwidth/`) daily upload/download & top consumers; Network Alerts Center (`/alerts/`) aggregating OLT/ONU, offline routers & MikroTik Auto-Heal alerts |
 | Branch Isolation (6) | Per-employee branch permissions (`employee_branches`), manual branch entry (`POST /v1/merchant/branches/enter`), no branch switcher on dashboard, Resellers never see Branch |
 | Merchant Profile & 2FA | Separated Personal (masked NID + private doc, OTP mobile/email change, Division/District/Thana) & Business (logo live preview, support info), TOTP 2FA + backup codes, sessions |
 | Settings (lean 6 pages) | Profile, My Package, Invoice (with VAT %), Payment (Online Gateway + Send Money Numbers), Currency & Language, Vendor-configured Extra Services |
-| Reports (Total Collection) | Single Total Collection report with Cash / Gateway / Pay System summary cards, per-employee/provider/number breakdowns, and CSV export |
+| Reports (Total Collection & BTRC) | Total Collection report with Cash / Gateway / Pay System summary cards, per-employee/provider/number breakdowns, Collection CSV export, and BTRC Subscriber CSV Export |
 | Brand & Logo UI | Top-left corner logo block (Merchant ISP logo or AutoNovaQ inline SVG fallback + business name) as a Dashboard backlink, large AutoNovaQ mark on login page, SVG+PNG favicons |
 | Client Add Wizard | Clients page 3-step Add Wizard (User Add with duplicate PPPoE check, User Details, Remaining Details) + Client Profile completeness view; top-bar `+` stays Less Info |
 | Online / Offline (Live) | 30s background RouterOS `/ppp/active/print` poller with `open_sessions`, `ip_sessions` history, `bandwidth_daily_aggregates`, Unknown status on unreachable routers, duplicate login detection, Disconnect & Session Clear with Activity Log |
@@ -50,11 +51,7 @@ tickets, SMS, inventory, accounts, employees, activity log, trash. Unbuilt modul
 
 ### Not built yet
 
-MikroTik/OLT sync daemon (the reconcile *planner* with auto-heal and the mass-disable circuit breaker exists and
-is tested, but nothing talks to routers), FreeRADIUS and VPN gateway, bandwidth monitor, IP log, reseller chain and
-pro-rata invoicing, backup/restore, online payment gateways (bKash/Nagad checkout), the outbox *consumer* that
-actually sends SMS and applies router commands, Client App and Business App (mobile), 2FA, reports/BTRC, HRM,
-vouchers, network diagram, and the rest of Phase 2. See the roadmap in the architecture doc.
+Live MikroTik RouterOS API polling/sync (`apps/api/src/worker.ts`) and UDP SNMPv2c OLT polling work out of the box. Still not built: Free/standalone Voice SMS, HRM & Payroll, IP Phone/PBX, Live Team Chat, Mail, Vendor Admin Portal, Mobile Apps (Client App & Business App), Voucher/Prepaid Card, and production pg-boss outbox consumer. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Run locally
 

@@ -1,6 +1,7 @@
 import { decrypt } from "@isp/crypto";
 import { dhakaToday } from "@isp/domain";
 import { appendActivity } from "./ledger.js";
+import { syncRouterUsersLive } from "./mikrotik-service.js";
 import { withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
 import { unwrapDekFromMaster } from "./seed-helpers.js";
 import type { Tx } from "./tenant.js";
@@ -211,7 +212,7 @@ export async function pollRouterActiveSessions(
     const msg = e instanceof Error ? e.message : String(e);
     // Do NOT close open_sessions when router is unreachable; mark poll_reachable = false -> Unknown
     await tx`
-      UPDATE routers SET poll_reachable = false, last_polled_at = ${now}, last_poll_error = ${msg}
+      UPDATE routers SET poll_reachable = false, status = 'failed', last_polled_at = ${now}, last_poll_error = ${msg}
       WHERE id = ${routerId}`;
     return { ok: false, error: msg };
   }
@@ -219,7 +220,7 @@ export async function pollRouterActiveSessions(
   await tx`
     UPDATE routers
     SET poll_reachable = true, last_polled_at = ${now}, last_poll_error = NULL,
-        status = 'online', last_seen = ${now}
+        status = 'connected', last_seen = ${now}
     WHERE id = ${routerId}`;
 
   const existingRows = await tx<OpenSessionRow[]>`
@@ -318,12 +319,29 @@ export async function pollTenantRouters(
   tenantId: string,
   kek: Buffer,
   now = new Date(),
+  opts?: { respectSyncInterval?: boolean; reconcileSecrets?: boolean },
 ) {
-  const routers = await tx<{ id: string }[]>`
-    SELECT id FROM routers WHERE tenant_id = ${tenantId}`;
+  const respect = opts?.respectSyncInterval ?? false;
+  const routers = await tx<{ id: string; auto_heal: boolean; has_synced_pkg: boolean }[]>`
+    SELECT r.id, r.auto_heal,
+           EXISTS (SELECT 1 FROM router_ppp_profiles rp WHERE rp.router_id = r.id AND rp.selected_for_sync = true AND rp.package_id IS NOT NULL) AS has_synced_pkg
+    FROM routers r
+    WHERE r.tenant_id = ${tenantId}
+      AND (
+        NOT ${respect}::boolean
+        OR r.last_polled_at IS NULL
+        OR ${now}::timestamptz - r.last_polled_at >= make_interval(mins => r.sync_interval_minutes)
+      )`;
   const results = [];
   for (const r of routers) {
     results.push(await pollRouterActiveSessions(tx, tenantId, r.id, kek, now));
+    if (opts?.reconcileSecrets && r.auto_heal && r.has_synced_pkg) {
+      try {
+        await syncRouterUsersLive(tx, tenantId, r.id, null, kek);
+      } catch {
+        // Already recorded on router row / router_sync_runs
+      }
+    }
   }
   return results;
 }

@@ -3,6 +3,7 @@
 > **Status:** Proposed · **Date:** 2026-11-28 · **Supersedes:** [v1 Cloudflare-native](archive/ARCHITECTURE-v1-cloudflare-native.md)
 > **Inputs:** `isp-billing-full-project-prompt-v2.md` (product spec, the source of truth) and `demo-isp-billing-panel.html` (the approved UI)
 > **Fixed stack:** Frontend = **Next.js static export on Cloudflare Pages** · Backend = **Hono (Node.js) on VPS** · Database = **PostgreSQL** · Cloudflare in front of everything
+> **MikroTik Decision Update:** As of Dec 2026, MikroTik integration uses **RouterOS TCP/TLS Binary API only**. Built-in FreeRADIUS / NAS tables & endpoints were removed (`0016_mikrotik_api_only.sql`); billing is the single source of truth with per-router configurable polling intervals (`1 / 5 / 10 / 30 min`) and Auto-Heal.
 
 ---
 

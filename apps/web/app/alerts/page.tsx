@@ -25,16 +25,26 @@ interface RouterRow {
   lastError?: string | null;
 }
 
+interface RouterAlertRow {
+  id: string;
+  routerName: string;
+  alertType: string;
+  message: string;
+  createdAt: string;
+}
+
 export default function AlertsPage() {
   const { lang } = useAppShell();
   const [oltAlerts, setOltAlerts] = useState<OltAlertRow[]>([]);
   const [routers, setRouters] = useState<RouterRow[]>([]);
+  const [routerAlerts, setRouterAlerts] = useState<RouterAlertRow[]>([]);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
     Promise.all([
       api<{ items: OltAlertRow[] }>("/v1/merchant/olts/alerts").then((r) => setOltAlerts(r.items)).catch(() => {}),
-      api<{ items: RouterRow[] }>("/v1/merchant/routers").then((r) => setRouters(r.items.filter((x) => x.status !== "online"))).catch(() => {}),
+      api<{ items: RouterRow[] }>("/v1/merchant/routers").then((r) => setRouters(r.items.filter((x) => x.status === "failed" || x.status === "offline"))).catch(() => {}),
+      api<{ items: RouterAlertRow[] }>("/v1/merchant/routers/alerts").then((r) => setRouterAlerts(r.items)).catch(() => {}),
     ]).catch((e: Error) => setErr(e.message));
   }, []);
 
@@ -66,7 +76,7 @@ export default function AlertsPage() {
         </div>
       </div>
 
-      {oltAlerts.length === 0 && routers.length === 0 && (
+      {oltAlerts.length === 0 && routers.length === 0 && routerAlerts.length === 0 && (
         <div className="banner" style={{ marginBottom: 16 }}>{t(lang, "allHealthyMsg")}</div>
       )}
 
@@ -123,6 +133,29 @@ export default function AlertsPage() {
           </div>
         </div>
       </div>
+
+      {routerAlerts.length > 0 && (
+        <div className="card" style={{ marginTop: 16 }}>
+          <h3>{t(lang, "autoHealAlertsTitle")}</h3>
+          <div className="table-wrap" style={{ marginTop: 10 }}>
+            <table>
+              <thead>
+                <tr><th>MikroTik</th><th>{t(lang, "typeCol")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "dateCol")}</th></tr>
+              </thead>
+              <tbody>
+                {routerAlerts.map((a) => (
+                  <tr key={a.id}>
+                    <td>{a.routerName}</td>
+                    <td><code>{a.alertType}</code></td>
+                    <td>{a.message}</td>
+                    <td>{new Date(a.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </Shell>
   );
 }

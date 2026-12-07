@@ -32,7 +32,9 @@ async function pollRoutersTick() {
     const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
     const now = new Date();
     for (const t of tenants) {
-      await tenantTx(sql, { tenantId: t.id }, (tx) => pollTenantRouters(tx, t.id, kek, now));
+      await tenantTx(sql, { tenantId: t.id }, (tx) =>
+        pollTenantRouters(tx, t.id, kek, now, { respectSyncInterval: true, reconcileSecrets: true }),
+      );
     }
   } catch (e) {
     console.error("router poll tick failed", e);

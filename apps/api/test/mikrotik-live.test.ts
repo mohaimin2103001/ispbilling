@@ -217,7 +217,7 @@ async function call(method: string, path: string, opts: { token?: string; body?:
 }
 
 describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
-  it("runs all 7 owner acceptance tests + Bulk Push + RADIUS over real RouterOS TCP protocol", async () => {
+  it("runs all 7 owner acceptance tests + Order Rule + Alerts + Bulk Push over real RouterOS TCP protocol (RouterOS API only, no RADIUS)", async () => {
     const fake = startFakeRouterOsServer();
     const port = await fake.listen();
 
@@ -256,7 +256,11 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       expect(badConn.json.ok).toBe(false);
       expect(badConn.json.reasonKey).toBe("bad_credentials");
 
-      // Acceptance 2: Router has 2 profiles; select only 1 -> only that package and its users sync
+      // Acceptance 2: Order rule blocks user import before any package is synced
+      const earlyUserSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
+      expect(earlyUserSync.status).toBe(400);
+
+      // Router has 2 profiles; select only 1 -> only that package and its users sync
       const profRes = await call("GET", `/v1/merchant/routers/${routerId}/profiles-live`, { token });
       expect(profRes.status).toBe(200);
       expect(profRes.json.profiles.length).toBe(2);
@@ -267,11 +271,12 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       });
       expect(selSync.status).toBe(200);
 
-      // Acceptance 3: User Sync imports only prof-10m user (existing_10m), NOT prof-other (ignored_other)
+      // Acceptance 3: User Sync imports only prof-10m user (existing_10m), lists prof-other (ignored_other) in skippedUnmatched
       const userSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
       expect(userSync.status).toBe(200);
       expect(userSync.json.importedCount).toBe(1);
       expect(userSync.json.onlineUsers).toBe(1);
+      expect((userSync.json.skippedUnmatched as { pppoeUsername: string }[]).some((x) => x.pppoeUsername === "ignored_other")).toBe(true);
 
       // Acceptance 4: Add a test client (Less Info, 6 fields) -> secret visible on router with right profile & comment
       const less = await call("POST", "/v1/merchant/clients/less-info", {
@@ -299,6 +304,9 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       const healSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
       expect(healSync.json.restoredCount).toBeGreaterThanOrEqual(1);
       expect(fake.secrets.some((s) => s.name === "live_test_1")).toBe(true);
+      const alertsRes = await call("GET", "/v1/merchant/routers/alerts", { token });
+      expect(alertsRes.status).toBe(200);
+      expect((alertsRes.json.items as { alertType: string }[]).some((a) => a.alertType === "auto_heal_restore")).toBe(true);
 
       // Acceptance 6: Expire test client -> secret disabled; pay bill -> secret re-enabled
       await tenantTx(db.sql, { tenantId: seed.tenantId }, async (tx) => {
@@ -334,19 +342,13 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       const bulk = await call("POST", `/v1/merchant/routers/${routerId}/bulk-push`, { token });
       expect(bulk.status).toBe(200);
       expect(bulk.json.pushed).toBeGreaterThan(0);
+      expect(typeof bulk.json.created).toBe("number");
+      expect(typeof bulk.json.skipped).toBe("number");
+      expect(typeof bulk.json.failed).toBe("number");
 
-      // Milestone 3: RADIUS NAS + CoA + Accounting
-      const nas = await call("POST", "/v1/merchant/radius/nas", {
-        token,
-        body: { name: "MikroTik-NAS-1", ipAddress: "10.10.0.1", secret: "radiussecret123", nasType: "mikrotik" },
-      });
-      expect(nas.status).toBe(201);
-
-      const acct = await call("POST", "/v1/merchant/radius/accounting", {
-        token,
-        body: { acctStatusType: "Start", pppoeUsername: "user_active", framedIpAddress: "100.64.2.5" },
-      });
-      expect(acct.status).toBe(200);
+      // Verify RADIUS endpoints are removed (RouterOS API only)
+      const noRadius = await call("GET", "/v1/merchant/radius/nas", { token });
+      expect(noRadius.status).toBe(404);
     } finally {
       await fake.close();
     }
