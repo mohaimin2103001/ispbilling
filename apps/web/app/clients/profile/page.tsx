@@ -69,6 +69,7 @@ interface ProfileResponse {
   };
   clientNotes: NoteItem[];
   activities?: ActivityItem[];
+  opticalHistory?: { granularity: string; rxPowerDbm: number | null; txPowerDbm: number | null; recordedAt: string }[];
   money: { billPaisa: number; duePaisa: number; advancePaisa: number };
   googleMapsUrl: string | null;
   sessionState: { state: string; lastLogoutAt?: string | null; terminateCause?: string | null; probableReasonKey?: string };
@@ -345,6 +346,22 @@ export default function ClientProfilePage() {
                 {t(lang, "sessionLabel")}: <strong>{formatStatusLabel(data.sessionState.state, lang)}</strong> ·{" "}
                 {t(lang, "lastLogoutReasonLabel")}: <strong>{fmtLogoutReason(data.sessionState.terminateCause, lang)}</strong>
               </p>
+              {data.opticalHistory && data.opticalHistory.length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t(lang, "opticalHistoryTitle")}</div>
+                  <div className="bars" style={{ marginTop: 6, height: 64 }}>
+                    {data.opticalHistory.slice(-24).map((pt, idx) => {
+                      const rx = pt.rxPowerDbm ?? -40;
+                      const h = Math.max(8, Math.min(58, Math.round((45 + rx) * 2)));
+                      return (
+                        <div key={idx} style={{ flex: 1 }} title={`${new Date(pt.recordedAt).toLocaleString()} · Rx: ${rx} dBm`}>
+                          <div className="bar" style={{ height: `${h}px`, background: rx < -27 ? "var(--red)" : undefined }} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Documents Checklist */}

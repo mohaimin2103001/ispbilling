@@ -193,7 +193,16 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       ? (routers.find((r) => r.id === routerId) ?? null)
       : (routers[0] ?? null);
 
-    return { t: t!, week, forecast, routers, routerSync };
+    const oltAlerts = await tx`
+      SELECT a.id, o.name AS "oltName", u.pon_port AS "ponPort",
+             COALESCE(u.serial_number, u.mac_address) AS "onuSerial",
+             a.alert_type AS "alertType", a.details, a.created_at AS "createdAt"
+      FROM olt_alerts a
+      JOIN olts o ON o.id = a.olt_id
+      LEFT JOIN olt_onus u ON u.id = a.onu_id
+      ORDER BY a.created_at DESC LIMIT 10`;
+
+    return { t: t!, week, forecast, routers, routerSync, oltAlerts };
   });
 
   return c.json({
@@ -214,6 +223,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
     smsBalancePaisa: Number(stats.t.sms_balance),
     routers: stats.routers,
     routerSync: stats.routerSync,
+    oltAlerts: stats.oltAlerts,
     expiryForecast: stats.forecast.map((f) => ({
       date: f.day,
       count: Number(f.count),

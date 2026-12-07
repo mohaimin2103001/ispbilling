@@ -168,3 +168,53 @@ export function diagnoseOltDownCause(input: OnuDiagnosticInput): OltDownDiagnosi
   }
   return { causeKey: "unknown", confidence: "unknown" };
 }
+
+const ONU_OUI_VENDORS: Record<string, string> = {
+  "00:0F:E2": "H3C",
+  "00:1B:21": "Intel",
+  "00:E0:FC": "Huawei",
+  "48:46:FB": "Huawei",
+  "70:7B:E8": "Huawei",
+  "80:B6:86": "Huawei",
+  "D4:6A:A8": "Huawei",
+  "00:19:C6": "ZTE",
+  "20:89:86": "ZTE",
+  "74:A7:EA": "ZTE",
+  "CC:7B:35": "ZTE",
+  "00:E0:0C": "BDCOM",
+  "FC:FA:F7": "BDCOM",
+  "C0:B1:01": "VSOL",
+  "B4:4B:D6": "VSOL",
+  "E0:67:B3": "C-Data",
+  "1C:18:4A": "C-Data",
+  "00:0A:C2": "FiberHome",
+  "34:CD:6D": "FiberHome",
+  "50:C7:BF": "TP-Link",
+  "B0:BE:76": "TP-Link",
+  "C8:3A:35": "Tenda",
+  "00:1E:58": "D-Link",
+  "78:45:58": "Ubiquiti",
+  "30:B5:C2": "TP-Link",
+  "00:1D:0F": "TP-Link",
+  "44:94:FC": "Netlink",
+  "84:79:73": "Netlink",
+  "00:0E:5E": "Raisecom",
+};
+
+/** Identify ONU hardware vendor from MAC OUI prefix or serial prefix (never guesses). */
+export function detectOnuVendorFromMac(macOrSerial: string | null | undefined): string {
+  if (!macOrSerial) return "Unknown";
+  const upper = macOrSerial.trim().toUpperCase();
+  if (upper.startsWith("HWTC")) return "Huawei";
+  if (upper.startsWith("ZTEG")) return "ZTE";
+  if (upper.startsWith("VSOL")) return "VSOL";
+  if (upper.startsWith("BDCM")) return "BDCOM";
+  if (upper.startsWith("CDAT") || upper.startsWith("CDTC")) return "C-Data";
+  if (upper.startsWith("FHTT")) return "FiberHome";
+  const hex = upper.replace(/[^0-9A-F]/g, "");
+  if (hex.length >= 6) {
+    const oui = `${hex.slice(0, 2)}:${hex.slice(2, 4)}:${hex.slice(4, 6)}`;
+    if (ONU_OUI_VENDORS[oui]) return ONU_OUI_VENDORS[oui]!;
+  }
+  return "Unknown";
+}

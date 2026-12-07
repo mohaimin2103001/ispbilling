@@ -2,6 +2,7 @@ import { keyFromBase64 } from "@isp/crypto";
 import {
   archiveOldIpLogs,
   createSql,
+  pollTenantOlts,
   pollTenantRouters,
   rollupOpticalHistory,
   runAutoExpire1159,
@@ -24,6 +25,22 @@ const kek = keyFromBase64(env.MASTER_KEY_B64);
 let lastBilledDay = "";
 let lastExpiredDay = "";
 let pollingRouters = false;
+let pollingOlts = false;
+
+async function pollOltsTick() {
+  if (pollingOlts) return;
+  pollingOlts = true;
+  try {
+    const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
+    for (const t of tenants) {
+      await tenantTx(sql, { tenantId: t.id }, (tx) => pollTenantOlts(tx, t.id, kek));
+    }
+  } catch (e) {
+    console.error("olt poll tick failed", e);
+  } finally {
+    pollingOlts = false;
+  }
+}
 
 async function pollRoutersTick() {
   if (pollingRouters) return;
@@ -82,4 +99,5 @@ await tick();
 await pollRoutersTick();
 setInterval(tick, 60_000);
 setInterval(pollRoutersTick, 30_000);
-console.log("worker started (60s scheduler + 30s MikroTik PPPoE poller)");
+setInterval(pollOltsTick, 300_000);
+console.log("worker started (60s scheduler + 30s MikroTik PPPoE poller + 5m OLT poller)");

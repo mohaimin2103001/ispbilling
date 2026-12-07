@@ -429,6 +429,14 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         AND status IN ('open', 'partial')
       ORDER BY period DESC LIMIT 1`;
 
+    const opticalHistory = onu?.id
+      ? await tx<{ granularity: string; rxPowerDbm: number | null; txPowerDbm: number | null; recordedAt: string }[]>`
+          SELECT granularity, rx_power_dbm AS "rxPowerDbm", tx_power_dbm AS "txPowerDbm", recorded_at AS "recordedAt"
+          FROM olt_optical_history
+          WHERE onu_id = ${onu.id}
+          ORDER BY recorded_at ASC LIMIT 60`
+      : [];
+
     const activities = await tx`
       SELECT id, seq, actor_id AS "actorId", action, diff, created_at AS "createdAt"
       FROM activity_log WHERE entity = 'client' AND entity_id = ${id}
@@ -448,6 +456,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     return {
       cl,
       onu: onu ?? null,
+      opticalHistory,
       payments: payments.map((p) => ({
         id: p.id,
         amountPaisa: p.amountPaisa,
@@ -532,6 +541,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     googleMapsUrl,
     sessionState,
     onu: data.onu,
+    opticalHistory: data.opticalHistory,
     payments: data.payments,
     activities: data.activities,
     navigation: data.nav,

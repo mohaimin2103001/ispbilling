@@ -37,6 +37,7 @@ interface DashboardData {
   smsBalancePaisa: number;
   routers: RouterSummary[];
   routerSync: RouterSummary | null;
+  oltAlerts?: { id: string; oltName: string; ponPort?: string | null; onuSerial?: string | null; alertType: string; createdAt: string }[];
   expiryForecast: { date: string; count: number; totalBillPaisa: number }[];
   actionCounters: {
     unmatchedPaymentsWaiting: number;
@@ -233,6 +234,20 @@ export default function DashboardPage() {
               </Link>
             )}
           </div>
+
+          {d.oltAlerts && d.oltAlerts.length > 0 && (
+            <div className="banner" style={{ marginTop: 10, borderColor: "var(--red)" }}>
+              <div>
+                <strong>{t(lang, "oltAlertsBanner")}:</strong>{" "}
+                {d.oltAlerts.slice(0, 3).map((a) => (
+                  <span key={a.id} className="pill red" style={{ marginLeft: 6 }}>
+                    {a.oltName} · {a.alertType}
+                  </span>
+                ))}
+              </div>
+              <Link className="sc-btn" href="/olt/">{t(lang, "olt")}</Link>
+            </div>
+          )}
 
           <div className="grid-2">
             {/* Collection Chart with User-Chosen Dates (no presets) */}

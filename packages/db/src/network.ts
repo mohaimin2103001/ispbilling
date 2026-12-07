@@ -1,10 +1,14 @@
+import { decrypt } from "@isp/crypto";
 import {
   convertOpticalPower,
   detectOltVendorProfile,
+  detectOnuVendorFromMac,
   diagnoseOltDownCause,
   isWeakOpticalSignal,
 } from "@isp/domain";
 import { appendActivity, enqueue } from "./ledger.js";
+import { unwrapDekFromMaster } from "./seed-helpers.js";
+import { probeOltStaged } from "./snmp.js";
 import type { Tx } from "./tenant.js";
 
 /* ───────── Module 4: MikroTik & Sync ───────── */
@@ -141,6 +145,8 @@ export interface RawOnuReading {
   onuIndex: number;
   macAddress?: string | null;
   serialNumber?: string | null;
+  vlan?: number | null;
+  ipAddress?: string | null;
   status: "online" | "offline" | "los" | "dying_gasp";
   rawRxPower?: number | null;
   rawTxPower?: number | null;
@@ -160,11 +166,25 @@ export async function syncOltOnus(
 
   const profile = detectOltVendorProfile(olt.sys_object_id);
   if (!oltReachable) {
-    await tx`UPDATE olts SET status = 'offline', last_sync_at = now() WHERE id = ${oltId}`;
+    // Never wipe existing ONUs when OLT is unreachable; record olt_down alert cleanly
+    await tx`UPDATE olts SET status = 'offline', last_sync_at = now(), last_sync_status = 'failed' WHERE id = ${oltId}`;
     await tx`
       INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
       VALUES (${tenantId}, ${oltId}, 'olt_down', 'olt_pop_down', '{}'::jsonb)`;
-    return { brand: profile.brand, synced: 0, diagnosis: "olt_pop_down" };
+    return { brand: profile.brand, synced: 0, found: 0, newCount: 0, goneCount: 0, syncedAt: new Date().toISOString(), diagnosis: "olt_pop_down" };
+  }
+
+  const prevOnus = await tx<{ id: string; pon_port: string; onu_index: number }[]>`
+    SELECT id, pon_port, onu_index FROM olt_onus WHERE olt_id = ${oltId}`;
+  const prevKeys = new Set(prevOnus.map((u) => `${u.pon_port}|${u.onu_index}`));
+  const nextKeys = new Set(readings.map((r) => `${r.ponPort}|${r.onuIndex}`));
+  let newCount = 0;
+  for (const k of nextKeys) {
+    if (!prevKeys.has(k)) newCount++;
+  }
+  let goneCount = 0;
+  for (const k of prevKeys) {
+    if (readings.length > 0 && !nextKeys.has(k)) goneCount++;
   }
 
   // Group by PON port for fiber-cut correlation
@@ -175,11 +195,21 @@ export async function syncOltOnus(
     ponGroups.set(r.ponPort, arr);
   }
 
+  const clientsWithMac = await tx<{ id: string; mac_address: string | null }[]>`
+    SELECT id, mac_address FROM clients WHERE tenant_id = ${tenantId} AND deleted_at IS NULL AND mac_address IS NOT NULL`;
+  const macToClient = new Map(
+    clientsWithMac
+      .filter((c) => c.mac_address)
+      .map((c) => [c.mac_address!.replace(/[^0-9a-fA-F]/g, "").toLowerCase(), c.id]),
+  );
+
   let synced = 0;
+  const alertedFiberPons = new Set<string>();
   for (const r of readings) {
     const rx = convertOpticalPower(r.rawRxPower, profile);
     const txPwr = convertOpticalPower(r.rawTxPower, profile);
     const weak = isWeakOpticalSignal(r.status, rx);
+    const vendor = detectOnuVendorFromMac(r.macAddress ?? r.serialNumber);
 
     const ponList = ponGroups.get(r.ponPort) ?? [];
     const offlineNoGasp = ponList.filter((x) => x.status === "offline" || x.status === "los");
@@ -197,20 +227,28 @@ export async function syncOltOnus(
             nearestOfflineDistanceMeters: nearestDist,
           });
 
+    const normMac = r.macAddress ? r.macAddress.replace(/[^0-9a-fA-F]/g, "").toLowerCase() : "";
+    const autoClientId = normMac ? (macToClient.get(normMac) ?? null) : null;
+
     const [onu] = await tx<{ id: string }[]>`
       INSERT INTO olt_onus (
-        tenant_id, olt_id, pon_port, onu_index, mac_address, serial_number,
+        tenant_id, olt_id, pon_port, onu_index, mac_address, serial_number, vendor, vlan, ip_address,
         status, rx_power_dbm, tx_power_dbm, weak_signal, distance_meters,
-        last_down_cause, last_seen_at, updated_at
+        last_down_cause, client_id, last_seen_at, updated_at
       )
       VALUES (
         ${tenantId}, ${oltId}, ${r.ponPort}, ${r.onuIndex}, ${r.macAddress ?? null}, ${r.serialNumber ?? null},
+        ${vendor}, ${r.vlan ?? null}, ${r.ipAddress ?? null},
         ${r.status}, ${rx}, ${txPwr}, ${weak}, ${r.distanceMeters ?? null},
-        ${diag ? diag.causeKey : null}, ${r.status === "online" ? new Date() : null}, now()
+        ${diag ? diag.causeKey : null}, ${autoClientId}, ${r.status === "online" ? new Date() : null}, now()
       )
       ON CONFLICT (olt_id, pon_port, onu_index) DO UPDATE SET
         mac_address = COALESCE(EXCLUDED.mac_address, olt_onus.mac_address),
         serial_number = COALESCE(EXCLUDED.serial_number, olt_onus.serial_number),
+        vendor = CASE WHEN EXCLUDED.vendor <> 'Unknown' THEN EXCLUDED.vendor ELSE COALESCE(olt_onus.vendor, EXCLUDED.vendor) END,
+        vlan = COALESCE(EXCLUDED.vlan, olt_onus.vlan),
+        ip_address = COALESCE(EXCLUDED.ip_address, olt_onus.ip_address),
+        client_id = COALESCE(olt_onus.client_id, EXCLUDED.client_id),
         status = EXCLUDED.status,
         rx_power_dbm = EXCLUDED.rx_power_dbm,
         tx_power_dbm = EXCLUDED.tx_power_dbm,
@@ -220,6 +258,22 @@ export async function syncOltOnus(
         last_seen_at = COALESCE(EXCLUDED.last_seen_at, olt_onus.last_seen_at),
         updated_at = now()
       RETURNING id`;
+
+    if (rx !== null) {
+      const [histAvg] = await tx<{ avg_rx: number | null }[]>`
+        SELECT AVG(rx_power_dbm) AS avg_rx
+        FROM olt_optical_history
+        WHERE onu_id = ${onu!.id} AND rx_power_dbm IS NOT NULL AND recorded_at >= now() - interval '7 days'`;
+      if (histAvg?.avg_rx !== null && histAvg?.avg_rx !== undefined && Number(histAvg.avg_rx) - rx >= 3) {
+        await tx`
+          INSERT INTO olt_alerts (tenant_id, olt_id, onu_id, alert_type, message_key, details)
+          VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'power_drop_3db', 'onu_power_drop_3db', ${tx.json({ avg7d: Math.round(Number(histAvg.avg_rx) * 100) / 100, currentRx: rx } as unknown as never)})`;
+      } else if (r.status === "online" && rx < -25 && rx >= -27) {
+        await tx`
+          INSERT INTO olt_alerts (tenant_id, olt_id, onu_id, alert_type, message_key, details)
+          VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'below_minus_25', 'onu_below_minus_25', ${tx.json({ rxPowerDbm: rx } as unknown as never)})`;
+      }
+    }
 
     if (rx !== null || txPwr !== null) {
       await tx`
@@ -231,11 +285,21 @@ export async function syncOltOnus(
         INSERT INTO olt_alerts (tenant_id, olt_id, onu_id, alert_type, message_key, details)
         VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'weak_signal', 'onu_weak_signal', ${tx.json({ rxPowerDbm: rx } as unknown as never)})`;
     }
+    if (diag?.causeKey === "fiber_cut" && !alertedFiberPons.has(r.ponPort)) {
+      alertedFiberPons.add(r.ponPort);
+      await tx`
+        INSERT INTO olt_alerts (tenant_id, olt_id, onu_id, alert_type, message_key, details)
+        VALUES (${tenantId}, ${oltId}, ${onu!.id}, 'fiber_cut', 'pon_fiber_cut', ${tx.json({ ponPort: r.ponPort, cutLocationHintMeters: diag.cutLocationHintMeters ?? null } as unknown as never)})`;
+    }
     synced++;
   }
 
-  await tx`UPDATE olts SET status = 'online', brand = ${profile.brand}, pon_type = ${profile.ponType}, last_sync_at = now() WHERE id = ${oltId}`;
-  return { brand: profile.brand, synced };
+  await tx`
+    UPDATE olts
+    SET status = 'online', brand = ${profile.brand}, pon_type = ${profile.ponType},
+        consecutive_auth_failures = 0, last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL
+    WHERE id = ${oltId}`;
+  return { brand: profile.brand, synced, found: readings.length, newCount, goneCount, syncedAt: new Date().toISOString() };
 }
 
 /** Rollup raw optical history > 7 days into hourly averages, and purge hourly > 30 days. */
@@ -252,6 +316,71 @@ export async function rollupOpticalHistory(tx: Tx, tenantId: string) {
   await tx`
     DELETE FROM olt_optical_history
     WHERE tenant_id = ${tenantId} AND granularity = 'hourly' AND recorded_at < now() - interval '30 days'`;
+}
+
+/**
+ * Scheduled OLT poll: skips OLTs locked by repeated credential failures (consecutive_auth_failures >= 1),
+ * preserves existing ONUs if unreachable, and raises OLT-down / login-failed alerts.
+ */
+export async function pollTenantOlts(tx: Tx, tenantId: string, kek: Buffer) {
+  const olts = await tx<{
+    id: string;
+    host: string;
+    snmp_port: number;
+    connection_method: "auto" | "snmp" | "telnet";
+    username: string | null;
+    snmp_community_enc: Buffer | null;
+    password_enc: Buffer | null;
+  }[]>`
+    SELECT id, host, snmp_port, connection_method, username, snmp_community_enc, password_enc
+    FROM olts
+    WHERE tenant_id = ${tenantId} AND consecutive_auth_failures = 0`;
+  if (olts.length === 0) return [];
+  const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+  const results = [];
+  for (const o of olts) {
+    const community = o.snmp_community_enc ? decrypt(o.snmp_community_enc, dek).toString("utf8") : "public";
+    const password = o.password_enc ? decrypt(o.password_enc, dek).toString("utf8") : undefined;
+    const probe = await probeOltStaged({
+      host: o.host,
+      port: o.snmp_port,
+      method: o.connection_method ?? "auto",
+      username: o.username ?? undefined,
+      password,
+      community,
+      timeoutMs: 2500,
+    });
+    if (probe.ok) {
+      await tx`
+        UPDATE olts
+        SET status = 'online', sys_object_id = COALESCE(${probe.sysObjectId}, sys_object_id),
+            sys_descr = COALESCE(${probe.sysDescr}, sys_descr),
+            brand = ${probe.brand}, pon_type = ${probe.ponType},
+            consecutive_auth_failures = 0, last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL
+        WHERE id = ${o.id}`;
+      results.push({ id: o.id, ok: true });
+    } else if (probe.reasonKey === "bad_credentials") {
+      await tx`
+        UPDATE olts
+        SET status = 'failed', consecutive_auth_failures = consecutive_auth_failures + 1,
+            last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${probe.detail ?? "Login failed"}
+        WHERE id = ${o.id}`;
+      await tx`
+        INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
+        VALUES (${tenantId}, ${o.id}, 'login_failed', 'olt_login_failed', ${tx.json({ error: probe.detail } as unknown as never)})`;
+      results.push({ id: o.id, ok: false, reasonKey: "bad_credentials" });
+    } else {
+      await tx`
+        UPDATE olts
+        SET status = 'offline', last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${probe.detail ?? "Unreachable"}
+        WHERE id = ${o.id}`;
+      await tx`
+        INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
+        VALUES (${tenantId}, ${o.id}, 'olt_down', 'olt_pop_down', '{}'::jsonb)`;
+      results.push({ id: o.id, ok: false, reasonKey: "unreachable" });
+    }
+  }
+  return results;
 }
 
 /* ───────── Module 7: IP Log Server ───────── */
