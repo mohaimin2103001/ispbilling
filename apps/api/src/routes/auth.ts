@@ -47,7 +47,7 @@ auth.get("/branding", async (c) => {
 auth.post(
   "/login",
   zValidator("json", z.object({
-    email: z.string().email(),
+    email: z.string().trim().min(1).max(200),
     password: z.string().min(1).max(200),
     rememberMe: z.boolean().optional(),
     rememberDevice: z.boolean().optional(),
@@ -58,7 +58,16 @@ auth.post(
     const ip = c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for") ?? "127.0.0.1";
     const ua = c.req.header("user-agent") ?? "unknown";
 
-    const [u] = await sql<{ id: string; tenant_id: string; name: string; role: string; permissions: string[]; password_hash: string }[]>`
+    const [u] = await sql<{
+      id: string;
+      tenant_id: string;
+      name: string;
+      role: string;
+      permissions: string[];
+      revoked_permissions?: string[];
+      role_permissions?: string[] | null;
+      password_hash: string;
+    }[]>`
       SELECT * FROM auth_find_user(${email})`;
     const ok = await verifyPassword(password, u?.password_hash ?? DUMMY_HASH);
     // Never log the password; only the outcome and IP.
@@ -83,7 +92,12 @@ auth.post(
     });
     return c.json({
       token, // for mobile apps; browsers use the HttpOnly cookie
-      user: { id: u.id, name: u.name, role: u.role, permissions: [...permissionsFor(u.role, u.permissions)] },
+      user: {
+        id: u.id,
+        name: u.name,
+        role: u.role,
+        permissions: [...permissionsFor(u.role, u.permissions, u.role_permissions, u.revoked_permissions ?? [])],
+      },
     });
   },
 );
@@ -121,7 +135,7 @@ auth.get("/me", requireAuth, async (c) => {
     name: u.name,
     role: u.role,
     lang: prefs?.lang ?? "bn",
-    theme: prefs?.theme ?? "dark",
+    theme: prefs?.theme ?? "light",
     maxDiscountPaisa: Number(prefs?.max_discount_paisa ?? 0),
     maxExtendDays: Math.min(3, Number(prefs?.max_extend_days ?? 3)),
     specificClientsOnly: Boolean(prefs?.specific_clients_only),

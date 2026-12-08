@@ -43,10 +43,34 @@ export async function testUnsavedRouterConnection(opts: RouterConnectOpts) {
     });
     return { ok: true as const, ...info };
   } catch (e) {
-    const reasonKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
+    const rawReasonKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
     const detail = e instanceof Error ? e.message : String(e);
-    return { ok: false as const, reasonKey, detail };
+    const classified = classifyRouterErrorReason(rawReasonKey, detail);
+    return {
+      ok: false as const,
+      reasonKey: rawReasonKey === "unreachable" && classified.reasonKey === "connection_timeout" ? "connection_timeout" : rawReasonKey,
+      detail: classified.reasonText || detail,
+    };
   }
+}
+
+export async function testEditedRouterConnection(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  kek: Buffer,
+  overrides: { host: string; port: number; username: string; password?: string | null; useTls?: boolean },
+) {
+  const saved = await getRouterOpts(tx, tenantId, routerId, kek);
+  const password = overrides.password && overrides.password.length > 0 ? overrides.password : saved.password;
+  return testUnsavedRouterConnection({
+    host: overrides.host,
+    port: overrides.port,
+    username: overrides.username,
+    password,
+    useTls: overrides.useTls ?? saved.useTls,
+    timeoutMs: 3000,
+  });
 }
 
 /**

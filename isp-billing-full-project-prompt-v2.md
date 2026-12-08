@@ -58,7 +58,7 @@ A working UI design already exists and is approved. Reproduce its layout, struct
 
 ### 6.1 Web panel (Merchant/Admin panel)
 - **Theme:** emerald / deep-green. Dark-green left sidebar, white content area, green accent buttons and badges.
-- **Left sidebar modules (in this order):** Dashboard, Clients, Packages, Billing, Collection, MikroTik, OLT / ONU, Resellers, Employees, Tickets, SMS, Inventory, Bandwidth, Reports, Accounts, HRM, IP Log, Activity Log, Backup, Settings.
+- **Left sidebar modules (Accordion — one open at a time, auto-opening the current page's group):** Dashboard, Billing & Collection (Total Collection, Due, Free Clients, VIP Clients, Advance Clients, Reseller Due, Employee Deposits, Unmatched Payments), Clients, Network (MikroTik, Packages, OLT, ONU, Network Diagram, Online/Offline, POP/Zone/Area, Bandwidth, Network Alerts, IP Log), Support Tickets, Expiry Calendar, Reseller (All Reseller), Employee, Accounts, Customer App, SMS, Inventory, Activity Log, Settings.
 - **Top bar:** page title on the left; on the right a **quick-shortcut bar** with one-tap actions: **Add Client, New Ticket, Collect Bill, Send SMS, Sync MikroTik**.
 - **Dashboard:** stat cards (today's collection + target, total clients, active, expired, due amount), 7-day collection chart, expiring-soon list (today/tomorrow), MikroTik/OLT online-offline status.
 - **Client list:** search by name / PPPoE username / phone; filters: All / Active / Expired / Due / Offline. Each row shows online/offline status dot; offline clients show a red **Down Cause** label (e.g. "ONU power off", "Fiber cut · LOS", "OLT port down", "Cable unplugged") and how long they have been offline.
@@ -79,7 +79,7 @@ A working UI design already exists and is approved. Reproduce its layout, struct
 - **Offline collection (Phase 2):** a collector can enter a collection with no network; it syncs automatically when the network returns; the ORIGINAL collection time is recorded; double-entry is blocked by server verification + an Activity Log alert.
 
 ### 6.3 Client App (customer mobile app — separate from the staff app)
-- **Home screen shows:** Due amount, Balance, Monthly Fee, **Day Left**, Connection Status (Online/Offline) + ONU signal, and a **Live Bandwidth** graph (own live download/upload).
+- **Home screen shows:** Bill amount, Due amount, Advance amount, Monthly Fee, **Day Left**, Connection Status (Online/Offline) + ONU signal, and a **Live Bandwidth** graph (own live download/upload).
 - **Screens/features:** Payment (bKash/Nagad/gateway), **Payment History with invoice view + Download/Print** (printable invoice: ISP name, client info, package, amount, method, date, invoice number), **FTP / Movie Server** section, Offers, Bulletin, Support Ticket (open + track), Package Change request, Usage History (**real data graph** — daily usage bars + monthly summary, never an empty graph), Notifications, Speed Test, Voucher/Recharge redeem, Profile, Help/FAQ + hotline, New Connection / Refer a Friend.
 - **Calling:** an in-app calling feature will exist but comes LATER — show it as **"Coming Soon"**, do not build it now.
 - **Password rules (strict):** the client's password is always shown masked (••••••); tap to show, tap again to hide (auto-hide after ~10 seconds). **Password change is admin-controlled:** if the admin setting is ON, the client can change their password in the app; if OFF, the change form is disabled with a notice to open a support ticket instead.
@@ -108,9 +108,9 @@ Format: **# Name** (Phase) — What it does / Why / Main actions.
 - **Main actions:** Branch/POP/Area/পাড়া-মহল্লা যোগ-বদল, এলাকা-wise client সংখ্যা
 
 ### 5. Billing & Invoice — Phase 1
-- **What:** প্রতি client-এর cycle অনুযায়ী (Phase 1-এ শুধু Fixed Date — per-client; Date-to-Date Phase 2-তে per-client option) নিজে থেকে bill/invoice তৈরি: package fee + আগের due + connection fee। Balance (আগাম জমা) থাকলে bill থেকে নিজে কেটে যায়। প্রতি payment-এ invoice/receipt।
+- **What:** প্রতি client-এর cycle অনুযায়ী (Phase 1-এ শুধু Fixed Date — per-client; Date-to-Date Phase 2-তে per-client option) নিজে থেকে bill/invoice তৈরি: package fee + আগের due + connection fee। Advance (আগাম জমা) থাকলে bill থেকে নিজে কেটে যায়। প্রতি payment-এ invoice/receipt।
 - **Why:** হাতে bill বানাতে গেলে ভুল ও ফাঁকি হয় — auto bill মানে প্রতি টাকার হিসাব।
-- **Main actions:** Auto invoice তৈরি, Invoice দেখা/ছাপা/PDF, Balance-Due হিসাব, Bill Type (Monthly/Connection)
+- **Main actions:** Auto invoice তৈরি, Invoice দেখা/ছাপা/PDF, Bill / Due / Advance হিসাব, Bill Type (Monthly/Connection)
 
 ### 6. Collection & Payment (Gateway সহ) — Phase 1
 - **What:** টাকা তোলা: manual cash entry (collector/office), একসাথে কয়েক মাসের, Partial payment, discount। Online-এ bKash/Nagad gateway দিয়ে client নিজে দিলে TrxID মিলিয়ে auto recharge। Gateway settings (bKash Tokenized, Nagad, SSLCommerz) panel থেকেই। **Webhook Payment System:** Send Money এলে (1) reference username → (2) mobile → (3) amount — এই ক্রমে মিলিয়ে bill পরিশোধ + expired line auto-active; না মিললে Unmatched Payments list-এ।
@@ -147,10 +147,10 @@ Format: **# Name** (Phase) — What it does / Why / Main actions.
 - **Why:** Reseller-ই ISP-র বিস্তার; হিসাব পরিষ্কার না হলে merchant-এর লোকসান নিশ্চিত।
 - **Main actions:** Reseller/Sub-Reseller তৈরি, Permission দেওয়া, Invoice তৈরি ও payment, Extension limit set, Collection report, Retailer তৈরি, Retailer ধাপ on/off
 
-### 13. Employee, Role & Permission (+ Collector Deposit, 2FA) — Phase 1 (2FA Phase 2)
-- **What:** প্রতি employee-র নিজের login ও panel; role অনুযায়ী কাজ (Collector/Technician/Manager)। Permission একটা একটা করে (দেখা/তৈরি/edit/delete আলাদা)। List Access: access থাকলে পুরো client তালিকা (POP-এ কত user), না থাকলে শুধু PPPoE/ঠিকানা/phone search-এ নির্দিষ্ট client। Collector Deposit: collector কত তুলল, কত জমা দিল, হাতে কত আছে — ঘাটতি সঙ্গে সঙ্গে ধরা পড়ে। Reseller-এর client-ও merchant-এর employee দেখতে পারবে। **Phase 2 যোগ: Login 2FA/OTP** (Merchant account-এ default ON) + **Login Attempts log** (IP সহ; password কখনো log হবে না; বারবার fail হলে temporary lock + Merchant-কে alert)।
-- **Why:** সবাই সব দেখলে তথ্য চুরি ও টাকা গরমিল হয়; অধিকার ভাগ করলেই নিরাপত্তা।
-- **Main actions:** Employee তৈরি, Role/Permission set, List Access on/off, Deposit entry, হাতের হিসাব, 2FA on/off, Login attempts দেখা
+### 13. Employee, Role, Permission & Payroll (+ Collector Deposit) — Phase 1
+- **What:** ৪ ট্যাব (Employees, Roles, Permissions, Payroll): প্রতি employee-র auto-generated `EMP-xxx` ID, নিজের Username/Email ও password (2FA নেই), ৪-গ্রুপ Add/Edit ফর্ম (Personal Details, Login & ID, Job, Salary), কাস্টম Role তৈরি (Copy permissions from, Merchant ভূমিকা fixed), কর্মচারী-ভিত্তিক Permission Override ম্যাট্রিক্স (Custom ব্যাজ সহ), Branch Access ও Specific Assigned Clients সীমাবদ্ধতা (Global Search সহ), মাসিক Payroll (Salary − Advance = Payable, Accounts Cash/Bank থেকে পরিশোধ ও Salary Expense তৈরি, ডাবল-পে ব্লক), এবং Collector Deposit হিসাব।
+- **Why:** সবাই সব দেখলে তথ্য চুরি ও টাকা গরমিল হয়; অধিকার, বেতন ও সংগ্রহের হিসাব আলাদা রাখলেই নিরাপত্তা।
+- **Main actions:** Employee তৈরি/নিষ্ক্রিয়/সক্রিয়, Role তৈরি/সম্পাদনা, Per-Employee Permission ওভাররাইড, Payroll পরিশোধ, Deposit entry, Login attempts দেখা
 
 ### 14. SMS (+ Telegram Alert Channel) — Phase 1 (Telegram Phase 2)
 - **What:** Template (bill reminder, expire notice, payment confirmation) ও নিজে থেকে পাঠানোর নিয়ম। SMS credit ISP কিনবে vendor-এর থেকে — panel-এ balance ও খরচের হিসাব, শেষের পথে হলে alert। Masking/non-masking পছন্দমতো। **Phase 2 যোগ: Telegram Alert Channel** — staff alert (POP Power, SLA breach, Auto-Heal, backup fail, SMS low balance) Telegram-এ যাবে — free ও instant; event ধরে on/off; এটা customer SMS-এর বদলি নয়।
@@ -163,7 +163,7 @@ Format: **# Name** (Phase) — What it does / Why / Main actions.
 - **Main actions:** Voice template, Call schedule/rule, Call log
 
 ### 16. Customer Portal ও Client App — Phase 1 (Client App); Portal Phase 2
-- **What:** Client নিজে দেখবে: package (Display Speed), bill/due, Balance, Day Left, payment history, invoice (দেখা + download/print), online payment, Live Bandwidth, FTP/Movie Server, Offer, Bulletin, নিজের ticket, package বদলের আবেদন। ISP-র contact (hotline/NOC) ওখানেও থাকবে। Quick Pay: login ছাড়াই public link-এ bill payment — username/mobile দিয়ে bill খুঁজে bKash/Nagad-এ pay; নাম আংশিক লুকানো (যেমন Rahim A***)। Password-এর নিয়ম Section 6.3 অনুযায়ী।
+- **What:** Client নিজে দেখবে: package (Display Speed), Bill / Due / Advance, Day Left, payment history, invoice (দেখা + download/print), online payment, Live Bandwidth, FTP/Movie Server, Offer, Bulletin, নিজের ticket, package বদলের আবেদন। ISP-র contact (hotline/NOC) ওখানেও থাকবে। Quick Pay: login ছাড়াই public link-এ bill payment — username/mobile দিয়ে bill খুঁজে bKash/Nagad-এ pay; নাম আংশিক লুকানো (যেমন Rahim A***)। Password-এর নিয়ম Section 6.3 অনুযায়ী।
 - **Why:** Client নিজে দেখতে ও দিতে পারলে office-এ ভিড় ও ফোন কমে, সেবা পেশাদার দেখায়।
 - **Main actions:** Login (Mobile/PPPoE + password), Payment করা, Ticket খোলা, Package change আবেদন, Quick Pay link
 
@@ -274,7 +274,7 @@ Format: **# Name** (Phase) — What it does / Why / Main actions.
 
 ## 8. Parked / future (NOT in the current 37-feature scope)
 - Lead Management (sales-query tracking) — decided to do later; do not build it now.
-- Business Target, Static Customer, Reseller Cron Settings, Upcoming Disconnect Calendar — parked.
+- Static Customer, Reseller Cron Settings, Upcoming Disconnect Calendar — parked (Dashboard Target vs Achievement built in Phase 1).
 - Client App-এর in-app Calling — future; এখন শুধু "Coming Soon" দেখাবে।
 - Date-to-Date billing — Phase 2 per-client option (see core decisions above).
 

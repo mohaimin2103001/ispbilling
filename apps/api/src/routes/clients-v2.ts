@@ -340,6 +340,10 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
 
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [empScope] = user.role !== "merchant" && !isResellerRole(user.role)
+      ? await tx<{ specific_clients_only: boolean }[]>`SELECT specific_clients_only FROM users WHERE id = ${user.userId}`
+      : [];
+    const specificUid = empScope?.specific_clients_only ? user.userId : null;
     const [cl] = await tx<Record<string, unknown>[]>`
       SELECT c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "pppoeUsername",
              c.branch_id AS "branchId", br.name AS "branchName",
@@ -374,7 +378,8 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       LEFT JOIN routers r ON r.id = c.router_id
       WHERE c.id = ${id} AND c.deleted_at IS NULL
         AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})`;
+        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})
+        AND (${specificUid}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = ${specificUid} AND ec.client_id = c.id))`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
 
     const [onu] = await tx<{
@@ -866,15 +871,15 @@ clientsV2.post(
  * Merchant, Reseller and Sub-Reseller can Lock and Unlock their OWN clients.
  * An Employee can NEVER Lock/Unlock. No hierarchy block on Unlock.
  */
-function assertCanLockUnlock(role: string) {
-  if (role !== "merchant" && role !== "reseller" && role !== "sub_reseller") {
-    throw new HTTPException(403, { message: "employees cannot lock or unlock clients" });
-  }
+function assertCanLockUnlock(user: { role: string; permissions: ReadonlySet<string> }) {
+  if (user.role === "merchant" || user.role === "reseller" || user.role === "sub_reseller") return;
+  if (user.permissions.has("clients.lock")) return;
+  throw new HTTPException(403, { message: "employees cannot lock or unlock clients" });
 }
 
 clientsV2.post("/:id/lock", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
-  assertCanLockUnlock(user.role);
+  assertCanLockUnlock(user);
   const id = c.req.param("id");
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
 
@@ -896,7 +901,7 @@ clientsV2.post("/:id/lock", requirePermission("clients.view"), async (c) => {
 
 clientsV2.post("/:id/unlock", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
-  assertCanLockUnlock(user.role);
+  assertCanLockUnlock(user);
   const id = c.req.param("id");
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
 

@@ -1,4 +1,4 @@
-import { addExpense, createItemType, expenseMonth, markSmsFailed, monthSummary, moveStock, profitByType, queueSms, sendTemplated, stockReport, tenantTx, walletBalance } from "@isp/db";
+import { addExpense, createItemType, expenseMonth, getCashBalancePaisa, markSmsFailed, monthSummary, moveStock, profitByType, queueSms, sendTemplated, stockReport, tenantTx, walletBalance } from "@isp/db";
 import { takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -89,8 +89,15 @@ accounts.post("/expenses", requirePermission("accounts.manage"), zValidator("jso
 accounts.get("/expenses", requirePermission("accounts.view"), zValidator("query", z.object({ month })), async (c) =>
   c.json(await tenantTx(c.get("deps").sql, c.get("user"), (tx) => expenseMonth(tx, c.req.valid("query").month))));
 
-accounts.get("/summary", requirePermission("accounts.view"), zValidator("query", z.object({ month })), async (c) =>
-  c.json(await tenantTx(c.get("deps").sql, c.get("user"), (tx) => monthSummary(tx, c.req.valid("query").month))));
+accounts.get("/summary", requirePermission("accounts.view"), zValidator("query", z.object({ month })), async (c) => {
+  const u = c.get("user");
+  const out = await tenantTx(c.get("deps").sql, u, async (tx) => {
+    const sum = await monthSummary(tx, c.req.valid("query").month);
+    const cashBalancePaisa = await getCashBalancePaisa(tx, u.tenantId);
+    return { ...sum, cashBalancePaisa };
+  });
+  return c.json(out);
+});
 
 /* ───────── SMS ───────── */
 export const sms = new Hono<AppEnv>();

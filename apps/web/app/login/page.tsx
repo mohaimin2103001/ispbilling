@@ -83,8 +83,8 @@ export default function LoginPage() {
       <form className="login-card" onSubmit={onSubmit}>
         <h2>{t(lang, "loginTitle")}</h2>
         <p style={{ color: "var(--muted)", margin: 0 }}>{t(lang, "loginSubtitle")}</p>
-        <label htmlFor="email">{t(lang, "emailInputLabel")}</label>
-        <input id="email" name="email" type="email" autoComplete="username" required />
+        <label htmlFor="email">{t(lang, "emailOrUsernameLabel")}</label>
+        <input id="email" name="email" type="text" autoComplete="username" required />
         <label htmlFor="password">{t(lang, "passwordInputLabel")}</label>
         <input id="password" name="password" type="password" autoComplete="current-password" required />
 

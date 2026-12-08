@@ -1,4 +1,4 @@
-import { isResellerRole, PERMISSIONS, ROLE_PRESETS, type Permission, type Role } from "@isp/authz";
+import { computeEffectivePermissions, isResellerRole, PERMISSIONS, type Permission } from "@isp/authz";
 import { sha256Hex } from "@isp/crypto";
 import { getCookie } from "hono/cookie";
 import { createMiddleware } from "hono/factory";
@@ -7,12 +7,14 @@ import type { AppEnv, AuthUser } from "./context.js";
 
 const VALID = new Set<string>(PERMISSIONS);
 
-/** Effective permissions = role preset ∪ explicit grants (unknown strings dropped). */
-export function permissionsFor(role: string, extra: string[]): Set<Permission> {
-  const base = ROLE_PRESETS[role as Role] ?? new Set<Permission>();
-  const out = new Set<Permission>(base);
-  for (const p of extra) if (VALID.has(p)) out.add(p as Permission);
-  return out;
+/** Effective permissions = (role defaults ∪ explicit grants) \ revocations (unknown/non-delegable dropped). */
+export function permissionsFor(
+  role: string,
+  extra: string[],
+  roleDefaults?: string[] | null,
+  revoked: string[] = [],
+): Set<Permission> {
+  return computeEffectivePermissions(role, extra, roleDefaults, revoked, VALID);
 }
 
 export const SESSION_COOKIE = "sid";
@@ -23,8 +25,15 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
   if (!token) throw new HTTPException(401, { message: "unauthenticated" });
   const { sql } = c.get("deps");
   const [row] = await sql<{
-    user_id: string; tenant_id: string; branch_id: string | null; parent_user_id: string | null;
-    name: string; role: string; permissions: string[];
+    user_id: string;
+    tenant_id: string;
+    branch_id: string | null;
+    parent_user_id: string | null;
+    name: string;
+    role: string;
+    permissions: string[];
+    revoked_permissions?: string[];
+    role_permissions?: string[] | null;
   }[]>`
     SELECT * FROM auth_session(${sha256Hex(token)})`;
   if (!row) throw new HTTPException(401, { message: "session expired" });
@@ -35,7 +44,7 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
     parentUserId: row.parent_user_id,
     name: row.name,
     role: row.role,
-    permissions: permissionsFor(row.role, row.permissions),
+    permissions: permissionsFor(row.role, row.permissions, row.role_permissions, row.revoked_permissions ?? []),
   });
   await next();
 });
@@ -75,12 +84,26 @@ export const requireAnyPermission = (...perms: Permission[]) =>
     await next();
   });
 
+export function isAllowedWebOrigin(origin: string, configuredOrigin: string): boolean {
+  if (origin === configuredOrigin) return true;
+  try {
+    const o = new URL(origin);
+    const w = new URL(configuredOrigin);
+    const loop = new Set(["localhost", "127.0.0.1"]);
+    return o.protocol === w.protocol && o.port === w.port && loop.has(o.hostname) && loop.has(w.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /** Mutations from a browser must come from our web origin (CSRF defence with SameSite cookies). */
 export const csrfOriginCheck = createMiddleware<AppEnv>(async (c, next) => {
   const m = c.req.method;
   if (m !== "GET" && m !== "HEAD" && m !== "OPTIONS" && !c.req.header("authorization")) {
     const origin = c.req.header("origin");
-    if (origin && origin !== c.get("deps").webOrigin) throw new HTTPException(403, { message: "bad origin" });
+    if (origin && !isAllowedWebOrigin(origin, c.get("deps").webOrigin)) {
+      throw new HTTPException(403, { message: "bad origin" });
+    }
   }
   await next();
 });

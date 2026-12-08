@@ -3,7 +3,7 @@ import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
 import type { AppEnv, Deps } from "./context.js";
-import { csrfOriginCheck, requireAuth } from "./middleware.js";
+import { csrfOriginCheck, isAllowedWebOrigin, requireAuth } from "./middleware.js";
 import { auth } from "./routes/auth.js";
 import { billing } from "./routes/billing.js";
 import { clearedBilling } from "./routes/cleared-billing.js";
@@ -30,7 +30,14 @@ export function createApp(deps: Deps) {
   const app = new Hono<AppEnv>();
 
   app.use("*", secureHeaders());
-  app.use("*", cors({ origin: deps.webOrigin, credentials: true, allowHeaders: ["content-type", "authorization", "idempotency-key"] }));
+  app.use(
+    "*",
+    cors({
+      origin: (origin) => (isAllowedWebOrigin(origin, deps.webOrigin) ? origin : null),
+      credentials: true,
+      allowHeaders: ["content-type", "authorization", "idempotency-key"],
+    }),
+  );
   app.use("*", async (c, next) => {
     c.set("deps", deps);
     c.header("x-request-id", c.req.header("x-request-id") ?? crypto.randomUUID());

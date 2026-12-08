@@ -122,6 +122,32 @@ const NAV_GROUPS: NavGroup[] = [
   { id: "settings", icon: "⚙️", key: "settingsNav", href: "/settings/" },
 ];
 
+function findActiveGroupId(pathname: string, searchParams: { get: (k: string) => string | null }): string | null {
+  for (const g of NAV_GROUPS) {
+    if (!g.children) continue;
+    for (const ch of g.children) {
+      const [base, qs] = ch.href.split("?");
+      if (qs) {
+        const sp = new URLSearchParams(qs);
+        const tabVal = sp.get("tab");
+        if (pathname === base && searchParams.get("tab") === tabVal) return g.id;
+      } else if (pathname === base && !searchParams.get("tab")) {
+        return g.id;
+      }
+    }
+  }
+  for (const g of NAV_GROUPS) {
+    if (!g.children) continue;
+    for (const ch of g.children) {
+      const [base] = ch.href.split("?");
+      if (base && (pathname === base || pathname.startsWith(`${base.replace(/\/$/, "")}/`))) {
+        return g.id;
+      }
+    }
+  }
+  return null;
+}
+
 function ShellInner({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -130,11 +156,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [lang, setLang] = useState<Lang>("en");
   const [theme, setTheme] = useState<"dark" | "light">("light");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
-    billing: true,
-    network: true,
-    resellers: true,
-  });
+  const [openGroup, setOpenGroup] = useState<string | null>(() => findActiveGroupId(pathname, searchParams));
 
   // Topbar data
   const [smsBalancePaisa, setSmsBalancePaisa] = useState<number | null>(null);
@@ -253,6 +275,10 @@ function ShellInner({ children }: { children: ReactNode }) {
     window.addEventListener("alerts-updated", onAlertsUpdated);
     return () => window.removeEventListener("alerts-updated", onAlertsUpdated);
   }, [router]);
+
+  useEffect(() => {
+    setOpenGroup(findActiveGroupId(pathname, searchParams));
+  }, [pathname, searchParams]);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -427,7 +453,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                 );
               }
               const groupActive = g.children.some((ch) => isChildActive(ch.href));
-              const isOpen = !!openGroups[g.id];
+              const isOpen = openGroup === g.id;
               return (
                 <div key={g.id} className="nav-group">
                   <button
@@ -438,9 +464,9 @@ function ShellInner({ children }: { children: ReactNode }) {
                       if (sidebarCollapsed) {
                         setSidebarCollapsed(false);
                         if (typeof window !== "undefined") localStorage.setItem("isp_sidebar_collapsed", "0");
-                        setOpenGroups((prev) => ({ ...prev, [g.id]: true }));
+                        setOpenGroup(g.id);
                       } else {
-                        setOpenGroups((prev) => ({ ...prev, [g.id]: !prev[g.id] }));
+                        setOpenGroup((prev) => (prev === g.id ? null : g.id));
                       }
                     }}
                   >

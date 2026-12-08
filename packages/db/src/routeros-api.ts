@@ -86,6 +86,34 @@ export interface RouterConnectOpts {
   timeoutMs?: number;
 }
 
+export function normalizeRouterEndpoint(rawHost: string, defaultPort: number): { host: string; port: number } {
+  let h = rawHost.trim();
+  let usePort = defaultPort;
+  h = h.replace(/^[a-zA-Z]+:\/\//, "").split("/")[0]?.trim() ?? h;
+  // Bracketed IPv6 [2001:db8::1]:8728
+  if (h.startsWith("[")) {
+    const close = h.indexOf("]");
+    if (close > 0) {
+      const rest = h.slice(close + 1);
+      h = h.slice(1, close);
+      if (rest.startsWith(":")) {
+        const p = Number(rest.slice(1));
+        if (Number.isInteger(p) && p >= 1 && p <= 65535) usePort = p;
+      }
+      return { host: h, port: usePort };
+    }
+  }
+  // Hostname or IPv4 with :port (only single colon)
+  const firstColon = h.indexOf(":");
+  if (firstColon > 0 && h.indexOf(":", firstColon + 1) === -1) {
+    const p = Number(h.slice(firstColon + 1));
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+      return { host: h.slice(0, firstColon).trim(), port: p };
+    }
+  }
+  return { host: h, port: usePort };
+}
+
 export class RouterOsClient {
   private socket: net.Socket | null = null;
   private buffer = Buffer.alloc(0);
@@ -96,6 +124,8 @@ export class RouterOsClient {
 
   async connect(opts: RouterConnectOpts): Promise<void> {
     const timeoutMs = opts.timeoutMs ?? 5000;
+    const ep = normalizeRouterEndpoint(opts.host, opts.port);
+    const useTls = opts.useTls ?? ep.port === 8729;
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const done = (err?: Error) => {
@@ -108,31 +138,52 @@ export class RouterOsClient {
 
       const timer = setTimeout(() => {
         this.socket?.destroy();
-        done(new RouterOsError("unreachable", `Connection timed out to ${opts.host}:${opts.port}`));
+        done(new RouterOsError("unreachable", `Connection timed out to ${ep.host}:${ep.port}`));
       }, timeoutMs);
 
-      const sock = opts.useTls
-        ? tls.connect({ host: opts.host, port: opts.port, rejectUnauthorized: false })
-        : net.createConnection({ host: opts.host, port: opts.port });
+      const isIp = net.isIP(ep.host) !== 0;
+      const sock: net.Socket = useTls
+        ? tls.connect({
+            host: ep.host,
+            port: ep.port,
+            rejectUnauthorized: false,
+            ...(isIp ? {} : { servername: ep.host }),
+          })
+        : net.createConnection({ host: ep.host, port: ep.port });
 
       this.socket = sock;
 
-      sock.on("connect", () => done());
+      if (useTls) {
+        sock.on("secureConnect", () => done());
+      } else {
+        sock.on("connect", () => done());
+      }
       sock.on("data", (chunk: Buffer) => this.onData(chunk));
       sock.on("error", (err: NodeJS.ErrnoException) => {
         let reason: RouterOsErrorReason = "unreachable";
-        if (err.code === "ECONNREFUSED") {
-          reason = opts.port === 8728 || opts.port === 8729 ? "api_disabled" : "wrong_port";
-        } else if (err.code === "ENOTFOUND" || err.code === "EHOSTUNREACH" || err.code === "ETIMEDOUT") {
+        const code = String(err.code ?? "");
+        const msg = err.message ?? "";
+        if (code === "ECONNREFUSED") {
+          reason = ep.port === 8728 || ep.port === 8729 ? "api_disabled" : "wrong_port";
+        } else if (code.startsWith("ERR_SSL_") || code === "EPROTO" || /ssl|tls/i.test(msg)) {
+          reason = "wrong_port";
+        } else if (code === "ENOTFOUND" || code === "EHOSTUNREACH" || code === "ENETUNREACH" || code === "ETIMEDOUT") {
           reason = "unreachable";
         }
-        const wrapped = new RouterOsError(reason, err.message);
+        const wrapped = new RouterOsError(
+          reason,
+          code.startsWith("ERR_SSL_") || code === "EPROTO"
+            ? `TLS handshake failed on ${ep.host}:${ep.port} (verify API port 8728 plaintext vs 8729 SSL)`
+            : err.message,
+        );
         done(wrapped);
         this.failAllWaiters(wrapped);
       });
       sock.on("close", () => {
         this.closed = true;
-        this.failAllWaiters(new RouterOsError("unreachable", "RouterOS connection closed"));
+        const closedErr = new RouterOsError("unreachable", "RouterOS connection closed");
+        done(closedErr);
+        this.failAllWaiters(closedErr);
       });
     });
 
@@ -153,6 +204,26 @@ export class RouterOsClient {
       }
     } catch (e) {
       if (e instanceof RouterOsError && e.reasonKey === "command_failed") {
+        // Pre-6.43 RouterOS rejects unknown `=password` parameter; retry bare /login challenge
+        if (/unknown parameter|ret/i.test(e.message) && !this.closed) {
+          const ch = await this.rawCommand(["/login"]).catch(() => []);
+          const ret = ch.find((s) => s.attrs["ret"])?.attrs["ret"];
+          if (ret) {
+            try {
+              const challenge = Buffer.from(ret, "hex");
+              const md5 = createHash("md5")
+                .update(Buffer.concat([Buffer.from([0]), Buffer.from(password, "utf8"), challenge]))
+                .digest("hex");
+              await this.rawCommand(["/login", `=name=${username}`, `=response=00${md5}`]);
+              return;
+            } catch (legacyErr) {
+              if (legacyErr instanceof RouterOsError && legacyErr.reasonKey === "command_failed") {
+                throw new RouterOsError("bad_credentials", legacyErr.message);
+              }
+              throw legacyErr;
+            }
+          }
+        }
         throw new RouterOsError("bad_credentials", e.message);
       }
       throw e;
@@ -170,14 +241,20 @@ export class RouterOsClient {
     }
     this.socket.write(encodeRouterOsSentence(words));
     const collected: RouterOsSentence[] = [];
+    let trapMessage: string | null = null;
     while (true) {
       const sentence = await this.nextSentence();
       collected.push(sentence);
       if (sentence.type === "!trap" || sentence.type === "!fatal") {
-        const msg = sentence.attrs["message"] ?? "RouterOS trap";
-        throw new RouterOsError("command_failed", msg);
+        trapMessage = trapMessage ?? (sentence.attrs["message"] ?? "RouterOS trap");
+        if (sentence.type === "!fatal") {
+          throw new RouterOsError("command_failed", trapMessage);
+        }
       }
       if (sentence.type === "!done") break;
+    }
+    if (trapMessage !== null) {
+      throw new RouterOsError("command_failed", trapMessage);
     }
     return collected;
   }

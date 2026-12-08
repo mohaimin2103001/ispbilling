@@ -177,3 +177,14 @@ td{padding:12px 14px;border-top:1px solid var(--line)}
   .settings-tab{width:auto;white-space:nowrap;flex-shrink:0}
 }
 
+/* Payroll Table: zero horizontal scroll on desktop & mobile */
+.payroll-table-wrap{overflow-x:visible}
+.payroll-table-wrap table{width:100%}
+@media (max-width:760px){
+  .payroll-table-wrap thead{display:none}
+  .payroll-table-wrap tbody,.payroll-table-wrap tr,.payroll-table-wrap td,.payroll-table-wrap tfoot{display:block;width:100%}
+  .payroll-table-wrap tr{border-bottom:2px solid var(--line);padding:10px 0}
+  .payroll-table-wrap td{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border:0}
+  .payroll-table-wrap td::before{content:attr(data-label);font-size:12px;font-weight:700;color:var(--muted)}
+}
+

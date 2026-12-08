@@ -5,6 +5,7 @@ import {
   getHierarchyOverview,
   getIpLogLive,
   listIpLogHistory,
+  normalizeRouterEndpoint,
   probeOltStaged,
   raiseOrUpdateNetworkAlert,
   resolveHierarchyPath,
@@ -28,27 +29,35 @@ import { tenantDek } from "../secrets.js";
 
 export const network = new Hono<AppEnv>();
 
-/* ───────── Global Search (Merchant searches across all branches without switching branch) ───────── */
-network.get("/search", requirePermission("clients.view"), async (c) => {
+/* ───────── Global Search (Merchant searches across all branches without switching branch; Employees limited by allowed branches + specific clients + clients.view) ───────── */
+network.get("/search", async (c) => {
   const user = c.get("user");
+  if (!user.permissions.has("clients.view")) return c.json({ items: [] });
   const q = (c.req.query("q") ?? "").trim();
   if (q.length < 2) return c.json({ items: [] });
   const branchScope = user.role === "merchant" ? null : getBranchScope(user);
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const isEmployee = user.role !== "merchant" && !isResellerRole(user.role);
   const like = `%${q}%`;
 
   const rows = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const [empScope] = user.role !== "merchant" && !isResellerRole(user.role)
-      ? await tx<{ specific_clients_only: boolean }[]>`SELECT specific_clients_only FROM users WHERE id = ${user.userId}`
+    const [empScope] = isEmployee
+      ? await tx<{ specific_clients_only: boolean; has_branches: boolean }[]>`
+          SELECT u.specific_clients_only,
+                 EXISTS (SELECT 1 FROM employee_branches eb WHERE eb.user_id = u.id) AS has_branches
+          FROM users u WHERE u.id = ${user.userId}`
       : [];
     const specificUid = empScope?.specific_clients_only ? user.userId : null;
+    const empBranchUid = isEmployee && empScope?.has_branches ? user.userId : null;
+    const singleBranchScope = isEmployee && !empScope?.has_branches ? branchScope : null;
     return tx<Record<string, unknown>[]>`
       SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername",
              c.branch_id AS "branchId", b.name AS "branchName", c.status, c.is_online AS "isOnline"
       FROM clients c
       LEFT JOIN branches b ON b.id = c.branch_id
       WHERE c.deleted_at IS NULL
-        AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
+        AND (${singleBranchScope}::uuid IS NULL OR c.branch_id = ${singleBranchScope})
+        AND (${empBranchUid}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_branches eb WHERE eb.user_id = ${empBranchUid} AND eb.branch_id = c.branch_id))
         AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})
         AND (${specificUid}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = ${specificUid} AND ec.client_id = c.id))
         AND (c.name ILIKE ${like} OR c.pppoe_username::text ILIKE ${like} OR c.phone ILIKE ${like} OR c.code ILIKE ${like})
@@ -82,7 +91,9 @@ network.get("/branches/accessible", async (c) => {
       FROM branches b
       LEFT JOIN employee_branches eb ON eb.branch_id = b.id AND eb.user_id = ${user.userId}
       LEFT JOIN users u ON u.id = ${user.userId}
-      WHERE eb.user_id IS NOT NULL OR u.branch_id = b.id OR u.home_branch_id = b.id OR u.managed_branch_id = b.id
+      WHERE eb.user_id IS NOT NULL
+         OR u.managed_branch_id = b.id
+         OR (NOT EXISTS (SELECT 1 FROM employee_branches eb2 WHERE eb2.user_id = ${user.userId}) AND (u.branch_id = b.id OR u.home_branch_id = b.id))
       ORDER BY b.name`;
   });
 
@@ -110,7 +121,10 @@ network.post(
           SELECT EXISTS (
             SELECT 1 FROM employee_branches WHERE user_id = ${user.userId} AND branch_id = ${branchId}
             UNION
+            SELECT 1 FROM users WHERE id = ${user.userId} AND managed_branch_id = ${branchId}
+            UNION
             SELECT 1 FROM users WHERE id = ${user.userId} AND branch_id = ${branchId}
+              AND NOT EXISTS (SELECT 1 FROM employee_branches WHERE user_id = ${user.userId})
           ) AS ok`;
         if (!allowed?.ok) throw new HTTPException(403, { message: "no permission to enter this branch" });
       }
@@ -635,6 +649,7 @@ network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
   const { items, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const rows = await tx<Record<string, unknown>[]>`
       SELECT r.id, r.branch_id AS "branchId", r.pop_id AS "popId", r.name, r.host, r.api_port AS "apiPort",
+             r.use_tls AS "useTls",
              host(r.nat_public_ip) AS "natPublicIp",
              r.username, r.board_model AS "boardModel", r.routeros_version AS "routerosVersion",
              r.sync_interval_minutes AS "syncIntervalMinutes", r.auto_heal AS "autoHeal",
@@ -681,7 +696,8 @@ network.post(
     host: z.string().trim().min(3).max(255),
     apiPort: z.number().int().min(1).max(65535).default(8728),
     username: z.string().trim().min(1).max(64).default("admin"),
-    password: z.string().min(1).max(128),
+    password: z.string().max(128).default(""),
+    useTls: z.boolean().optional(),
     syncIntervalMinutes: z.union([z.literal(1), z.literal(5), z.literal(10), z.literal(30)]).default(5),
     popId: z.string().uuid().optional(),
     autoHeal: z.boolean().default(true),
@@ -693,17 +709,19 @@ network.post(
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
+    const ep = normalizeRouterEndpoint(b.host, b.apiPort);
+    const useTls = b.useTls ?? ep.port === 8729;
     const normalizedStatus = b.status === "online" ? "connected" : b.status === "offline" ? "failed" : b.status;
     const branchId = getBranchScope(user);
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       const [r] = await tx<{ id: string; status: string }[]>`
-        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, sync_interval_minutes, auto_heal, nat_public_ip, status, board_model, routeros_version)
-        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${b.host}, ${b.apiPort}, ${b.username}, ${b.syncIntervalMinutes}, ${b.autoHeal}, ${b.natPublicIp ?? null}::inet, ${normalizedStatus}, ${b.boardModel ?? null}, ${b.routerosVersion ?? null})
+        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, use_tls, sync_interval_minutes, auto_heal, nat_public_ip, status, board_model, routeros_version)
+        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${ep.host}, ${ep.port}, ${b.username}, ${useTls}, ${b.syncIntervalMinutes}, ${b.autoHeal}, ${b.natPublicIp ?? null}::inet, ${normalizedStatus}, ${b.boardModel ?? null}, ${b.routerosVersion ?? null})
         RETURNING id, status`;
       const enc = encrypt(b.password, dek);
       await tx`UPDATE routers SET password_enc = ${enc} WHERE id = ${r!.id}`;
-      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "router.created", entity: "router", entityId: r!.id, diff: { name: b.name, host: b.host, syncIntervalMinutes: b.syncIntervalMinutes } });
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "router.created", entity: "router", entityId: r!.id, diff: { name: b.name, host: ep.host, syncIntervalMinutes: b.syncIntervalMinutes, useTls } });
       return r!;
     });
     return c.json(created, 201);

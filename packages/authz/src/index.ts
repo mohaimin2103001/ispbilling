@@ -91,6 +91,21 @@ export function can(p: Principal, perm: Permission): boolean {
   return p.granted.has(perm);
 }
 
+export function computeEffectivePermissions(
+  role: string,
+  extra: readonly string[] = [],
+  roleDefaults?: readonly string[] | null,
+  revoked: readonly string[] = [],
+  validSet: ReadonlySet<string> = new Set<string>(PERMISSIONS),
+): Set<Permission> {
+  if (role === "merchant") return new Set<Permission>(PERMISSIONS);
+  const base = roleDefaults ? new Set<Permission>(roleDefaults.filter((p): p is Permission => validSet.has(p))) : ROLE_PRESETS[role as Role] ?? new Set<Permission>();
+  const out = new Set<Permission>(base);
+  for (const p of extra) if (validSet.has(p) && !NON_DELEGABLE.has(p as Permission)) out.add(p as Permission);
+  for (const p of revoked) out.delete(p as Permission);
+  return out;
+}
+
 /**
  * Delegation down the reseller chain: effective(child) = granted(child) ∩ effective(parent).
  * Computed at evaluation time, so a parent downgrade cascades with no extra writes.

@@ -40,8 +40,12 @@ export default function AccountsPage() {
   const [tab, setTab] = useState<"banks" | "expenses" | "statement" | "transfer" | "income">("banks");
   const [month, setMonth] = useState(thisMonth());
 
-  const summary = useApi<{ incomePaisa: number; expensePaisa: number; netPaisa: number }>(`/v1/merchant/accounts/summary?month=${month}`);
-  const exp = useApi<{ totalPaisa: number; byCategory: { category: string; totalPaisa: number }[] }>(`/v1/merchant/accounts/expenses?month=${month}`);
+  const summary = useApi<{ incomePaisa: number; expensePaisa: number; netPaisa: number; cashBalancePaisa?: number }>(`/v1/merchant/accounts/summary?month=${month}`);
+  const exp = useApi<{
+    totalPaisa: number;
+    byCategory: { category: string; totalPaisa: number }[];
+    items?: { id: string; category: string; amountPaisa: number; spentOn: string; note: string | null; branchName: string | null; accountType: string; bankName: string | null }[];
+  }>(`/v1/merchant/accounts/expenses?month=${month}`);
   const cats = useApi<{ items: { id: string; name: string }[] }>("/v1/merchant/accounts/categories");
   const cashBalances = useApi<{ items: { employeeId: string; fullName: string; givenPaisa: number; collectedPaisa: number; expensePaisa: number; depositedPaisa: number; inHandPaisa: number }[] }>("/v1/merchant/accounts/cash-balances");
   const deposits = useApi<{ items: { id: string; fullName: string; amountPaisa: number; method: string; status: string; createdAt: string }[] }>("/v1/merchant/accounts/deposits");
@@ -194,6 +198,7 @@ export default function AccountsPage() {
         <div className="stat"><div className="label">{t(lang, "incomeLabel")} ({formatNum(month, lang)})</div><div className="num">{formatMoney(summary.data?.incomePaisa ?? 0, lang)}</div></div>
         <div className="stat"><div className="label">{t(lang, "expenseLabel")} ({formatNum(month, lang)})</div><div className="num">{formatMoney(summary.data?.expensePaisa ?? 0, lang)}</div></div>
         <div className="stat"><div className="label">{t(lang, "netLabel")}</div><div className="num">{formatMoney(summary.data?.netPaisa ?? 0, lang)}</div></div>
+        <div className="stat"><div className="label">{t(lang, "cashMethod")}</div><div className="num" style={{ color: "var(--green-600)" }}>{formatMoney(summary.data?.cashBalancePaisa ?? 0, lang)}</div></div>
         <div className="stat"><div className="label">{t(lang, "bankAccountsTab")}</div><div className="num" style={{ color: "var(--green-600)" }}>{formatMoney(totalBankBalance, lang)}</div></div>
       </div>
 
@@ -276,11 +281,40 @@ export default function AccountsPage() {
             <table>
               <thead><tr><th>{t(lang, "categoryCol")}</th><th>{t(lang, "totalLabel")}</th></tr></thead>
               <tbody>
-                {(exp.data?.byCategory ?? []).map((c) => <tr key={c.category}><td>{c.category}</td><td>{formatBDT(c.totalPaisa)}</td></tr>)}
+                {(exp.data?.byCategory ?? []).map((c) => <tr key={c.category}><td>{c.category}</td><td>{formatMoney(c.totalPaisa, lang)}</td></tr>)}
                 {exp.data && exp.data.byCategory.length === 0 && <tr><td colSpan={2} style={{ color: "var(--muted)" }}>{t(lang, "noExpenseMonth")}</td></tr>}
               </tbody>
             </table>
           </div>
+
+          {exp.data?.items && exp.data.items.length > 0 && (
+            <div className="table-wrap" style={{ marginBottom: 16 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>{t(lang, "dateLabel")}</th>
+                    <th>{t(lang, "categoryCol")}</th>
+                    <th>{t(lang, "branchLabel")}</th>
+                    <th>{t(lang, "methodCol")}</th>
+                    <th>{t(lang, "amountTakaLabel")}</th>
+                    <th>{t(lang, "noteLabel")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {exp.data.items.map((it) => (
+                    <tr key={it.id}>
+                      <td>{formatNum(it.spentOn, lang)}</td>
+                      <td>{it.category}</td>
+                      <td>{it.branchName ?? "—"}</td>
+                      <td>{it.accountType === "bank" ? (it.bankName ?? "Bank") : t(lang, "cashMethod")}</td>
+                      <td style={{ fontWeight: 700 }}>{formatMoney(it.amountPaisa, lang)}</td>
+                      <td>{it.note ?? "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           <div className="card" style={{ marginBottom: 16 }}>
             <h3>{t(lang, "employeeCashTitle")}</h3>

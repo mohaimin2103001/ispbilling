@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import net from "node:net";
 import { generateKey } from "@isp/crypto";
 import {
@@ -353,4 +354,122 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       await fake.close();
     }
   });
+
+  it("handles pre-6.43 challenge login, empty password, host:port normalization, saved-password edit test, useTls storage, and 502 error mapping", async () => {
+    const challengeHex = "0102030405060708090a0b0c0d0e0f10";
+    const expectedEmptyMd5 = createHash("md5")
+      .update(Buffer.concat([Buffer.from([0]), Buffer.from("", "utf8"), Buffer.from(challengeHex, "hex")]))
+      .digest("hex");
+
+    const legacySrv = net.createServer((sock) => {
+      let buf = Buffer.alloc(0);
+      let words: string[] = [];
+      sock.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        let off = 0;
+        while (off < buf.length) {
+          const li = decodeRouterOsLength(buf, off);
+          if (!li || off + li.bytesRead + li.length > buf.length) break;
+          off += li.bytesRead;
+          if (li.length === 0) {
+            const cmd = words[0] ?? "";
+            const attrs: Record<string, string> = {};
+            for (const item of words.slice(1)) {
+              if (item.startsWith("=")) {
+                const i = item.indexOf("=", 1);
+                if (i > 1) attrs[item.slice(1, i)] = item.slice(i + 1);
+              }
+            }
+            words = [];
+            const send = (s: string[]) => sock.write(encodeRouterOsSentence(s));
+            if (cmd === "/login") {
+              if (attrs["password"] !== undefined) {
+                // Legacy pre-6.43 rejects =password= parameter with !trap followed by !done
+                send(["!trap", "=message=unknown parameter"]);
+                send(["!done"]);
+              } else if (attrs["response"] === `00${expectedEmptyMd5}` && attrs["name"] === "admin") {
+                send(["!done"]);
+              } else if (!attrs["response"]) {
+                send(["!done", `=ret=${challengeHex}`]);
+              } else {
+                send(["!trap", "=message=invalid user name or password"]);
+                send(["!done"]);
+              }
+            } else if (cmd === "/system/identity/print") {
+              send(["!re", "=name=Legacy-RB750"]);
+              send(["!done"]);
+            } else if (cmd === "/system/resource/print") {
+              send(["!re", "=board-name=RB750Gr3", "=version=6.42.12", "=uptime=3d2h"]);
+              send(["!done"]);
+            } else {
+              send(["!done"]);
+            }
+          } else {
+            words.push(buf.subarray(off, off + li.length).toString("utf8"));
+            off += li.length;
+          }
+        }
+        if (off > 0) buf = buf.subarray(off);
+      });
+    });
+
+    const legacyPort = await new Promise<number>((res) => {
+      legacySrv.listen(0, "127.0.0.1", () => res((legacySrv.address() as net.AddressInfo).port));
+    });
+
+    try {
+      const seed = await seedDemoMerchant(db.admin, kek, {
+        slug: "mkt-legacy",
+        email: "legacy@mkt.test",
+        password: "DemoMerchant!2026",
+      });
+      const login = await call("POST", "/v1/auth/login", {
+        body: { email: "legacy@mkt.test", password: "DemoMerchant!2026" },
+      });
+      const token = login.json.token as string;
+
+      // 1. Pre-6.43 challenge login + empty password + host:port pasted + 127.0.0.1:3000 loopback origin
+      const testLegacy = await call("POST", "/v1/merchant/routers/test-connection", {
+        token,
+        headers: { origin: "http://127.0.0.1:3000" },
+        body: { host: `127.0.0.1:${legacyPort}`, apiPort: 8728, username: "admin", password: "" },
+      });
+      expect(testLegacy.status).toBe(200);
+      expect(testLegacy.json.ok).toBe(true);
+      expect(testLegacy.json.model).toBe("RB750Gr3");
+      expect(testLegacy.json.version).toBe("6.42.12");
+
+      // 2. Save router with empty password + useTls: false, then Edit-test with saved password
+      const created = await call("POST", "/v1/merchant/routers", {
+        token,
+        body: { name: "Legacy-RB", host: `http://127.0.0.1:${legacyPort}`, apiPort: 8728, username: "admin", password: "", useTls: false },
+      });
+      expect(created.status).toBe(201);
+      const rid = created.json.id as string;
+
+      const editTest = await call("POST", "/v1/merchant/routers/test-connection", {
+        token,
+        body: { routerId: rid, useSavedPassword: true, host: "127.0.0.1", apiPort: legacyPort, username: "admin", password: "", useTls: false },
+      });
+      expect(editTest.status).toBe(200);
+      expect(editTest.json.ok).toBe(true);
+
+      // 3. useTls persists when saving an API-SSL router (port 8729)
+      const sslRouter = await call("POST", "/v1/merchant/routers", {
+        token,
+        body: { name: "SSL-CCR", host: "127.0.0.1", apiPort: 8729, username: "admin", password: "pw", useTls: true },
+      });
+      expect(sslRouter.status).toBe(201);
+      const list = await call("GET", "/v1/merchant/routers", { token });
+      const sslRow = (list.json.items as { id: string; useTls: boolean }[]).find((r) => r.id === sslRouter.json.id);
+      expect(sslRow?.useTls).toBe(true);
+
+      // 4. profiles-live on unreachable seeded router returns 502 with diagnostic reason, NOT 500 internal error
+      const profFail = await call("GET", `/v1/merchant/routers/${seed.routerId}/profiles-live`, { token });
+      expect(profFail.status).toBe(502);
+      expect(String(profFail.json.title)).not.toBe("internal error");
+    } finally {
+      await new Promise<void>((res) => legacySrv.close(() => res()));
+    }
+  }, 15_000);
 });

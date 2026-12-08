@@ -51,6 +51,9 @@ export function classifyRouterErrorReason(
   ) {
     return { reasonKey: "bad_credentials", reasonText: "Wrong username or password" };
   }
+  if (reasonKey === "wrong_port" && /TLS|SSL/i.test(msg)) {
+    return { reasonKey: "wrong_port", reasonText: msg };
+  }
   if (reasonKey === "api_disabled" || reasonKey === "wrong_port" || /ECONNREFUSED/i.test(msg)) {
     return { reasonKey: "api_disabled", reasonText: "API port closed or API service disabled" };
   }

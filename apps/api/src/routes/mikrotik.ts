@@ -2,13 +2,17 @@ import { encrypt } from "@isp/crypto";
 import {
   appendActivity,
   bulkPushClientsLive,
+  classifyRouterErrorReason,
   createProfileOnRouterLive,
   fetchRouterProfilesLive,
+  normalizeRouterEndpoint,
   pushClientSecretLive,
   removeClientSecretLive,
+  RouterOsError,
   selectivePackageSyncLive,
   syncRouterUsersLive,
   tenantTx,
+  testEditedRouterConnection,
   testLiveRouterConnection,
   testUnsavedRouterConnection,
 } from "@isp/db";
@@ -18,10 +22,22 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, requirePermission, sanitizeForReseller } from "../middleware.js";
+import { requirePermission } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
 export const mikrotik = new Hono<AppEnv>();
+
+function mapRouterOsHttpError(e: unknown): never {
+  if (e instanceof HTTPException) throw e;
+  if (e instanceof RouterOsError) {
+    const c = classifyRouterErrorReason(e.reasonKey, e.message);
+    throw new HTTPException(502, { message: c.reasonText || e.message });
+  }
+  if (e instanceof Error && e.message === "router not found") {
+    throw new HTTPException(404, { message: "router not found" });
+  }
+  throw e;
+}
 
 /* ───────── Milestone 1: Live RouterOS API Endpoints ───────── */
 
@@ -29,20 +45,37 @@ mikrotik.post(
   "/routers/test-connection",
   requirePermission("mikrotik.view"),
   zValidator("json", z.object({
+    routerId: z.string().uuid().optional(),
     host: z.string().trim().min(1).max(255),
     apiPort: z.number().int().min(1).max(65535).default(8728),
     username: z.string().trim().min(1).max(64),
-    password: z.string().min(1).max(128),
-    useTls: z.boolean().default(false),
+    password: z.string().max(128).default(""),
+    useSavedPassword: z.boolean().default(false),
+    useTls: z.boolean().optional(),
   })),
   async (c) => {
     const b = c.req.valid("json");
+    const ep = normalizeRouterEndpoint(b.host, b.apiPort);
+    const useTls = b.useTls ?? ep.port === 8729;
+    if (b.routerId && (b.useSavedPassword || !b.password)) {
+      const user = c.get("user");
+      const res = await tenantTx(c.get("deps").sql, user, (tx) =>
+        testEditedRouterConnection(tx, user.tenantId, b.routerId!, c.get("deps").kek, {
+          host: ep.host,
+          port: ep.port,
+          username: b.username,
+          password: b.password,
+          useTls,
+        }),
+      ).catch(mapRouterOsHttpError);
+      return c.json(res);
+    }
     const res = await testUnsavedRouterConnection({
-      host: b.host,
-      port: b.apiPort,
+      host: ep.host,
+      port: ep.port,
       username: b.username,
       password: b.password,
-      useTls: b.useTls,
+      useTls,
       timeoutMs: 3000,
     });
     return c.json(res);
@@ -57,7 +90,7 @@ mikrotik.patch(
     host: z.string().trim().min(1).max(255).optional(),
     apiPort: z.number().int().min(1).max(65535).optional(),
     username: z.string().trim().min(1).max(64).optional(),
-    password: z.string().min(1).max(128).optional(),
+    password: z.string().max(128).optional(),
     syncIntervalMinutes: z.union([z.literal(1), z.literal(5), z.literal(10), z.literal(30)]).optional(),
     autoHeal: z.boolean().optional(),
     useTls: z.boolean().optional(),
@@ -70,19 +103,20 @@ mikrotik.patch(
     const user = c.get("user");
     const routerId = c.req.param("id");
     const b = c.req.valid("json");
+    const ep = b.host ? normalizeRouterEndpoint(b.host, b.apiPort ?? 8728) : null;
     await tenantTx(c.get("deps").sql, user, async (tx) => {
       const [cur] = await tx`SELECT id FROM routers WHERE id = ${routerId}`;
       if (!cur) throw new HTTPException(404, { message: "router not found" });
       let pwEnc: Buffer | null = null;
-      if (b.password) {
+      if (b.password !== undefined) {
         const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
         pwEnc = encrypt(b.password, dek);
       }
       await tx`
         UPDATE routers SET
           name = COALESCE(${b.name ?? null}, name),
-          host = COALESCE(${b.host ?? null}, host),
-          api_port = COALESCE(${b.apiPort ?? null}, api_port),
+          host = COALESCE(${ep ? ep.host : null}, host),
+          api_port = COALESCE(${ep && !b.apiPort ? ep.port : (b.apiPort ?? null)}, api_port),
           username = COALESCE(${b.username ?? null}, username),
           password_enc = COALESCE(${pwEnc}, password_enc),
           sync_interval_minutes = COALESCE(${b.syncIntervalMinutes ?? null}, sync_interval_minutes),
@@ -173,7 +207,7 @@ mikrotik.get("/routers/:id/profiles-live", requirePermission("mikrotik.view"), a
   const routerId = c.req.param("id");
   const res = await tenantTx(c.get("deps").sql, user, (tx) =>
     fetchRouterProfilesLive(tx, user.tenantId, routerId, c.get("deps").kek),
-  );
+  ).catch(mapRouterOsHttpError);
   return c.json(res);
 });
 
@@ -219,7 +253,7 @@ mikrotik.post("/routers/:id/sync-users-live", requirePermission("mikrotik.sync")
     if (e.message === "sync_packages_first") {
       throw new HTTPException(400, { message: "Sync packages first." });
     }
-    throw e;
+    mapRouterOsHttpError(e);
   });
   return c.json(res);
 });
@@ -236,7 +270,7 @@ mikrotik.post(
       pushClientSecretLive(tx, user.tenantId, clientId, c.get("deps").kek, {
         clearActiveSession: body?.clearActiveSession ?? false,
       }),
-    );
+    ).catch(mapRouterOsHttpError);
     return c.json(res);
   },
 );
@@ -255,7 +289,7 @@ mikrotik.post("/clients/:id/clear-session", requirePermission("clients.session_c
       entityId: clientId,
     });
     return out;
-  });
+  }).catch(mapRouterOsHttpError);
   return c.json(res);
 });
 
@@ -264,7 +298,7 @@ mikrotik.post("/clients/:id/remove-secret", requirePermission("mikrotik.sync"), 
   const clientId = c.req.param("id");
   const res = await tenantTx(c.get("deps").sql, user, (tx) =>
     removeClientSecretLive(tx, user.tenantId, clientId, c.get("deps").kek),
-  );
+  ).catch(mapRouterOsHttpError);
   return c.json(res);
 });
 
@@ -275,7 +309,7 @@ mikrotik.post("/routers/:id/bulk-push", requirePermission("mikrotik.sync"), asyn
   const routerId = c.req.param("id");
   const res = await tenantTx(c.get("deps").sql, user, (tx) =>
     bulkPushClientsLive(tx, user.tenantId, routerId, user.userId, c.get("deps").kek),
-  );
+  ).catch(mapRouterOsHttpError);
   return c.json(res);
 });
 
@@ -297,7 +331,7 @@ mikrotik.post(
         diff: { packageId, profileName: out.profileName, rateLimit: out.rateLimit },
       });
       return out;
-    });
+    }).catch(mapRouterOsHttpError);
     return c.json(res, 201);
   },
 );
@@ -320,30 +354,6 @@ mikrotik.post(
       });
     });
     return c.json({ ok: true });
-  },
-);
-
-mikrotik.post(
-  "/routers/test-connection",
-  requirePermission("mikrotik.view"),
-  zValidator("json", z.object({
-    host: z.string().trim().min(1).max(255),
-    apiPort: z.number().int().min(1).max(65535).default(8728),
-    username: z.string().trim().min(1).max(64),
-    password: z.string().min(1).max(128),
-    useTls: z.boolean().default(false),
-  })),
-  async (c) => {
-    const b = c.req.valid("json");
-    const res = await testUnsavedRouterConnection({
-      host: b.host,
-      port: b.apiPort,
-      username: b.username,
-      password: b.password,
-      useTls: b.useTls,
-      timeoutMs: 3000,
-    });
-    return c.json(res);
   },
 );
 

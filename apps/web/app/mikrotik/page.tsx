@@ -10,6 +10,7 @@ interface RouterRow {
   name: string;
   host: string;
   apiPort: number;
+  useTls?: boolean;
   natPublicIp?: string | null;
   username: string;
   boardModel: string | null;
@@ -103,6 +104,7 @@ export default function MikrotikPage() {
   const [name, setName] = useState("");
   const [host, setHost] = useState("");
   const [apiPort, setApiPort] = useState("8728");
+  const [useTls, setUseTls] = useState(false);
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [syncInterval, setSyncInterval] = useState<1 | 5 | 10 | 30>(5);
@@ -174,6 +176,7 @@ export default function MikrotikPage() {
     setName("");
     setHost("");
     setApiPort("8728");
+    setUseTls(false);
     setUsername("admin");
     setPassword("");
     setSyncInterval(5);
@@ -190,6 +193,7 @@ export default function MikrotikPage() {
     setName(r.name);
     setHost(r.host);
     setApiPort(String(r.apiPort));
+    setUseTls(Boolean(r.useTls ?? r.apiPort === 8729));
     setUsername(r.username);
     setPassword("");
     setSyncInterval(r.syncIntervalMinutes ?? 5);
@@ -202,15 +206,22 @@ export default function MikrotikPage() {
   };
 
   const testFormConnection = async () => {
-    if (!host.trim() || !username.trim() || !password) return;
+    if (!host.trim() || !username.trim()) return;
     setTestingForm(true);
     setFormTestResult(null);
     try {
-      const res = await api<{ ok: boolean; model?: string | null; version?: string | null; reasonKey?: string }>(
+      const res = await api<{ ok: boolean; model?: string | null; version?: string | null; reasonKey?: string; detail?: string }>(
         "/v1/merchant/routers/test-connection",
         {
           method: "POST",
-          json: { host: host.trim(), apiPort: Number(apiPort) || 8728, username: username.trim(), password },
+          json: {
+            ...(editingId ? { routerId: editingId, useSavedPassword: !password } : {}),
+            host: host.trim(),
+            apiPort: Number(apiPort) || 8728,
+            username: username.trim(),
+            password,
+            useTls,
+          },
         },
       );
       if (res.ok) {
@@ -227,12 +238,15 @@ export default function MikrotikPage() {
         setTestedVersion(null);
         setFormTestResult({
           ok: false,
-          text: `${t(lang, "connFailed")}: ${reasonText(res.reasonKey)}`,
+          text: `${t(lang, "connFailed")}: ${res.detail || reasonText(res.reasonKey)}`,
         });
       }
-    } catch {
+    } catch (ex) {
       setTestedStatus("failed");
-      setFormTestResult({ ok: false, text: `${t(lang, "connFailed")}: ${t(lang, "reasonUnreachable")}` });
+      setFormTestResult({
+        ok: false,
+        text: `${t(lang, "connFailed")}: ${ex instanceof Error ? ex.message : t(lang, "reasonUnreachable")}`,
+      });
     } finally {
       setTestingForm(false);
     }
@@ -251,6 +265,7 @@ export default function MikrotikPage() {
             name: name.trim(),
             host: host.trim(),
             apiPort: Number(apiPort) || 8728,
+            useTls,
             username: username.trim(),
             ...(password ? { password } : {}),
             syncIntervalMinutes: syncInterval,
@@ -267,6 +282,7 @@ export default function MikrotikPage() {
             name: name.trim(),
             host: host.trim(),
             apiPort: Number(apiPort) || 8728,
+            useTls,
             username: username.trim(),
             password,
             syncIntervalMinutes: syncInterval,
@@ -810,12 +826,15 @@ export default function MikrotikPage() {
             <form className="form" onSubmit={submitRouterForm}>
               <label>{t(lang, "routerNameLabel")} *<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
               <label>{t(lang, "routerIpLabel")} *<input required value={host} onChange={(e) => { setHost(e.target.value); setTestedStatus("unknown"); }} /></label>
-              <label>{t(lang, "apiPortLabel")} *<input required type="number" min={1} max={65535} value={apiPort} onChange={(e) => { setApiPort(e.target.value); setTestedStatus("unknown"); }} /></label>
+              <label>{t(lang, "apiPortLabel")} *<input required type="number" min={1} max={65535} value={apiPort} onChange={(e) => { const v = e.target.value; setApiPort(v); if (Number(v) === 8729) setUseTls(true); else if (Number(v) === 8728) setUseTls(false); setTestedStatus("unknown"); }} /></label>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
+                <input type="checkbox" checked={useTls} onChange={(e) => { setUseTls(e.target.checked); setTestedStatus("unknown"); }} style={{ width: "auto" }} />
+                <span>{t(lang, "useTlsLabel")}</span>
+              </label>
               <label>{t(lang, "routerUserLabel")} *<input required value={username} onChange={(e) => { setUsername(e.target.value); setTestedStatus("unknown"); }} /></label>
               <label>
-                {t(lang, "routerPassLabel")} {editingId ? "" : "*"}
+                {t(lang, "routerPassLabel")}
                 <input
-                  required={!editingId}
                   type="password"
                   placeholder={editingId ? t(lang, "keepPassPlaceholder") : "••••••"}
                   value={password}
@@ -844,7 +863,7 @@ export default function MikrotikPage() {
                 <button
                   type="button"
                   className="sc-btn"
-                  disabled={testingForm || !host.trim() || !username.trim() || !password}
+                  disabled={testingForm || !host.trim() || !username.trim()}
                   onClick={testFormConnection}
                 >
                   {testingForm ? t(lang, "testingConnection") : t(lang, "testConnectionBtn")}
