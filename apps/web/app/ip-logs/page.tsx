@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
@@ -300,11 +301,15 @@ export default function IpLogsPage() {
                 <tr key={r.id}>
                   <td>
                     {r.clientId ? (
-                      <Link href={`/clients/profile/?id=${encodeURIComponent(r.clientId)}`} style={{ fontWeight: 700 }}>
+                      <Link href={`/clients/profile/?id=${encodeURIComponent(r.clientId)}`} style={{ fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <ClientStatusDot online={true} lang={lang} />
                         {r.pppoeUsername}
                       </Link>
                     ) : (
-                      <strong>{r.pppoeUsername}</strong>
+                      <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <ClientStatusDot online={true} lang={lang} />
+                        {r.pppoeUsername}
+                      </strong>
                     )}
                   </td>
                   <td>{r.clientName ?? "—"}</td>

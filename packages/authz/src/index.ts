@@ -117,7 +117,7 @@ export function validateGrant(
 export function clampLimit(requested: number, parentLimit: number, absoluteMax: number): number {
   return Math.max(0, Math.min(requested, parentLimit, absoluteMax));
 }
-export const RESELLER_LIMITS = { freeLinesMax: 5, extendDaysMax: 10 } as const;
+export const RESELLER_LIMITS = { freeLinesMax: 5, extendDaysMax: 3 } as const;
 
 export function isResellerRole(role: string): boolean {
   return role === "reseller" || role === "sub_reseller" || role === "retailer";

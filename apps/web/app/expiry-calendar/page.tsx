@@ -1,35 +1,75 @@
 "use client";
-import { formatBDT } from "@isp/domain";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { ClientStatusDot } from "../../components/ClientStatusDot";
+import { RechargeModal } from "../../components/RechargeModal";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDisplayDate } from "../../lib/format";
+import { formatDisplayDate, formatMoney, formatNum } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
+interface ExpiryClientRow {
+  id: string;
+  name: string;
+  pppoeUsername: string;
+  isOnline?: boolean | null;
+  packageName: string;
+  billPaisa: number;
+  duePaisa: number;
+  paid: boolean;
+  status: string;
+  mobile: string;
+  expiresOn: string | null;
+  isOverdueUnrecharged?: boolean;
+}
+
 export default function ExpiryCalendarPage() {
-  const { lang } = useAppShell();
+  const { lang, me } = useAppShell();
   const [days, setDays] = useState<{ date: string; count: number; totalBillPaisa: number }[]>([]);
+  const [summary, setSummary] = useState({
+    expiringToday: 0,
+    expiringTomorrow: 0,
+    expiredUnrecharged: 0,
+    expiringThisMonth: 0,
+  });
+  const [monthClients, setMonthClients] = useState<ExpiryClientRow[]>([]);
   const [filter, setFilter] = useState("all");
+  const [q, setQ] = useState("");
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
-  const [dayUsers, setDayUsers] = useState<{ id: string; name: string; pppoeUsername: string; packageName: string; billPaisa: number; duePaisa: number; paid: boolean; mobile: string }[]>([]);
+  const [dayUsers, setDayUsers] = useState<ExpiryClientRow[]>([]);
   const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [rechargeClient, setRechargeClient] = useState<ExpiryClientRow | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
-  const loadDays = () => {
+  const loadCalendar = useCallback(() => {
     const now = new Date();
-    api<{ days: typeof days }>(`/v1/merchant/billing/expiry-calendar?year=${now.getFullYear()}&month=${now.getMonth() + 1}&filter=${filter}`)
-      .then((r) => setDays(r.days))
+    const params = new URLSearchParams({
+      year: String(now.getFullYear()),
+      month: String(now.getMonth() + 1),
+      filter,
+    });
+    if (q.trim()) params.set("q", q.trim());
+    api<{
+      days: typeof days;
+      summary: typeof summary;
+      monthClients: ExpiryClientRow[];
+    }>(`/v1/merchant/billing/expiry-calendar?${params}`)
+      .then((r) => {
+        setDays(r.days);
+        if (r.summary) setSummary(r.summary);
+        if (r.monthClients) setMonthClients(r.monthClients);
+      })
       .catch(() => {});
-  };
+  }, [filter, q]);
 
   useEffect(() => {
-    loadDays();
-  }, [filter]);
+    const timer = setTimeout(loadCalendar, 180);
+    return () => clearTimeout(timer);
+  }, [loadCalendar]);
 
   const openDay = (d: string) => {
     setSelectedDay(d);
     setPicked(new Set());
-    api<{ items: typeof dayUsers }>(`/v1/merchant/billing/expiry-calendar/day/${d}`)
+    api<{ items: ExpiryClientRow[] }>(`/v1/merchant/billing/expiry-calendar/day/${d}`)
       .then((r) => setDayUsers(r.items))
       .catch(() => {});
   };
@@ -56,67 +96,165 @@ export default function ExpiryCalendarPage() {
     setMsg(`${t(lang, "makeInactiveBtn")}: ${res.affected}`);
     setPicked(new Set());
     if (selectedDay) openDay(selectedDay);
-    loadDays();
+    loadCalendar();
   };
+
+  const shownClients = selectedDay ? dayUsers : monthClients;
 
   return (
     <Shell>
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
+
+      {/* Point 27: 4 Summary Cards */}
+      <div className="stats">
+        <div className="stat clickable" onClick={() => { setSelectedDay(todayIso); openDay(todayIso); }}>
+          <div className="label">{t(lang, "expiringToday")}</div>
+          <div className="num">{formatNum(summary.expiringToday, lang)}</div>
+        </div>
+        <div className="stat">
+          <div className="label">{t(lang, "expiringTomorrowLabel")}</div>
+          <div className="num">{formatNum(summary.expiringTomorrow, lang)}</div>
+        </div>
+        <div className="stat clickable" onClick={() => { setSelectedDay(null); setFilter("expired_unrecharged"); }}>
+          <div className="label" style={{ color: "var(--red)" }}>{t(lang, "expiredUnrechargedLabel")}</div>
+          <div className="num" style={{ color: "var(--red)" }}>{formatNum(summary.expiredUnrecharged, lang)}</div>
+        </div>
+        <div className="stat clickable" onClick={() => { setSelectedDay(null); setFilter("all"); }}>
+          <div className="label">{t(lang, "expiringMonthLabel")}</div>
+          <div className="num">{formatNum(summary.expiringThisMonth, lang)}</div>
+        </div>
+      </div>
+
+      {/* Filter + Full-Month Search */}
       <div className="toolbar">
-        <select value={filter} onChange={(e) => setFilter(e.target.value)}>
+        <input
+          placeholder="Search month clients by Name / PPPoE / Phone..."
+          value={q}
+          onChange={(e) => { setQ(e.target.value); setSelectedDay(null); }}
+        />
+        <select value={filter} onChange={(e) => { setFilter(e.target.value); setSelectedDay(null); }}>
           <option value="all">{t(lang, "allStatus")}</option>
+          <option value="expired_unrecharged">Expired – Not Recharged (Make Inactive Priority)</option>
           <option value="unpaid">{t(lang, "unpaidStatus")}</option>
           <option value="due">{t(lang, "dueCard")}</option>
           <option value="free">{t(lang, "freeStatus")}</option>
           <option value="vip">{t(lang, "vipStatus")}</option>
         </select>
+        {selectedDay && (
+          <button type="button" className="sc-btn" onClick={() => setSelectedDay(null)}>Show Full Month List</button>
+        )}
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(140px,1fr))", gap: 10 }}>
-        {days.map((d) => (
-          <div key={d.date} className="stat clickable" onClick={() => openDay(d.date)}>
-            <div className="label">{formatDisplayDate(d.date, lang)}</div>
-            <div className="num" style={{ fontSize: 20 }}>{d.count}</div>
-            <div className="sub">{formatBDT(d.totalBillPaisa)}</div>
-          </div>
-        ))}
+
+      {/* Daily Grid */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(130px,1fr))", gap: 10, marginBottom: 16 }}>
+        {days.map((d) => {
+          const past = d.date < todayIso;
+          return (
+            <div
+              key={d.date}
+              className="stat clickable"
+              style={{
+                borderColor: selectedDay === d.date ? "var(--green-600)" : past && d.count > 0 ? "var(--red)" : undefined,
+              }}
+              onClick={() => openDay(d.date)}
+            >
+              <div className="label">{formatDisplayDate(d.date, lang)}</div>
+              <div className="num" style={{ fontSize: 19, color: past && d.count > 0 ? "var(--red)" : undefined }}>{formatNum(d.count, lang)}</div>
+              <div className="sub">{formatMoney(d.totalBillPaisa, lang)}</div>
+            </div>
+          );
+        })}
       </div>
-      {selectedDay && (
-        <div className="card" style={{ marginTop: 16 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
-            <h3>{t(lang, "expiringOnLabel")}: {formatDisplayDate(selectedDay, lang)}</h3>
-            {isPastDay && picked.size > 0 && (
-              <button type="button" className="sc-btn primary" onClick={makeInactive}>
-                {t(lang, "makeInactiveBtn")} ({picked.size})
-              </button>
-            )}
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  {isPastDay && <th />}
-                  <th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "packageCol")}</th><th>{t(lang, "billCol")}</th><th>{t(lang, "dueAmountCol")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "phone")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {dayUsers.map((u) => (
-                  <tr key={u.id}>
-                    {isPastDay && (
-                      <td>
-                        <input type="checkbox" checked={picked.has(u.id)} onChange={() => togglePick(u.id)} />
-                      </td>
-                    )}
-                    <td>{u.name}</td><td>{u.pppoeUsername}</td><td>{u.packageName}</td>
-                    <td>{formatBDT(Number(u.billPaisa))}</td><td>{formatBDT(Number(u.duePaisa))}</td>
-                    <td><span className={`pill ${u.paid ? "green" : "red"}`}>{u.paid ? t(lang, "paidStatus") : t(lang, "unpaidStatus")}</span></td>
-                    <td>{u.mobile}</td>
-                  </tr>
-                ))}
-                {dayUsers.length === 0 && <tr><td colSpan={isPastDay ? 8 : 7} style={{ color: "var(--muted)" }}>{t(lang, "noUsersExpiring")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
+
+      {/* Client Table (Selected Day or Full Month / Overdue) */}
+      <div className="card">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+          <h3>
+            {selectedDay ? `${t(lang, "expiringOnLabel")}: ${formatDisplayDate(selectedDay, lang)}` : "Month / Overdue Expiry Clients"} ({shownClients.length})
+          </h3>
+          {picked.size > 0 && (
+            <button type="button" className="sc-btn danger" onClick={makeInactive}>
+              {t(lang, "makeInactiveBtn")} ({picked.size})
+            </button>
+          )}
         </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th />
+                <th>{t(lang, "nameCol")}</th>
+                <th>PPPoE</th>
+                <th>{t(lang, "packageCol")}</th>
+                <th>{t(lang, "expireDate")}</th>
+                <th>{t(lang, "billCol")}</th>
+                <th>{t(lang, "dueAmountCol")}</th>
+                <th>{t(lang, "statusCol")}</th>
+                <th>{t(lang, "actionsCol")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shownClients.map((u) => {
+                const overdue = Boolean(u.isOverdueUnrecharged || (u.expiresOn && u.expiresOn < todayIso && !u.paid));
+                return (
+                  <tr key={u.id} style={overdue ? { background: "var(--red-bg)" } : undefined}>
+                    <td>
+                      <input type="checkbox" checked={picked.has(u.id)} onChange={() => togglePick(u.id)} />
+                    </td>
+                    <td>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <ClientStatusDot online={u.isOnline} lang={lang} />
+                        <strong>{u.name}</strong>
+                      </span>
+                      <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{u.mobile}</div>
+                    </td>
+                    <td>{u.pppoeUsername}</td>
+                    <td>{u.packageName}</td>
+                    <td>{formatDisplayDate(u.expiresOn, lang)}</td>
+                    <td>{formatMoney(u.billPaisa, lang)}</td>
+                    <td style={{ color: u.duePaisa > 0 ? "var(--red)" : "var(--green-600)", fontWeight: 700 }}>{formatMoney(u.duePaisa, lang)}</td>
+                    <td>
+                      <span className={`pill ${overdue ? "red" : u.paid ? "green" : "amber"}`}>
+                        {overdue ? "Expired (Not Recharged)" : u.paid ? t(lang, "paid") : u.status}
+                      </span>
+                    </td>
+                    <td>
+                      <button type="button" className="sc-btn primary" onClick={() => setRechargeClient(u)}>
+                        {t(lang, "rechargeBtn")}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+              {shownClients.length === 0 && (
+                <tr><td colSpan={9} style={{ color: "var(--muted)" }}>{isPastDay ? t(lang, "noData") : t(lang, "noData")}</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {rechargeClient && (
+        <RechargeModal
+          client={{
+            id: rechargeClient.id,
+            name: rechargeClient.name,
+            pppoeUsername: rechargeClient.pppoeUsername,
+            isOnline: rechargeClient.isOnline,
+            monthlyBillPaisa: rechargeClient.billPaisa,
+            duePaisa: rechargeClient.duePaisa,
+            expiresOn: rechargeClient.expiresOn,
+          }}
+          lang={lang}
+          receivedByName={me?.name ?? "Staff"}
+          partialDueCapPaisa={me?.partialDueCapPaisa ?? 20000}
+          onClose={() => setRechargeClient(null)}
+          onSuccess={() => {
+            setMsg(`${rechargeClient.name}: ${t(lang, "rechargeBtn")} ✓`);
+            loadCalendar();
+            if (selectedDay) openDay(selectedDay);
+          }}
+        />
       )}
     </Shell>
   );

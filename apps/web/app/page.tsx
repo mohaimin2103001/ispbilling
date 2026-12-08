@@ -6,7 +6,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { DateInput } from "../components/DateInput";
 import { Shell, useAppShell } from "../components/Shell";
 import { api } from "../lib/api";
-import { formatDisplayDate, formatStatusLabel } from "../lib/format";
+import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 
 interface RouterSummary {
@@ -63,6 +63,14 @@ interface DashboardData {
     expiringTodayUnpaid: number;
   };
   rangeSeries: { day: string; totalPaisa: number }[];
+  targetVsAchievement?: {
+    month: string;
+    billableClients: number;
+    targetPaisa: number;
+    achievedPaisa: number;
+    remainingPaisa: number;
+    percent: number;
+  };
 }
 
 interface PackageItem {
@@ -238,6 +246,29 @@ export default function DashboardPage() {
               <div className="sub">{t(lang, "dueHint")} · {t(lang, "totalDue")}: {formatBDT(d.totalDuePaisa)}</div>
             </Link>
           </div>
+
+          {/* Point 56: Monthly Target vs Achievement */}
+          {d.targetVsAchievement && (
+            <div className="card" style={{ marginBottom: 14 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+                <div>
+                  <h3 style={{ margin: 0 }}>{t(lang, "targetVsAchievement")} ({lang === "bn" ? formatNum(d.targetVsAchievement.month, lang) : d.targetVsAchievement.month})</h3>
+                  <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                    {t(lang, "billableUsersLabel")}: <strong>{formatNum(d.targetVsAchievement.billableClients, lang)}</strong>
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
+                  <span>{t(lang, "targetLabel")}: <strong>{formatMoney(d.targetVsAchievement.targetPaisa, lang)}</strong></span>
+                  <span style={{ color: "var(--green-600)" }}>{t(lang, "achievedLabel")}: <strong>{formatMoney(d.targetVsAchievement.achievedPaisa, lang)}</strong></span>
+                  <span style={{ color: "var(--amber)" }}>{t(lang, "remainingLabel")}: <strong>{formatMoney(d.targetVsAchievement.remainingPaisa, lang)}</strong></span>
+                  <span className="pill green">{formatNum(d.targetVsAchievement.percent, lang)}%</span>
+                </div>
+              </div>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${Math.min(100, d.targetVsAchievement.percent)}%` }} />
+              </div>
+            </div>
+          )}
 
           {/* Alerts: Expiring Today & Unmatched Payments */}
           <div className="banner">

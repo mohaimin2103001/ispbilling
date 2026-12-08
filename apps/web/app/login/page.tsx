@@ -1,7 +1,7 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
-import { BrandMark, BrandWordmark } from "../../components/BrandMark";
+import { BrandMark } from "../../components/BrandMark";
 import { api } from "../../lib/api";
 import { t, type Lang } from "../../lib/i18n";
 
@@ -10,10 +10,20 @@ export default function LoginPage() {
   const [lang, setLang] = useState<Lang>("en");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
+  const [showPrivacy, setShowPrivacy] = useState(false);
+  const [branding, setBranding] = useState<{ companyName: string; logoDataUrl: string | null }>({
+    companyName: "AutoNovaQ ISP Billing",
+    logoDataUrl: null,
+  });
 
   useEffect(() => {
     const saved = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
     if (saved === "bn" || saved === "en") setLang(saved);
+    if (typeof document !== "undefined") document.documentElement.dataset.theme = "light";
+    api<{ companyName: string; logoDataUrl: string | null }>("/v1/auth/branding")
+      .then((b) => setBranding(b))
+      .catch(() => {});
   }, []);
 
   const switchLang = (next: Lang) => {
@@ -27,7 +37,11 @@ export default function LoginPage() {
     setBusy(true);
     setErr(null);
     try {
-      await api("/v1/auth/login", { method: "POST", json: { email: f.get("email"), password: f.get("password") } });
+      // Point 28: Password-only login (no 2FA prompt gate)
+      await api("/v1/auth/login", {
+        method: "POST",
+        json: { email: f.get("email"), password: f.get("password"), rememberMe },
+      });
       router.replace("/");
     } catch (ex) {
       setErr((ex as Error).message);
@@ -37,17 +51,35 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="login-wrap">
+    <div className="login-wrap" style={{ position: "relative", padding: "32px 16px 72px" }}>
       <div style={{ position: "fixed", top: 16, right: 16 }}>
         <div className="lang-pill">
           <button type="button" className={lang === "en" ? "active" : ""} onClick={() => switchLang("en")}>EN</button>
           <button type="button" className={lang === "bn" ? "active" : ""} onClick={() => switchLang("bn")}>বাংলা</button>
         </div>
       </div>
+
+      {/* Top Merchant Logo & Business Name */}
       <div className="login-brand">
-        <BrandMark size={64} />
-        <BrandWordmark large />
+        {branding.logoDataUrl ? (
+          <img
+            src={branding.logoDataUrl}
+            alt={branding.companyName}
+            style={{ width: 72, height: 72, objectFit: "contain", borderRadius: 16, background: "rgba(255,255,255,.1)", padding: 6 }}
+          />
+        ) : (
+          <BrandMark size={64} />
+        )}
+        <div style={{ textAlign: "center" }}>
+          <div className="login-brand-title" style={{ fontSize: 23, fontWeight: 800, letterSpacing: "-0.01em" }}>
+            {branding.companyName}
+          </div>
+          <div className="login-brand-sub" style={{ fontSize: 13, fontWeight: 600 }}>
+            ISP Billing & Network Management
+          </div>
+        </div>
       </div>
+
       <form className="login-card" onSubmit={onSubmit}>
         <h2>{t(lang, "loginTitle")}</h2>
         <p style={{ color: "var(--muted)", margin: 0 }}>{t(lang, "loginSubtitle")}</p>
@@ -55,9 +87,46 @@ export default function LoginPage() {
         <input id="email" name="email" type="email" autoComplete="username" required />
         <label htmlFor="password">{t(lang, "passwordInputLabel")}</label>
         <input id="password" name="password" type="password" autoComplete="current-password" required />
+
+        <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12, fontSize: 13.5, fontWeight: 500, cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={rememberMe}
+            onChange={(e) => setRememberMe(e.target.checked)}
+            style={{ width: 16, height: 16, minHeight: 16, margin: 0 }}
+          />
+          <span>{t(lang, "rememberMe")}</span>
+        </label>
+
         {err && <div className="error" style={{ marginTop: 14 }}>{err}</div>}
         <button type="submit" disabled={busy}>{busy ? t(lang, "signingInBtn") : t(lang, "signInBtn")}</button>
       </form>
+
+      {/* Footer: Copyright + Business Name + Privacy Policy */}
+      <footer className="login-footer" style={{ marginTop: 22, textAlign: "center", fontSize: 12.5 }}>
+        <span>© {new Date().getFullYear()} {branding.companyName} · All Rights Reserved · </span>
+        <button
+          type="button"
+          onClick={() => setShowPrivacy(true)}
+          style={{ background: "none", border: 0, color: "var(--green-600)", fontWeight: 700, textDecoration: "underline", padding: 0, minHeight: "auto", fontSize: 12.5 }}
+        >
+          {t(lang, "privacyPolicy")}
+        </button>
+      </footer>
+
+      {showPrivacy && (
+        <div className="modal-backdrop" onClick={() => setShowPrivacy(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginBottom: 8 }}>{t(lang, "privacyPolicy")}</h3>
+            <p style={{ fontSize: 13.5, color: "var(--muted)" }}>
+              {branding.companyName} securely processes subscriber billing, connection logs, and payment audit trails exclusively for authorized ISP staff. Session cookies and access tokens remain encrypted and tenant-isolated.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
+              <button type="button" className="sc-btn primary" onClick={() => setShowPrivacy(false)}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

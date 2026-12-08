@@ -22,23 +22,39 @@ import { permissionsFor, requireAuth, SESSION_COOKIE } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
 const SESSION_DAYS = 7;
+const REMEMBER_SESSION_DAYS = 30;
 // Constant-work dummy so unknown emails cost the same as wrong passwords (no user enumeration).
 const DUMMY_HASH = "scrypt$AAAAAAAAAAAAAAAAAAAAAA==$" + "A".repeat(86) + "==";
 
 export const auth = new Hono<AppEnv>();
+
+auth.get("/branding", async (c) => {
+  const slug = c.req.query("slug") ?? null;
+  const [row] = await c.get("deps").sql<{
+    slug: string;
+    company_name: string;
+    logo_data_url: string | null;
+    support_phone: string | null;
+  }[]>`SELECT * FROM auth_tenant_branding(${slug})`;
+  return c.json({
+    slug: row?.slug ?? null,
+    companyName: row?.company_name ?? "AutoNovaQ ISP Billing",
+    logoDataUrl: row?.logo_data_url ?? null,
+    supportPhone: row?.support_phone ?? null,
+  });
+});
 
 auth.post(
   "/login",
   zValidator("json", z.object({
     email: z.string().email(),
     password: z.string().min(1).max(200),
-    totpCode: z.string().optional(),
-    backupCode: z.string().optional(),
+    rememberMe: z.boolean().optional(),
     rememberDevice: z.boolean().optional(),
   })),
   async (c) => {
-    const { sql, kek, cookieDomain, secureCookies } = c.get("deps");
-    const { email, password, totpCode, backupCode, rememberDevice } = c.req.valid("json");
+    const { sql, cookieDomain, secureCookies } = c.get("deps");
+    const { email, password, rememberMe, rememberDevice } = c.req.valid("json");
     const ip = c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for") ?? "127.0.0.1";
     const ua = c.req.header("user-agent") ?? "unknown";
 
@@ -49,49 +65,10 @@ auth.post(
     await sql`INSERT INTO login_attempts (email, ip, ok) VALUES (${email}, ${ip}::inet, ${Boolean(u) && ok})`;
     if (!u || !ok) throw new HTTPException(401, { message: "invalid email or password" });
 
-    // Check 2FA if enabled
-    const tdToken = getCookie(c, "tdid");
-    await tenantTx(sql, { tenantId: u.tenant_id, userId: u.id }, async (tx) => {
-      const [tfa] = await tx<{ enabled: boolean; totp_secret_enc: Buffer; backup_codes_hash: string[] }[]>`
-        SELECT enabled, totp_secret_enc, backup_codes_hash FROM user_2fa WHERE user_id = ${u.id}`;
-      if (tfa?.enabled) {
-        let trusted = false;
-        if (tdToken) {
-          const [td] = await tx<{ id: string }[]>`
-            SELECT id FROM trusted_devices WHERE user_id = ${u.id} AND token_hash = ${sha256Hex(tdToken)} AND expires_at > now()`;
-          if (td) trusted = true;
-        }
-        if (!trusted) {
-          if (!totpCode && !backupCode) {
-            throw new HTTPException(401, { message: "2fa_required" });
-          }
-          const dek = await tenantDek(tx, u.tenant_id, kek);
-          const secret = decrypt(tfa.totp_secret_enc, dek).toString("utf8");
-          let valid2fa = totpCode ? verifyTotp(secret, totpCode) : false;
-          if (!valid2fa && backupCode) {
-            const h = sha256Hex(backupCode.trim().toUpperCase());
-            if (tfa.backup_codes_hash.includes(h)) {
-              valid2fa = true;
-              const remaining = tfa.backup_codes_hash.filter((x) => x !== h);
-              await tx`UPDATE user_2fa SET backup_codes_hash = ${remaining} WHERE user_id = ${u.id}`;
-            }
-          }
-          if (!valid2fa) throw new HTTPException(401, { message: "invalid 2fa code" });
-
-          if (rememberDevice) {
-            const { token: tdRaw, hash: tdHash } = newSessionToken();
-            const tdExp = new Date(Date.now() + 30 * 86_400_000);
-            await tx`
-              INSERT INTO trusted_devices (tenant_id, user_id, token_hash, device_label, expires_at)
-              VALUES (${u.tenant_id}, ${u.id}, ${tdHash}, ${ua.slice(0, 80)}, ${tdExp})`;
-            setCookie(c, "tdid", tdRaw, { httpOnly: true, secure: secureCookies, sameSite: "Lax", path: "/", expires: tdExp });
-          }
-        }
-      }
-    });
-
+    // Point 28: Password-only login (no 2FA prompt gate)
     const { token, hash } = newSessionToken();
-    const expires = new Date(Date.now() + SESSION_DAYS * 86_400_000);
+    const ttlDays = rememberMe || rememberDevice ? REMEMBER_SESSION_DAYS : SESSION_DAYS;
+    const expires = new Date(Date.now() + ttlDays * 86_400_000);
     await tenantTx(sql, { tenantId: u.tenant_id, userId: u.id }, (tx) =>
       tx`INSERT INTO sessions (tenant_id, user_id, token_hash, expires_at, ip_address, user_agent)
          VALUES (${u.tenant_id}, ${u.id}, ${hash}, ${expires}, ${ip}, ${ua.slice(0, 120)})`);
@@ -113,17 +90,44 @@ auth.post(
 
 auth.get("/me", requireAuth, async (c) => {
   const u = c.get("user");
-  const [prefs] = await tenantTx(c.get("deps").sql, u, (tx) => tx<{ lang: string; theme: string; max_discount_paisa: string }[]>`
-    SELECT lang, theme, max_discount_paisa FROM users WHERE id = ${u.userId}`);
+  const [prefs] = await tenantTx(c.get("deps").sql, u, (tx) => tx<{
+    lang: string;
+    theme: string;
+    max_discount_paisa: string;
+    max_extend_days: number;
+    home_branch_id: string | null;
+    managed_branch_id: string | null;
+    specific_clients_only: boolean;
+    partial_due_cap_paisa: string;
+    max_branches: number | null;
+    client_limit: number;
+  }[]>`
+    SELECT u.lang, u.theme, u.max_discount_paisa, u.max_extend_days,
+           u.home_branch_id, u.managed_branch_id, u.specific_clients_only,
+           t.partial_due_cap_paisa, t.max_branches,
+           COALESCE(mp.client_limit, 500) AS client_limit
+    FROM users u
+    JOIN tenants t ON t.id = u.tenant_id
+    LEFT JOIN merchant_profiles mp ON mp.tenant_id = u.tenant_id
+    WHERE u.id = ${u.userId}`);
   return c.json({
     id: u.userId,
     tenantId: u.tenantId,
-    ...(isResellerRole(u.role) ? {} : { branchId: u.branchId }),
+    ...(isResellerRole(u.role) ? {} : {
+      branchId: u.branchId,
+      homeBranchId: prefs?.home_branch_id ?? u.branchId,
+      managedBranchId: prefs?.managed_branch_id ?? null,
+    }),
     name: u.name,
     role: u.role,
     lang: prefs?.lang ?? "bn",
     theme: prefs?.theme ?? "dark",
     maxDiscountPaisa: Number(prefs?.max_discount_paisa ?? 0),
+    maxExtendDays: Math.min(3, Number(prefs?.max_extend_days ?? 3)),
+    specificClientsOnly: Boolean(prefs?.specific_clients_only),
+    partialDueCapPaisa: Number(prefs?.partial_due_cap_paisa ?? 20000),
+    clientLimit: Number(prefs?.client_limit ?? 500),
+    maxBranches: prefs?.max_branches ?? null,
     permissions: [...u.permissions],
   });
 });

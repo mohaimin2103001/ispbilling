@@ -642,3 +642,199 @@ export async function applyClientAdvance(
     duePaisa: Number(cl.due_paisa),
   };
 }
+
+export interface RechargeClientInput {
+  tenantId: string;
+  clientId: string;
+  collectorId: string;
+  billingMonth: string;
+  paymentMethodUi: "cash" | "bkash_personal" | "nagad_personal" | "gateway" | "pay_system";
+  paidAmountPaisa: number;
+  advanceExtraPaisa?: number;
+  payDuePaisa?: number;
+  couponCode?: string | null;
+  manualDiscountPaisa?: number;
+  trxId?: string | null;
+  receivingNumber?: string | null;
+  paymentDate: DateStr;
+  idempotencyKey: string;
+  isTest?: boolean;
+}
+
+export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
+  const [dup] = await tx<{ response: unknown }[]>`
+    SELECT response FROM idempotency_keys
+    WHERE tenant_id = ${p.tenantId} AND key = ${p.idempotencyKey}`;
+  if (dup) return dup.response;
+
+  const [cl] = await tx<{
+    id: string;
+    bill_day: number;
+    status: string;
+    client_type: string;
+    is_blocked: boolean;
+    due_paisa: string;
+    advance_paisa: string;
+    discount_paisa: string;
+    expires_on: DateStr | null;
+    price_paisa: string;
+  }[]>`
+    SELECT c.id, c.bill_day, c.status, c.client_type, c.is_blocked,
+           c.due_paisa, c.advance_paisa, c.discount_paisa,
+           to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on,
+           pk.price_paisa
+    FROM clients c JOIN packages pk ON pk.id = c.package_id
+    WHERE c.id = ${p.clientId} AND c.tenant_id = ${p.tenantId} AND c.deleted_at IS NULL
+    FOR UPDATE OF c`;
+  if (!cl) throw new Error("client not found");
+
+  const [tConf] = await tx<{ partial_due_cap_paisa: string }[]>`
+    SELECT partial_due_cap_paisa FROM tenants WHERE id = ${p.tenantId}`;
+  const partialDueCap = Number(tConf?.partial_due_cap_paisa ?? 20000);
+
+  const monthlyBill = Math.max(0, Number(cl.price_paisa) - Number(cl.discount_paisa));
+  const couponAllowed = p.paymentMethodUi === "bkash_personal" || p.paymentMethodUi === "nagad_personal";
+
+  let couponDiscount = 0;
+  let appliedCoupon: string | null = null;
+  if (p.couponCode && p.couponCode.trim()) {
+    if (!couponAllowed) {
+      throw new Error("Coupon discount is only available for bKash/Nagad payments");
+    }
+    const [cpn] = await tx<{ code: string; discount_paisa: string; min_bill_paisa: string }[]>`
+      SELECT code::text, discount_paisa, min_bill_paisa
+      FROM coupons
+      WHERE tenant_id = ${p.tenantId} AND code = ${p.couponCode.trim()} AND active = true
+        AND (expires_at IS NULL OR expires_at >= (now() AT TIME ZONE 'Asia/Dhaka')::date)
+      LIMIT 1`;
+    if (!cpn) throw new Error("Invalid or expired coupon code");
+    if (monthlyBill < Number(cpn.min_bill_paisa)) throw new Error("Bill does not meet coupon minimum");
+    couponDiscount = Math.min(monthlyBill, Number(cpn.discount_paisa));
+    appliedCoupon = cpn.code;
+  }
+
+  // Point 20: Coupon sets the Discount line (no double deduction)
+  const discountPaisa = couponDiscount > 0 ? couponDiscount : Math.min(monthlyBill, p.manualDiscountPaisa ?? 0);
+  const payablePaisa = Math.max(0, monthlyBill - discountPaisa);
+
+  const partialDueAdded = Math.max(0, payablePaisa - p.paidAmountPaisa);
+  if (partialDueAdded > partialDueCap) {
+    throw new Error(`Partial due (৳${Math.round(partialDueAdded / 100)}) exceeds tenant cap (৳${Math.round(partialDueCap / 100)})`);
+  }
+
+  const payDuePaisa = Math.max(0, Math.min(Number(cl.due_paisa), p.payDuePaisa ?? 0));
+  const advanceInput = Math.max(0, p.advanceExtraPaisa ?? 0);
+  const totalAdvPool = Number(cl.advance_paisa) + advanceInput;
+  const advanceMonths = monthlyBill > 0 ? Math.floor(totalAdvPool / monthlyBill) : 0;
+  const finalAdvance = monthlyBill > 0 ? totalAdvPool % monthlyBill : totalAdvPool;
+  const totalMonthsExtended = 1 + advanceMonths;
+  const newExpiresOn = computeFixedDateRenewal(cl.bill_day, p.paymentDate, cl.expires_on, totalMonthsExtended);
+  const newDue = Math.max(0, Number(cl.due_paisa) - payDuePaisa) + partialDueAdded;
+
+  const reactivated = cl.status === "expired" && !cl.is_blocked;
+  const newStatus = reactivated ? "active" : cl.status === "due" && newDue === 0 ? "active" : cl.status;
+
+  const dbMethod: PaymentMethodV2 =
+    p.paymentMethodUi === "bkash_personal"
+      ? "bkash"
+      : p.paymentMethodUi === "nagad_personal"
+        ? "nagad"
+        : p.paymentMethodUi === "gateway"
+          ? "gateway"
+          : p.paymentMethodUi === "pay_system"
+            ? "bkash"
+            : "cash";
+  const dbChannel =
+    p.paymentMethodUi === "gateway"
+      ? "gateway"
+      : p.paymentMethodUi === "pay_system"
+        ? "pay_system"
+        : "manual";
+
+  const [u] = await tx<{ name: string; role: string }[]>`SELECT name, role FROM users WHERE id = ${p.collectorId}`;
+  const recvName = u?.name ?? null;
+  const recvRole = u?.role ?? null;
+  const recvPanel = u && (u.role === "reseller" || u.role === "sub_reseller" || u.role === "retailer") ? "reseller" : "merchant";
+
+  const totalCashCollected = p.paidAmountPaisa + advanceInput + payDuePaisa;
+
+  const [pay] = await tx<{ id: string }[]>`
+    INSERT INTO payments (
+      tenant_id, client_id, amount_paisa, method, channel, receiving_number, trx_id,
+      collector_id, received_by_name, received_by_role, received_by_panel, discount_paisa,
+      coupon_code, billing_month, is_test, received_at
+    )
+    VALUES (
+      ${p.tenantId}, ${p.clientId}, ${totalCashCollected}, ${dbMethod}, ${dbChannel},
+      ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId},
+      ${recvName}, ${recvRole}, ${recvPanel}, ${discountPaisa},
+      ${appliedCoupon}, ${p.billingMonth}, ${p.isTest ?? false}, now()
+    )
+    RETURNING id`;
+
+  await tx`
+    UPDATE clients
+    SET due_paisa = ${newDue},
+        advance_paisa = ${finalAdvance},
+        expires_on = ${newExpiresOn},
+        status = ${newStatus},
+        version = version + 1
+    WHERE id = ${p.clientId}`;
+
+  if (discountPaisa > 0) {
+    await tx`
+      INSERT INTO client_discounts (tenant_id, client_id, discount_type, amount_paisa, given_by, reason)
+      VALUES (${p.tenantId}, ${p.clientId}, 'this_month', ${discountPaisa}, ${p.collectorId}, ${appliedCoupon ? `coupon:${appliedCoupon}` : 'recharge_discount'})`;
+  }
+
+  if (reactivated) {
+    await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId, reason: "recharge_reactivated" });
+    await enqueue(tx, p.tenantId, "notify.sms", { template: "payment_received", clientId: p.clientId, paymentId: pay!.id });
+  }
+
+  await appendActivity(tx, p.tenantId, {
+    actorId: p.collectorId,
+    action: "payment.recharged",
+    entity: "client",
+    entityId: p.clientId,
+    diff: {
+      paymentId: pay!.id,
+      billingMonth: p.billingMonth,
+      payablePaisa,
+      paidAmountPaisa: p.paidAmountPaisa,
+      discountPaisa,
+      couponCode: appliedCoupon,
+      partialDueAdded,
+      payDuePaisa,
+      advanceInput,
+      monthsExtended: totalMonthsExtended,
+      newDuePaisa: newDue,
+      finalAdvancePaisa: finalAdvance,
+      newExpiresOn,
+    },
+  });
+
+  const result = {
+    paymentId: pay!.id,
+    billingMonth: p.billingMonth,
+    monthlyBillPaisa: monthlyBill,
+    discountPaisa,
+    couponCode: appliedCoupon,
+    payablePaisa,
+    totalCollectedPaisa: totalCashCollected,
+    partialDueAddedPaisa: partialDueAdded,
+    newDuePaisa: newDue,
+    advanceMonthsAdded: advanceMonths,
+    finalAdvancePaisa: finalAdvance,
+    monthsExtended: totalMonthsExtended,
+    newExpiresOn,
+    reactivated,
+  };
+
+  await tx`
+    INSERT INTO idempotency_keys (tenant_id, key, response)
+    VALUES (${p.tenantId}, ${p.idempotencyKey}, ${tx.json(result as unknown as never)})
+    ON CONFLICT DO NOTHING`;
+
+  return result;
+}

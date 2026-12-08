@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ClientStatusDot } from "../../../components/ClientStatusDot";
 import { DateInput } from "../../../components/DateInput";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
@@ -278,7 +279,10 @@ export default function ClientProfilePage() {
           {/* Completeness & Status Header */}
           <div className="banner" style={{ marginBottom: 16 }}>
             <div>
-              <strong>{data.client.name} ({data.client.code})</strong> · PPPoE: <code>{data.client.pppoeUsername}</code> · {t(lang, "phone")}: {data.client.phone}
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <ClientStatusDot online={Boolean(data.client.isOnline)} lang={lang} />
+                <strong>{data.client.name} ({data.client.code})</strong>
+              </span> · PPPoE: <code>{data.client.pppoeUsername}</code> · {t(lang, "phone")}: {data.client.phone}
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
                 {t(lang, "completenessLabel")}: {formatNum(data.completeness.completenessPercent, lang)}%
                 {data.completeness.missingFields.length > 0 && ` · ${t(lang, "missingLabel")}: ${data.completeness.missingFields.join(", ")}`}
@@ -851,7 +855,7 @@ export default function ClientProfilePage() {
               await quickPost("/v1/merchant/billing/extend-expire", t(lang, "extendExpireBtn"), { clientId, days: Number(extendDays) });
               setActiveModal(null);
             }}>
-              <label>{t(lang, "daysLabel")}<input type="number" min={1} max={10} required value={extendDays} onChange={(e) => setExtendDays(e.target.value)} /></label>
+              <label>{t(lang, "daysLabel")}<input type="number" min={1} max={3} required value={extendDays} onChange={(e) => setExtendDays(e.target.value)} /></label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "confirmActionBtn")}</button>

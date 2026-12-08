@@ -44,6 +44,59 @@ platformOps.get("/accounts/cash-balances", requirePermission("accounts.view"), a
 });
 
 platformOps.post(
+  "/accounts/cash-balances/:employeeId/notify",
+  requirePermission("accounts.manage"),
+  zValidator("json", z.object({ message: z.string().trim().max(300).optional() })),
+  async (c) => {
+    const user = c.get("user");
+    const employeeId = c.req.param("employeeId");
+    const b = c.req.valid("json");
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [bal] = await tx<{ name: string; given: string; collected: string; expense: string; deposited: string }[]>`
+        SELECT u.name,
+               COALESCE(SUM(l.amount_paisa) FILTER (WHERE l.kind = 'give_cash'), 0)::bigint AS given,
+               COALESCE(SUM(l.amount_paisa) FILTER (WHERE l.kind = 'collection'), 0)::bigint +
+                 COALESCE((SELECT SUM(p.amount_paisa) FROM payments p WHERE p.collector_id = u.id AND p.is_reversed = false), 0)::bigint AS collected,
+               COALESCE(SUM(l.amount_paisa) FILTER (WHERE l.kind = 'expense'), 0)::bigint +
+                 COALESCE((SELECT SUM(e.amount_paisa) FROM expenses e WHERE e.created_by = u.id), 0)::bigint AS expense,
+               COALESCE(SUM(l.amount_paisa) FILTER (WHERE l.kind = 'deposit'), 0)::bigint AS deposited
+        FROM users u
+        LEFT JOIN employee_cash_ledger l ON l.employee_id = u.id
+        WHERE u.id = ${employeeId} AND u.active = true
+        GROUP BY u.id, u.name`;
+      if (!bal) throw new HTTPException(404, { message: "employee not found" });
+      const inHandPaisa = Number(bal.given) + Number(bal.collected) - Number(bal.expense) - Number(bal.deposited);
+      if (inHandPaisa <= 0) throw new HTTPException(400, { message: "Cash in hand is ৳0 — nothing to notify" });
+
+      const msg = b.message?.trim() || `Deposit reminder: Please deposit ৳${Math.round(inHandPaisa / 100)} Cash in Hand.`;
+      const [notif] = await tx<{ id: string }[]>`
+        INSERT INTO employee_notifications (tenant_id, employee_id, actor_id, kind, amount_paisa, message)
+        VALUES (${user.tenantId}, ${employeeId}, ${user.userId}, 'deposit_reminder', ${inHandPaisa}, ${msg})
+        RETURNING id`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "employee.deposit_notified",
+        entity: "user",
+        entityId: employeeId,
+        diff: { inHandPaisa, message: msg },
+      });
+      return { id: notif!.id, inHandPaisa, message: msg };
+    });
+    return c.json(out, 201);
+  },
+);
+
+platformOps.get("/accounts/notifications", async (c) => {
+  const user = c.get("user");
+  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+    SELECT id, kind, amount_paisa AS "amountPaisa", message, read_at AS "readAt", created_at AS "createdAt"
+    FROM employee_notifications
+    WHERE employee_id = ${user.userId}
+    ORDER BY created_at DESC LIMIT 50`);
+  return c.json({ items });
+});
+
+platformOps.post(
   "/accounts/give-cash",
   requirePermission("accounts.manage"),
   zValidator("json", z.object({ employeeId: z.string().uuid(), amountTaka: z.number().positive(), note: z.string().max(200).optional() })),
@@ -169,11 +222,15 @@ platformOps.post(
 platformOps.post(
   "/payments/transfers/:id/edit-reference",
   requirePermission("payment.reference_edit"),
-  zValidator("json", z.object({ reference: z.string().trim().min(1).max(120) })),
+  zValidator("json", z.object({
+    reference: z.string().trim().min(1).max(120),
+    reason: z.string().trim().min(2).max(300).optional(),
+  })),
   async (c) => {
     const user = c.get("user");
     const transferId = c.req.param("id");
-    const { reference } = c.req.valid("json");
+    const { reference, reason } = c.req.valid("json");
+    const auditReason = reason ?? "Reference edited";
 
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const [tr] = await tx<{
@@ -196,7 +253,7 @@ platformOps.post(
         action: "payment.reference_edited",
         entity: "incoming_transfer",
         entityId: transferId,
-        diff: { trxId: tr.trx_id, oldReference: oldRef, newReference: reference },
+        diff: { trxId: tr.trx_id, oldReference: oldRef, newReference: reference, reason: auditReason },
       });
 
       const clients = await tx<{
@@ -236,8 +293,8 @@ platformOps.post(
         return { status: "unmatched" as const, reason: m.reason };
       }
 
-      // Already applied to a client: if matched to a different client, run full Payment Replace
-      if (m.kind === "matched" && tr.payment_id && tr.client_id && m.clientId !== tr.client_id) {
+      // Already applied to a client: if matched to a different client OR no longer matched -> reverse & re-route
+      if (tr.payment_id && tr.client_id && (m.kind !== "matched" || m.clientId !== tr.client_id)) {
         const [pay] = await tx<{
           id: string; client_id: string; amount_paisa: string; method: string; is_reversed: boolean; pay_month: string;
         }[]>`
@@ -248,37 +305,140 @@ platformOps.post(
           if (pay.pay_month !== dhakaToday().slice(0, 7)) {
             throw new HTTPException(400, { message: "Payments of a closed month cannot be replaced." });
           }
-          await tx`UPDATE payments SET is_reversed = true, replace_reason = ${`reference_edit:${oldRef ?? ""}->${reference}`} WHERE id = ${pay.id}`;
+          await tx`UPDATE payments SET is_reversed = true, replace_reason = ${`${auditReason} (${oldRef ?? ""}->${reference})`} WHERE id = ${pay.id}`;
           await tx`UPDATE clients SET due_paisa = due_paisa + ${pay.amount_paisa}, version = version + 1 WHERE id = ${pay.client_id}`;
-          const settled = await collectPaymentV2(tx, {
-            tenantId: user.tenantId,
-            clientId: m.clientId,
-            amountPaisa: Number(pay.amount_paisa),
-            method: pay.method as PaymentMethodV2,
-            channel: "pay_system",
-            collectorId: user.userId,
-            paymentDate: dhakaToday(),
-            idempotencyKey: `refreplace:${pay.id}:${m.clientId}`,
-          });
-          await tx`UPDATE payments SET replaced_from_payment_id = ${pay.id} WHERE id = ${settled.paymentId}`;
-          await tx`
-            UPDATE incoming_transfers
-            SET client_id = ${m.clientId}, payment_id = ${settled.paymentId}, matched_by = ${m.by}
-            WHERE id = ${transferId}`;
-          await appendActivity(tx, user.tenantId, {
-            actorId: user.userId,
-            action: "payment.replaced",
-            entity: "payment",
-            entityId: pay.id,
-            diff: { fromClientId: pay.client_id, toClientId: m.clientId, reason: `reference_edit:${reference}` },
-          });
-          return { status: "replaced" as const, fromClientId: pay.client_id, toClientId: m.clientId, paymentId: settled.paymentId };
+
+          if (m.kind === "matched") {
+            const settled = await collectPaymentV2(tx, {
+              tenantId: user.tenantId,
+              clientId: m.clientId,
+              amountPaisa: Number(pay.amount_paisa),
+              method: pay.method as PaymentMethodV2,
+              channel: "pay_system",
+              collectorId: user.userId,
+              paymentDate: dhakaToday(),
+              idempotencyKey: `refreplace:${pay.id}:${m.clientId}:${reference}`,
+            });
+            await tx`UPDATE payments SET replaced_from_payment_id = ${pay.id}, reference = ${reference} WHERE id = ${settled.paymentId}`;
+            await tx`
+              UPDATE incoming_transfers
+              SET client_id = ${m.clientId}, payment_id = ${settled.paymentId}, matched_by = ${m.by}
+              WHERE id = ${transferId}`;
+            await appendActivity(tx, user.tenantId, {
+              actorId: user.userId,
+              action: "payment.replaced",
+              entity: "payment",
+              entityId: pay.id,
+              diff: { fromClientId: pay.client_id, toClientId: m.clientId, reason: auditReason, reference },
+            });
+            return { status: "replaced" as const, fromClientId: pay.client_id, toClientId: m.clientId, paymentId: settled.paymentId };
+          } else {
+            // Did not match any client -> move to Unmatched Payments (Point 8)
+            await tx`
+              UPDATE incoming_transfers
+              SET status = 'unmatched', client_id = NULL, payment_id = NULL, matched_by = NULL
+              WHERE id = ${transferId}`;
+            return { status: "unmatched" as const, movedFromClientId: pay.client_id };
+          }
         }
       }
 
       return { status: tr.status, clientId: tr.client_id };
     });
 
+    return c.json(out);
+  },
+);
+
+platformOps.post(
+  "/payments/:id/edit-reference",
+  requirePermission("payment.reference_edit"),
+  zValidator("json", z.object({
+    reference: z.string().trim().min(1).max(120),
+    reason: z.string().trim().min(2).max(300),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const paymentId = c.req.param("id");
+    const { reference, reason } = c.req.valid("json");
+
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [pay] = await tx<{
+        id: string; client_id: string; amount_paisa: string; method: string; channel: string;
+        trx_id: string | null; reference: string | null; is_reversed: boolean; pay_month: string;
+      }[]>`
+        SELECT id, client_id, amount_paisa, method, channel, trx_id, reference, is_reversed,
+               to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') AS pay_month
+        FROM payments WHERE id = ${paymentId} FOR UPDATE`;
+      if (!pay || pay.is_reversed) throw new HTTPException(404, { message: "payment not found" });
+      if (!["gateway", "pay_system", "webhook"].includes(pay.channel)) {
+        throw new HTTPException(400, { message: "Reference Edit is only allowed for Gateway / Pay System payments" });
+      }
+      if (pay.pay_month !== dhakaToday().slice(0, 7)) {
+        throw new HTTPException(400, { message: "Payments of a closed month cannot be edited." });
+      }
+
+      const oldRef = pay.reference;
+      await tx`UPDATE payments SET reference = ${reference} WHERE id = ${paymentId}`;
+      let [tr] = await tx<{ id: string }[]>`SELECT id FROM incoming_transfers WHERE payment_id = ${paymentId}`;
+      if (!tr) {
+        const [ins] = await tx<{ id: string }[]>`
+          INSERT INTO incoming_transfers (tenant_id, provider, trx_id, amount_paisa, reference, status, client_id, payment_id, matched_by)
+          VALUES (${user.tenantId}, ${pay.method}, ${pay.trx_id ?? `PAY-${paymentId.slice(0, 8)}`}, ${pay.amount_paisa}, ${reference}, 'matched', ${pay.client_id}, ${paymentId}, 'manual')
+          RETURNING id`;
+        tr = ins!;
+      } else {
+        await tx`UPDATE incoming_transfers SET reference = ${reference} WHERE id = ${tr.id}`;
+      }
+
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "payment.reference_edited",
+        entity: "payment",
+        entityId: paymentId,
+        diff: { oldReference: oldRef, newReference: reference, reason },
+      });
+
+      const clients = await tx<{ id: string; pppoe_username: string; phone: string; due_paisa: string; price_paisa: string }[]>`
+        SELECT c.id, c.pppoe_username, c.phone, c.due_paisa, p.price_paisa
+        FROM clients c JOIN packages p ON p.id = c.package_id
+        WHERE c.deleted_at IS NULL`;
+      const m = matchTransfer(
+        { reference, senderMsisdn: null, amountPaisa: Number(pay.amount_paisa) },
+        clients.map((cl) => ({
+          clientId: cl.id,
+          pppoeUsername: cl.pppoe_username,
+          phone: cl.phone,
+          duePaisa: Number(cl.due_paisa) > 0 ? Number(cl.due_paisa) : Number(cl.price_paisa),
+        })),
+      );
+
+      if (m.kind === "matched" && m.clientId === pay.client_id) {
+        return { status: "matched" as const, clientId: pay.client_id, paymentId };
+      }
+
+      await tx`UPDATE payments SET is_reversed = true, replace_reason = ${`${reason} (ref:${oldRef ?? ""}->${reference})`} WHERE id = ${paymentId}`;
+      await tx`UPDATE clients SET due_paisa = due_paisa + ${pay.amount_paisa}, version = version + 1 WHERE id = ${pay.client_id}`;
+
+      if (m.kind === "matched") {
+        const settled = await collectPaymentV2(tx, {
+          tenantId: user.tenantId,
+          clientId: m.clientId,
+          amountPaisa: Number(pay.amount_paisa),
+          method: pay.method as PaymentMethodV2,
+          channel: pay.channel === "gateway" ? "gateway" : "pay_system",
+          collectorId: user.userId,
+          paymentDate: dhakaToday(),
+          idempotencyKey: `payref:${paymentId}:${m.clientId}:${reference}`,
+        });
+        await tx`UPDATE payments SET replaced_from_payment_id = ${paymentId}, reference = ${reference} WHERE id = ${settled.paymentId}`;
+        await tx`UPDATE incoming_transfers SET status = 'matched', client_id = ${m.clientId}, payment_id = ${settled.paymentId}, matched_by = ${m.by} WHERE id = ${tr.id}`;
+        return { status: "replaced" as const, fromClientId: pay.client_id, toClientId: m.clientId, paymentId: settled.paymentId };
+      }
+
+      await tx`UPDATE incoming_transfers SET status = 'unmatched', client_id = NULL, payment_id = NULL, matched_by = NULL WHERE id = ${tr.id}`;
+      return { status: "unmatched" as const, movedFromClientId: pay.client_id };
+    });
     return c.json(out);
   },
 );
@@ -590,9 +750,30 @@ platformOps.get("/customer-app/settings", requirePermission("settings.view"), as
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
     await tx`INSERT INTO portal_feature_settings (tenant_id) VALUES (${user.tenantId}) ON CONFLICT DO NOTHING`;
     const [settings] = await tx`SELECT * FROM portal_feature_settings WHERE tenant_id = ${user.tenantId}`;
-    const offers = await tx`SELECT id, title, description, active FROM portal_offers ORDER BY created_at DESC`;
+    const offers = await tx`
+      SELECT po.id, po.title, po.description, po.price_paisa AS "pricePaisa", po.image_url AS "imageUrl",
+             po.package_id AS "packageId", pk.name AS "packageName", po.active
+      FROM portal_offers po
+      LEFT JOIN packages pk ON pk.id = po.package_id
+      ORDER BY po.created_at DESC`;
     const bulletins = await tx`SELECT id, title, body, active FROM portal_bulletins ORDER BY created_at DESC`;
-    return { settings, offers, bulletins };
+    const packageRequests = await tx`
+      SELECT pcr.id, pcr.client_id AS "clientId", cl.name AS "clientName", cl.pppoe_username AS "pppoeUsername",
+             cl.is_online AS "clientOnline", pcr.from_package_id AS "fromPackageId", fp.name AS "fromPackageName",
+             pcr.to_package_id AS "toPackageId", tp.name AS "toPackageName", tp.price_paisa AS "toPackagePricePaisa",
+             pcr.status, pcr.reviewed_by AS "reviewedBy", u.name AS "reviewedByName", pcr.created_at AS "createdAt"
+      FROM package_change_requests pcr
+      JOIN clients cl ON cl.id = pcr.client_id
+      JOIN packages fp ON fp.id = pcr.from_package_id
+      JOIN packages tp ON tp.id = pcr.to_package_id
+      LEFT JOIN users u ON u.id = pcr.reviewed_by
+      ORDER BY CASE pcr.status WHEN 'pending' THEN 0 ELSE 1 END, pcr.created_at DESC LIMIT 100`;
+    return {
+      settings,
+      offers: offers.map((o: any) => ({ ...o, pricePaisa: o.pricePaisa != null ? Number(o.pricePaisa) : null })),
+      bulletins,
+      packageRequests: packageRequests.map((r: any) => ({ ...r, toPackagePricePaisa: Number(r.toPackagePricePaisa) })),
+    };
   });
   return c.json(data);
 });
@@ -636,13 +817,87 @@ platformOps.patch(
 platformOps.post(
   "/customer-app/offers",
   requirePermission("settings.manage"),
-  zValidator("json", z.object({ title: z.string().min(1).max(120), description: z.string().min(1).max(500) })),
+  zValidator("json", z.object({
+    title: z.string().min(1).max(120),
+    description: z.string().min(1).max(500),
+    priceTaka: z.number().nonnegative().nullable().optional(),
+    imageUrl: z.string().max(500_000).nullable().optional(),
+    packageId: z.string().uuid().nullable().optional(),
+  })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
     const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-      INSERT INTO portal_offers (tenant_id, title, description) VALUES (${user.tenantId}, ${b.title}, ${b.description}) RETURNING id`);
+      INSERT INTO portal_offers (tenant_id, title, description, price_paisa, image_url, package_id)
+      VALUES (${user.tenantId}, ${b.title}, ${b.description}, ${b.priceTaka != null ? takaToPaisa(b.priceTaka) : null}, ${b.imageUrl ?? null}, ${b.packageId ?? null})
+      RETURNING id`);
     return c.json(row, 201);
+  },
+);
+
+platformOps.delete("/customer-app/offers/:id", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, (tx) => tx`DELETE FROM portal_offers WHERE id = ${id}`);
+  return c.json({ ok: true });
+});
+
+platformOps.post(
+  "/customer-app/package-requests",
+  requirePermission("clients.view"),
+  zValidator("json", z.object({ clientId: z.string().uuid(), toPackageId: z.string().uuid() })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cl] = await tx<{ package_id: string }[]>`SELECT package_id FROM clients WHERE id = ${b.clientId} AND deleted_at IS NULL`;
+      if (!cl) throw new HTTPException(404, { message: "client not found" });
+      if (cl.package_id === b.toPackageId) throw new HTTPException(400, { message: "Client is already on that package" });
+      const res = await tx`
+        INSERT INTO package_change_requests (tenant_id, client_id, from_package_id, to_package_id, status)
+        VALUES (${user.tenantId}, ${b.clientId}, ${cl.package_id}, ${b.toPackageId}, 'pending')
+        RETURNING id`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "portal.package_change_requested",
+        entity: "package_change_request",
+        entityId: res[0]!.id,
+        diff: { clientId: b.clientId, fromPackageId: cl.package_id, toPackageId: b.toPackageId },
+      });
+      return res;
+    });
+    return c.json(row, 201);
+  },
+);
+
+platformOps.post(
+  "/customer-app/package-requests/:id/resolve",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({ decision: z.enum(["approved", "rejected"]) })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const { decision } = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [reqRow] = await tx<{ id: string; client_id: string; from_package_id: string; to_package_id: string; status: string }[]>`
+        SELECT id, client_id, from_package_id, to_package_id, status
+        FROM package_change_requests WHERE id = ${id} FOR UPDATE`;
+      if (!reqRow || reqRow.status !== "pending") throw new HTTPException(404, { message: "Pending package change request not found" });
+
+      await tx`UPDATE package_change_requests SET status = ${decision}, reviewed_by = ${user.userId} WHERE id = ${id}`;
+      if (decision === "approved") {
+        await tx`UPDATE clients SET package_id = ${reqRow.to_package_id}, version = version + 1 WHERE id = ${reqRow.client_id}`;
+        await enqueue(tx, user.tenantId, "net.enable", { clientId: reqRow.client_id, reason: "portal_package_change_approved" });
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: `portal.package_change_${decision}`,
+        entity: "package_change_request",
+        entityId: id,
+        diff: { clientId: reqRow.client_id, fromPackageId: reqRow.from_package_id, toPackageId: reqRow.to_package_id },
+      });
+    });
+    return c.json({ ok: true, decision });
   },
 );
 

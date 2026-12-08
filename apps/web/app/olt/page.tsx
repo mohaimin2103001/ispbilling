@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatNum, formatStatusLabel, toBanglaDigits } from "../../lib/format";
@@ -585,7 +586,8 @@ export default function OltPage() {
                         </td>
                         <td>
                           {u.clientId && u.pppoeUsername ? (
-                            <Link href={`/clients/profile/?id=${u.clientId}`} style={{ fontWeight: 700, color: "var(--green-600)" }}>
+                            <Link href={`/clients/profile/?id=${u.clientId}`} style={{ fontWeight: 700, color: "var(--green-600)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              <ClientStatusDot online={u.runState === "online"} lang={lang} />
                               {u.pppoeUsername}
                             </Link>
                           ) : (

@@ -16,6 +16,7 @@ import { online } from "./routes/online.js";
 import { activity, trash } from "./routes/ops.js";
 import { employees } from "./routes/employees.js";
 import { accounts, inventory, sms } from "./routes/ops2.js";
+import { bankAccounts } from "./routes/bank-accounts.js";
 import { alerts } from "./routes/alerts.js";
 import { packages } from "./routes/packages.js";
 import { payments } from "./routes/payments.js";
@@ -62,6 +63,7 @@ export function createApp(deps: Deps) {
   merchant.route("/employees", employees);
   merchant.route("/inventory", inventory);
   merchant.route("/accounts", accounts);
+  merchant.route("/accounts", bankAccounts);
   merchant.route("/sms", sms);
   merchant.route("/", profileSettings);
   merchant.route("/reports", reports);

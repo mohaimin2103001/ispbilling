@@ -12,20 +12,60 @@ export const resellers = new Hono<AppEnv>();
 
 resellers.get("/", requirePermission("resellers.view"), async (c) => {
   const user = c.get("user");
+  const isReseller = ["reseller", "sub_reseller", "retailer"].includes(user.role);
   const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-    SELECT u.id, u.name, u.email, u.role, u.parent_user_id AS "parentUserId",
+    SELECT u.id, u.name, u.email::text AS email, u.role, u.parent_user_id AS "parentUserId",
            u.billing_model AS "billingModel", u.commission_percent::float AS "commissionPercent",
            u.max_extend_days AS "maxExtendDays", u.max_discount_paisa AS "maxDiscountPaisa",
            u.free_line_limit AS "freeLineLimit", u.panel_status AS "panelStatus", u.active,
+           rp.phone, rp.address, rp.nid_number AS "nidNumber",
+           COALESCE(rp.doc_nid, false) AS "docNid",
+           COALESCE(rp.doc_trade_license, false) AS "docTradeLicense",
+           COALESCE(rp.doc_photo, false) AS "docPhoto",
+           COALESCE(rp.perm_edit, true) AS "permEdit",
+           COALESCE(rp.perm_profile, true) AS "permProfile",
+           COALESCE(rp.perm_billing_reports, true) AS "permBillingReports",
+           COALESCE(rp.perm_clients, true) AS "permClients",
+           COALESCE(rp.perm_client_transfer, false) AS "permClientTransfer",
+           COALESCE(rp.perm_login_as, true) AS "permLoginAs",
+           COALESCE(rp.perm_can_add_olt, true) AS "permCanAddOlt",
+           COALESCE(rp.use_own_gateway, false) AS "useOwnGateway",
+           COALESCE(rp.has_own_mikrotik, false) AS "hasOwnMikrotik",
+           COALESCE(rp.perm_mikrotik_add, false) AS "permMikrotikAdd",
+           rp.allowed_router_id AS "allowedRouterId",
+           COALESCE(rp.allowed_package_ids, '{}') AS "allowedPackageIds",
+           COALESCE(rp.allowed_olt_ids, '{}') AS "allowedOltIds",
            (SELECT COUNT(*)::int FROM clients cl WHERE cl.reseller_id = u.id AND cl.deleted_at IS NULL) AS "clientCount",
            COALESCE((SELECT SUM(CASE WHEN kind = 'invoice' THEN amount_paisa WHEN kind = 'payment' THEN -amount_paisa ELSE amount_paisa END)
                      FROM reseller_ledger rl WHERE rl.reseller_id = u.id), 0) AS "balancePaisa"
     FROM users u
+    LEFT JOIN reseller_profiles rp ON rp.user_id = u.id
     WHERE u.role IN ('reseller', 'sub_reseller', 'retailer')
-      AND (${user.role === "merchant"} OR u.parent_user_id = ${user.userId})
+      AND u.active = true
+      AND (${!isReseller} OR u.parent_user_id = ${user.userId} OR u.id = ${user.userId})
     ORDER BY u.name`);
   // Reseller APIs NEVER expose branch fields
-  return c.json({ items });
+  return c.json({ items: items.map((r: any) => ({ ...r, balancePaisa: Number(r.balancePaisa ?? 0), maxDiscountPaisa: Number(r.maxDiscountPaisa ?? 0) })) });
+});
+
+resellers.get("/eligible-packages", requirePermission("resellers.view"), async (c) => {
+  const user = c.get("user");
+  const routerId = c.req.query("routerId") || null;
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const routers = await tx`SELECT id, name, host FROM routers WHERE active = true ORDER BY name`;
+    const packages = await tx`
+      SELECT id, name, price_paisa AS "pricePaisa", router_id AS "routerId", display_speed_mbps AS "displaySpeedMbps"
+      FROM packages
+      WHERE active = true AND (${routerId}::uuid IS NULL OR router_id = ${routerId} OR router_id IS NULL)
+      ORDER BY name`;
+    const olts = await tx`SELECT id, name, vendor, host FROM olts ORDER BY name`;
+    return {
+      routers,
+      packages: packages.map((p: any) => ({ ...p, pricePaisa: Number(p.pricePaisa) })),
+      olts,
+    };
+  });
+  return c.json(out);
 });
 
 resellers.post(
@@ -38,37 +78,89 @@ resellers.post(
     role: z.enum(["reseller", "sub_reseller", "retailer"]).default("reseller"),
     billingModel: z.enum(["prepaid_invoice", "commission"]).default("prepaid_invoice"),
     commissionPercent: z.number().min(0).max(100).default(0),
-    maxExtendDays: z.number().int().min(1).max(10).default(3),
+    maxExtendDays: z.number().int().min(1).max(3).default(3),
     maxDiscountTaka: z.number().nonnegative().default(0),
     freeLineLimit: z.number().int().min(0).max(5).default(5),
+    parentUserId: z.string().uuid().nullable().optional(),
+    phone: z.string().trim().max(30).nullable().optional(),
+    address: z.string().trim().max(300).nullable().optional(),
+    nidNumber: z.string().trim().max(40).nullable().optional(),
+    docNid: z.boolean().default(false),
+    docTradeLicense: z.boolean().default(false),
+    docPhoto: z.boolean().default(false),
+    permEdit: z.boolean().default(true),
+    permProfile: z.boolean().default(true),
+    permBillingReports: z.boolean().default(true),
+    permClients: z.boolean().default(true),
+    permClientTransfer: z.boolean().default(false),
+    permLoginAs: z.boolean().default(true),
+    permCanAddOlt: z.boolean().default(true),
+    useOwnGateway: z.boolean().default(false),
+    hasOwnMikrotik: z.boolean().default(false),
+    permMikrotikAdd: z.boolean().default(false),
+    allowedRouterId: z.string().uuid().nullable().optional(),
+    allowedPackageIds: z.array(z.string().uuid()).default([]),
+    allowedOltIds: z.array(z.string().uuid()).default([]),
   })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
     const pwHash = await hashPassword(b.password);
+    const isActorReseller = ["reseller", "sub_reseller", "retailer"].includes(user.role);
 
     const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
       if (b.role === "retailer") {
         const [t] = await tx<{ retailer_enabled: boolean }[]>`SELECT retailer_enabled FROM tenants WHERE id = ${user.tenantId}`;
         if (!t?.retailer_enabled) throw new HTTPException(403, { message: "retailer tier is disabled" });
       }
-      const parentId = user.role === "merchant" ? null : user.userId;
+      const parentId = isActorReseller ? user.userId : (b.parentUserId ?? null);
+      const roleResolved = parentId && b.role === "reseller" ? "sub_reseller" : b.role;
+      let freeLimit = b.freeLineLimit;
+      let extendMax = b.maxExtendDays;
+      if (parentId) {
+        const [par] = await tx<{ free_line_limit: number; max_extend_days: number }[]>`
+          SELECT free_line_limit, max_extend_days FROM users WHERE id = ${parentId}`;
+        if (par) {
+          freeLimit = Math.min(5, b.freeLineLimit, par.free_line_limit);
+          extendMax = Math.min(3, b.maxExtendDays, par.max_extend_days);
+        }
+      }
+
       const [ins] = await tx<{ id: string }[]>`
         INSERT INTO users (
-          tenant_id, parent_user_id, email, name, role, password_hash,
+          tenant_id, parent_user_id, email, name, role, permissions, password_hash,
           billing_model, commission_percent, max_extend_days, max_discount_paisa, free_line_limit
         )
         VALUES (
-          ${user.tenantId}, ${parentId}, ${b.email}, ${b.name}, ${b.role}, ${pwHash},
-          ${b.billingModel}, ${b.commissionPercent}, ${b.maxExtendDays}, ${takaToPaisa(b.maxDiscountTaka)}, ${b.freeLineLimit}
+          ${user.tenantId}, ${parentId}, ${b.email}, ${b.name}, ${roleResolved},
+          ARRAY['dashboard.view','clients.view','clients.list','clients.create','clients.edit','billing.view','billing.collect','collection.view','packages.view','resellers.view','reports.view'],
+          ${pwHash},
+          ${b.billingModel}, ${b.commissionPercent}, ${extendMax}, ${takaToPaisa(b.maxDiscountTaka)}, ${freeLimit}
         )
         RETURNING id`;
+      await tx`
+        INSERT INTO reseller_profiles (
+          user_id, tenant_id, phone, address, nid_number,
+          doc_nid, doc_trade_license, doc_photo,
+          perm_edit, perm_profile, perm_billing_reports, perm_clients,
+          perm_client_transfer, perm_login_as, perm_can_add_olt,
+          use_own_gateway, has_own_mikrotik, perm_mikrotik_add,
+          allowed_router_id, allowed_package_ids, allowed_olt_ids
+        )
+        VALUES (
+          ${ins!.id}, ${user.tenantId}, ${b.phone ?? null}, ${b.address ?? null}, ${b.nidNumber ?? null},
+          ${b.docNid}, ${b.docTradeLicense}, ${b.docPhoto},
+          ${b.permEdit}, ${b.permProfile}, ${b.permBillingReports}, ${b.permClients},
+          ${b.permClientTransfer}, ${b.permLoginAs}, ${b.permCanAddOlt},
+          ${b.useOwnGateway}, ${b.hasOwnMikrotik}, ${b.hasOwnMikrotik ? b.permMikrotikAdd : false},
+          ${b.allowedRouterId ?? null}, ${b.allowedPackageIds}::uuid[], ${b.allowedOltIds}::uuid[]
+        )`;
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "reseller.created",
         entity: "user",
         entityId: ins!.id,
-        diff: { role: b.role, billingModel: b.billingModel },
+        diff: { role: roleResolved, billingModel: b.billingModel, parentId },
       });
       return ins!;
     }).catch((e: unknown) => {
@@ -79,6 +171,112 @@ resellers.post(
     });
 
     return c.json(row, 201);
+  },
+);
+
+resellers.patch(
+  "/:id",
+  requirePermission("resellers.manage"),
+  zValidator("json", z.object({
+    name: z.string().trim().min(1).max(120).optional(),
+    maxExtendDays: z.number().int().min(1).max(3).optional(),
+    maxDiscountTaka: z.number().nonnegative().optional(),
+    freeLineLimit: z.number().int().min(0).max(5).optional(),
+    phone: z.string().trim().max(30).nullable().optional(),
+    address: z.string().trim().max(300).nullable().optional(),
+    nidNumber: z.string().trim().max(40).nullable().optional(),
+    docNid: z.boolean().optional(),
+    docTradeLicense: z.boolean().optional(),
+    docPhoto: z.boolean().optional(),
+    permEdit: z.boolean().optional(),
+    permProfile: z.boolean().optional(),
+    permBillingReports: z.boolean().optional(),
+    permClients: z.boolean().optional(),
+    permClientTransfer: z.boolean().optional(),
+    permLoginAs: z.boolean().optional(),
+    permCanAddOlt: z.boolean().optional(),
+    useOwnGateway: z.boolean().optional(),
+    hasOwnMikrotik: z.boolean().optional(),
+    permMikrotikAdd: z.boolean().optional(),
+    allowedRouterId: z.string().uuid().nullable().optional(),
+    allowedPackageIds: z.array(z.string().uuid()).optional(),
+    allowedOltIds: z.array(z.string().uuid()).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await tx`
+        UPDATE users
+        SET name = COALESCE(${b.name ?? null}, name),
+            max_extend_days = COALESCE(${b.maxExtendDays ?? null}, max_extend_days),
+            max_discount_paisa = COALESCE(${b.maxDiscountTaka !== undefined ? takaToPaisa(b.maxDiscountTaka) : null}, max_discount_paisa),
+            free_line_limit = COALESCE(${b.freeLineLimit ?? null}, free_line_limit)
+        WHERE id = ${id}`;
+      await tx`
+        INSERT INTO reseller_profiles (user_id, tenant_id) VALUES (${id}, ${user.tenantId}) ON CONFLICT (user_id) DO NOTHING`;
+      await tx`
+        UPDATE reseller_profiles
+        SET phone = COALESCE(${b.phone ?? null}, phone),
+            address = COALESCE(${b.address ?? null}, address),
+            nid_number = COALESCE(${b.nidNumber ?? null}, nid_number),
+            doc_nid = COALESCE(${b.docNid ?? null}, doc_nid),
+            doc_trade_license = COALESCE(${b.docTradeLicense ?? null}, doc_trade_license),
+            doc_photo = COALESCE(${b.docPhoto ?? null}, doc_photo),
+            perm_edit = COALESCE(${b.permEdit ?? null}, perm_edit),
+            perm_profile = COALESCE(${b.permProfile ?? null}, perm_profile),
+            perm_billing_reports = COALESCE(${b.permBillingReports ?? null}, perm_billing_reports),
+            perm_clients = COALESCE(${b.permClients ?? null}, perm_clients),
+            perm_client_transfer = COALESCE(${b.permClientTransfer ?? null}, perm_client_transfer),
+            perm_login_as = COALESCE(${b.permLoginAs ?? null}, perm_login_as),
+            perm_can_add_olt = COALESCE(${b.permCanAddOlt ?? null}, perm_can_add_olt),
+            use_own_gateway = COALESCE(${b.useOwnGateway ?? null}, use_own_gateway),
+            has_own_mikrotik = COALESCE(${b.hasOwnMikrotik ?? null}, has_own_mikrotik),
+            perm_mikrotik_add = COALESCE(${b.permMikrotikAdd ?? null}, perm_mikrotik_add),
+            allowed_router_id = CASE WHEN ${b.allowedRouterId !== undefined} THEN ${b.allowedRouterId ?? null} ELSE allowed_router_id END,
+            allowed_package_ids = CASE WHEN ${b.allowedPackageIds !== undefined} THEN ${b.allowedPackageIds ?? []}::uuid[] ELSE allowed_package_ids END,
+            allowed_olt_ids = CASE WHEN ${b.allowedOltIds !== undefined} THEN ${b.allowedOltIds ?? []}::uuid[] ELSE allowed_olt_ids END,
+            updated_at = now()
+        WHERE user_id = ${id}`;
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "reseller.updated", entity: "user", entityId: id, diff: b });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+resellers.post(
+  "/:id/collect-payment",
+  requirePermission("resellers.manage"),
+  zValidator("json", z.object({
+    amountTaka: z.number().positive().max(100_000_000),
+    method: z.enum(["cash", "bkash", "nagad", "bank"]).default("cash"),
+    reason: z.string().trim().min(2).max(200).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const amountPaisa = takaToPaisa(b.amountTaka);
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [bal] = await tx<{ b: string }[]>`
+        SELECT COALESCE(SUM(CASE WHEN kind = 'invoice' THEN amount_paisa WHEN kind = 'payment' THEN -amount_paisa ELSE amount_paisa END), 0) AS b
+        FROM reseller_ledger WHERE reseller_id = ${id}`;
+      const dueBefore = Number(bal?.b ?? 0);
+      const ledgerNote = `${b.reason ?? "Reseller due payment collected"} [${b.method} · Received By: ${user.name}]`;
+      await tx`
+        INSERT INTO reseller_ledger (tenant_id, reseller_id, kind, amount_paisa, reason, actor_id)
+        VALUES (${user.tenantId}, ${id}, 'payment', ${amountPaisa}, ${ledgerNote}, ${user.userId})`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "reseller.payment_collected",
+        entity: "user",
+        entityId: id,
+        diff: { amountTaka: b.amountTaka, method: b.method, receivedBy: user.name, dueBeforePaisa: dueBefore, newDuePaisa: Math.max(0, dueBefore - amountPaisa) },
+      });
+      return { ok: true, method: b.method, receivedBy: user.name, dueBeforePaisa: dueBefore, newDuePaisa: Math.max(0, dueBefore - amountPaisa) };
+    });
+    return c.json(out, 201);
   },
 );
 

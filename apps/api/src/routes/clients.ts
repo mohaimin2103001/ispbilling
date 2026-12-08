@@ -1,4 +1,4 @@
-import { clientQueryPolicy } from "@isp/authz";
+import { clientQueryPolicy, isResellerRole } from "@isp/authz";
 import { decrypt, encrypt } from "@isp/crypto";
 import { appendActivity, enqueue, removeClientSecretLive, resolveHierarchyPath, setPromiseDate, tenantTx } from "@isp/db";
 import { tenantDek } from "../secrets.js";
@@ -23,7 +23,7 @@ const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "
   c.area_id AS "areaId", a.name AS "areaName",
   c.reseller_id AS "resellerId", u.name AS "resellerName",
   c.client_type AS "clientType", c.billing_system AS "billingSystem",
-  c.bill_day AS "billDay", c.status, c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
+  c.bill_day AS "billDay", c.status, c.is_online AS "isOnline", c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
   to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
   (c.expires_on - (now() AT TIME ZONE 'Asia/Dhaka')::date)::int AS "dayLeft",
   c.version`;
@@ -57,6 +57,11 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
   const offset = (page - 1) * limit;
 
   const { rows, total, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [empScope] = user.role !== "merchant" && !isResellerRole(user.role)
+      ? await tx<{ specific_clients_only: boolean }[]>`SELECT specific_clients_only FROM users WHERE id = ${user.userId}`
+      : [];
+    const specificScopeUserId = empScope?.specific_clients_only ? user.userId : null;
+
     const scopeWhere = `
        WHERE c.deleted_at IS NULL
          AND c.approval_status = 'approved'
@@ -65,7 +70,8 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
          AND ($3::uuid IS NULL OR c.package_id = $3)
          AND ($4::uuid IS NULL OR c.reseller_id = $4)
          AND ($5::uuid IS NULL OR c.pop_id = $5)
-         AND ($6::uuid IS NULL OR c.area_id = $6)`;
+         AND ($6::uuid IS NULL OR c.area_id = $6)
+         AND ($10::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = $10 AND ec.client_id = c.id))`;
     const scopeParams = [branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null, popId ?? null, areaId ?? null];
     const [sum] = await tx.unsafe<Record<string, string>[]>(
       `SELECT COUNT(*) AS all_cnt,
@@ -81,8 +87,8 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               COALESCE(SUM(CASE WHEN c.client_type = 'free' THEN 0 ELSE c.due_paisa END), 0) AS total_due_paisa
        FROM clients c
        JOIN packages p ON p.id = c.package_id
-       ${scopeWhere}`,
-      scopeParams,
+       ${scopeWhere.replaceAll("$10", "$7")}`,
+      [...scopeParams, specificScopeUserId],
     );
 
     const whereSql = `
@@ -97,7 +103,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               OR ($8 = 'offline' AND c.is_online = false AND c.is_inactive = false)
               OR ($8 NOT IN ('paid', 'unpaid', 'due', 'free', 'online', 'offline') AND c.status = $8))
          AND (NOT $9::boolean OR c.due_paisa > 0)`;
-    const params = [...scopeParams, q ?? null, status ?? null, due ?? false];
+    const params = [...scopeParams, q ?? null, status ?? null, due ?? false, specificScopeUserId];
     const [cnt] = await tx.unsafe<{ total: string }[]>(
       `SELECT COUNT(*) AS total FROM clients c ${whereSql}`,
       params,
@@ -106,7 +112,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       `SELECT ${COLUMNS}
        ${CLIENT_FROM}
        ${whereSql}
-       ORDER BY c.created_at DESC LIMIT $10 OFFSET $11`,
+       ORDER BY c.created_at DESC LIMIT $11 OFFSET $12`,
       [...params, limit, offset],
     );
     return { rows: items, total: Number(cnt?.total ?? 0), summary: sum ?? {} };
@@ -137,9 +143,18 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
 
 clients.get("/:id", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
-  const [row] = await tenantTx(c.get("deps").sql, user, (tx) =>
-    tx.unsafe(`SELECT ${COLUMNS} ${CLIENT_FROM} WHERE c.id = $1 AND c.deleted_at IS NULL`, [c.req.param("id")]),
-  );
+  const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [empScope] = user.role !== "merchant" && !isResellerRole(user.role)
+      ? await tx<{ specific_clients_only: boolean }[]>`SELECT specific_clients_only FROM users WHERE id = ${user.userId}`
+      : [];
+    const specificUid = empScope?.specific_clients_only ? user.userId : null;
+    return tx.unsafe(
+      `SELECT ${COLUMNS} ${CLIENT_FROM}
+       WHERE c.id = $1 AND c.deleted_at IS NULL
+         AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = $2 AND ec.client_id = c.id))`,
+      [c.req.param("id"), specificUid],
+    );
+  });
   if (!row) throw new HTTPException(404, { message: "client not found" });
   return c.json(row);
 });
@@ -168,6 +183,12 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
   const branchScope = getBranchScope(user);
 
   const created = await tenantTx(sql, user, async (tx) => {
+    const [limRow] = await tx<{ cnt: string; max_clients: number }[]>`
+      SELECT (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS cnt,
+             COALESCE((SELECT client_limit FROM merchant_profiles WHERE tenant_id = ${user.tenantId}), 500) AS max_clients`;
+    if (limRow && Number(limRow.cnt) >= Number(limRow.max_clients)) {
+      throw new HTTPException(403, { message: `Merchant-wide client limit reached (${limRow.max_clients})` });
+    }
     const resolved = await resolveHierarchyPath(tx, user.tenantId, {
       popId: body.popId ?? null,
       zoneId: body.zoneId ?? null,

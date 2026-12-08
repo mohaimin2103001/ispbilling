@@ -1,70 +1,410 @@
 "use client";
-import { formatBDT } from "@isp/domain";
-import { useState } from "react";
+import { formatMoney, formatNum } from "../../lib/format";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ClientStatusDot } from "../../components/ClientStatusDot";
+import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { t } from "../../lib/i18n";
-import { useApi, uuid } from "../../lib/useApi";
 
-interface Row { id: string; code: string; name: string; pppoeUsername: string; duePaisa: string | number }
+interface TxRow {
+  id: string;
+  receivedAt: string;
+  clientId: string;
+  clientName: string;
+  pppoeUsername: string;
+  isOnline?: boolean | null;
+  amountPaisa: number;
+  discountPaisa?: number;
+  couponCode?: string | null;
+  source: string;
+  method: string;
+  receivingNumber: string | null;
+  trxId: string | null;
+  reference?: string | null;
+  transferId?: string | null;
+  isTest?: boolean;
+  isGatewayOrPaySystem?: boolean;
+  collectorName: string | null;
+  receivedBy?: { name: string; role: string; panel: string } | null;
+}
 
-export default function CollectPage() {
-  const { lang } = useAppShell();
-  const [q, setQ] = useState("");
-  const { data, error, reload } = useApi<{ items: Row[] }>(`/v1/merchant/clients?due=true${q ? `&q=${encodeURIComponent(q)}` : ""}`);
+interface ReportPayload {
+  from: string;
+  to: string;
+  summary: {
+    grandTotalPaisa: number;
+    grandCount: number;
+    cash: { totalPaisa: number; count: number };
+    gateway: { totalPaisa: number; count: number };
+    paySystem: { totalPaisa: number; count: number };
+  };
+  cashByEmployee: { collectorId: string | null; collectorName: string; totalPaisa: number; count: number }[];
+  gatewayByProvider: { provider: string; totalPaisa: number; count: number }[];
+  paySystemByProvider: { provider: string; totalPaisa: number; count: number }[];
+  paySystemByNumber: { receivingNumber: string; label: string; totalPaisa: number; matchedCount: number }[];
+  transactions: TxRow[];
+}
+
+export default function TotalCollectionPage() {
+  const { lang, me } = useAppShell();
+  const [data, setData] = useState<ReportPayload | null>(null);
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [source, setSource] = useState<"" | "cash" | "gateway" | "pay_system">("");
+  const [provider, setProvider] = useState("");
+  const [receivingNumber, setReceivingNumber] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
-  const [inflight, setInflight] = useState<Set<string>>(new Set());
+  const [err, setErr] = useState<string | null>(null);
 
-  async function collect(c: Row, method: "cash" | "bkash" | "nagad") {
-    if (inflight.has(c.id)) return;
-    let trxId: string | undefined;
-    if (method !== "cash") {
-      trxId = window.prompt(t(lang, "trxIdLabel")) ?? undefined;
-      if (!trxId) return;
+  // Receipt modal
+  const [receiptRow, setReceiptRow] = useState<TxRow | null>(null);
+
+  // Transfer (Payment Replace) modal (Point 1 & 2)
+  const [replaceRow, setReplaceRow] = useState<TxRow | null>(null);
+  const [targetClientId, setTargetClientId] = useState("");
+  const [replaceReason, setReplaceReason] = useState("");
+  const [clientList, setClientList] = useState<{ id: string; name: string; pppoeUsername: string }[]>([]);
+
+  // Reference Edit modal (Point 8 — Gateway / Pay System only, mandatory reason)
+  const [refRow, setRefRow] = useState<TxRow | null>(null);
+  const [newRef, setNewRef] = useState("");
+  const [refReason, setRefReason] = useState("");
+
+  // Coupon modal
+  const [showCoupons, setShowCoupons] = useState(false);
+  const [coupons, setCoupons] = useState<{ id: string; code: string; discountPaisa: number; active: boolean }[]>([]);
+  const [cpnCode, setCpnCode] = useState("");
+  const [cpnDisc, setCpnDisc] = useState("");
+
+  const canRefEdit = me?.role === "merchant" || me?.permissions.includes("payment.reference_edit");
+
+  const load = useCallback((f = from, tDate = to, s = source, p = provider, rn = receivingNumber) => {
+    const params = new URLSearchParams();
+    if (f) params.set("from", f);
+    if (tDate) params.set("to", tDate);
+    if (s) params.set("source", s);
+    if (p) params.set("provider", p);
+    if (rn) params.set("receivingNumber", rn);
+    api<ReportPayload>(`/v1/merchant/reports/total-collection?${params}`)
+      .then((r) => {
+        setData(r);
+        if (!f) setFrom(r.from);
+        if (!tDate) setTo(r.to);
+      })
+      .catch(() => {});
+  }, [from, to, source, provider, receivingNumber]);
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  useEffect(() => {
+    if (from && to) load(from, to, source, provider, receivingNumber);
+  }, [from, to, source, provider, receivingNumber]);
+
+  const openTransfer = (row: TxRow) => {
+    setReplaceRow(row);
+    setTargetClientId("");
+    setReplaceReason("");
+    setErr(null);
+    if (clientList.length === 0) {
+      api<{ items: typeof clientList }>("/v1/merchant/clients?pageSize=200")
+        .then((r) => setClientList(r.items))
+        .catch(() => {});
     }
-    setInflight((s) => new Set(s).add(c.id));
+  };
+
+  const submitTransfer = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!replaceRow || !targetClientId || replaceReason.trim().length < 3) return;
     try {
-      const r = await api<{ allocated: number; advance: number; reactivated: boolean }>("/v1/merchant/billing/collect", {
+      await api(`/v1/merchant/payments/${replaceRow.id}/replace`, {
         method: "POST",
-        idempotencyKey: uuid(),
-        json: { clientId: c.id, amountTaka: Number(c.duePaisa) / 100, method, ...(trxId ? { trxId } : {}) },
+        json: { targetClientId, reason: replaceReason.trim() },
       });
-      setMsg(`${c.name}: ${formatBDT(r.allocated)} ${t(lang, "collectedMsg")}${r.reactivated ? ` · ${t(lang, "lineOnMsg")}` : ""}`);
-      reload();
-    } catch (e) {
-      setMsg(`${t(lang, "failedLabel")}: ${(e as Error).message}`);
-    } finally {
-      setInflight((s) => {
-        const n = new Set(s);
-        n.delete(c.id);
-        return n;
-      });
+      setMsg("Payment transferred successfully.");
+      setReplaceRow(null);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : "Transfer failed");
     }
-  }
+  };
+
+  const submitRefEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!refRow || !newRef.trim() || refReason.trim().length < 2) return;
+    try {
+      const endpoint = refRow.transferId
+        ? `/v1/merchant/payments/transfers/${refRow.transferId}/edit-reference`
+        : `/v1/merchant/payments/${refRow.id}/edit-reference`;
+      const res = await api<{ status: string }>(endpoint, {
+        method: "POST",
+        json: { reference: newRef.trim(), reason: refReason.trim() },
+      });
+      setMsg(`Reference updated (${res.status}).`);
+      setRefRow(null);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : "Reference edit failed");
+    }
+  };
+
+  const exportCsvUrl = () => {
+    const base = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8787";
+    const params = new URLSearchParams({ export: "csv" });
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    if (source) params.set("source", source);
+    if (provider) params.set("provider", provider);
+    if (receivingNumber) params.set("receivingNumber", receivingNumber);
+    return `${base}/v1/merchant/reports/total-collection?${params}`;
+  };
 
   return (
     <Shell>
-      <div className="toolbar"><input placeholder={t(lang, "searchShortPlaceholder")} value={q} onChange={(e) => setQ(e.target.value)} /></div>
-      {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
-      {error && <div className="error">{error}</div>}
-      <div className="table-wrap">
-        <table>
-          <thead><tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "dueAmountCol")}</th><th>{t(lang, "collectCol")}</th></tr></thead>
-          <tbody>
-            {(data?.items ?? []).map((c) => (
-              <tr key={c.id}>
-                <td>{c.code}</td><td>{c.name}</td><td>{c.pppoeUsername}</td><td>{formatBDT(Number(c.duePaisa))}</td>
-                <td style={{ display: "flex", gap: 6 }}>
-                  <button className="sc-btn" disabled={inflight.has(c.id)} onClick={() => collect(c, "cash")}>{t(lang, "cashMethod")}</button>
-                  <button className="sc-btn" disabled={inflight.has(c.id)} onClick={() => collect(c, "bkash")}>{t(lang, "bkashMethod")}</button>
-                  <button className="sc-btn" disabled={inflight.has(c.id)} onClick={() => collect(c, "nagad")}>{t(lang, "nagadMethod")}</button>
-                </td>
-              </tr>
-            ))}
-            {data && data.items.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noDueMsg")}</td></tr>}
-          </tbody>
-        </table>
+      <div className="toolbar" style={{ alignItems: "center" }}>
+        <h2 style={{ marginRight: "auto" }}>{t(lang, "totalCollectionNav")}</h2>
+        <div style={{ width: 145 }}><DateInput value={from} onChange={setFrom} /></div>
+        <div style={{ width: 145 }}><DateInput value={to} onChange={setTo} /></div>
+        <select value={source} onChange={(e) => { setSource(e.target.value as "" | "cash" | "gateway" | "pay_system"); setProvider(""); setReceivingNumber(""); }}>
+          <option value="">{t(lang, "allSourcesOption")}</option>
+          <option value="cash">{t(lang, "cashOption")}</option>
+          <option value="gateway">{t(lang, "gatewayOption")}</option>
+          <option value="pay_system">{t(lang, "paySystemOption")}</option>
+        </select>
+        <a className="sc-btn" href={exportCsvUrl()} target="_blank" rel="noreferrer">{t(lang, "exportCsvBtn")}</a>
+        <button type="button" className="sc-btn" onClick={() => { setShowCoupons(true); api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {}); }}>
+          {t(lang, "couponCodeLabel")}
+        </button>
       </div>
+
+      {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
+      {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
+
+      {data && (
+        <>
+          <div className="stats">
+            <div className="stat clickable" onClick={() => { setSource(""); setProvider(""); setReceivingNumber(""); }}>
+              <div className="label">{t(lang, "grandTotalLabel")} ({formatNum(data.summary.grandCount, lang)})</div>
+              <div className="num">{formatMoney(data.summary.grandTotalPaisa, lang)}</div>
+            </div>
+            <div className="stat clickable" onClick={() => setSource("cash")}>
+              <div className="label">{t(lang, "cashTotalLabel")} ({formatNum(data.summary.cash.count, lang)})</div>
+              <div className="num">{formatMoney(data.summary.cash.totalPaisa, lang)}</div>
+            </div>
+            <div className="stat clickable" onClick={() => setSource("gateway")}>
+              <div className="label">{t(lang, "gatewayTotalLabel")} ({formatNum(data.summary.gateway.count, lang)})</div>
+              <div className="num">{formatMoney(data.summary.gateway.totalPaisa, lang)}</div>
+            </div>
+            <div className="stat clickable" onClick={() => setSource("pay_system")}>
+              <div className="label">{t(lang, "paySystemTotalLabel")} ({formatNum(data.summary.paySystem.count, lang)})</div>
+              <div className="num">{formatMoney(data.summary.paySystem.totalPaisa, lang)}</div>
+            </div>
+          </div>
+
+          {source === "cash" && (
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3>{t(lang, "cashPerEmpTitle")}</h3>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>{t(lang, "employeeCol")}</th><th>{t(lang, "countCol")}</th><th>{t(lang, "totalLabel")}</th></tr></thead>
+                  <tbody>
+                    {data.cashByEmployee.map((e, i) => (
+                      <tr key={i}><td>{e.collectorName}</td><td>{formatNum(e.count, lang)}</td><td>{formatMoney(e.totalPaisa, lang)}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {source === "pay_system" && (
+            <div className="card" style={{ marginBottom: 16 }}>
+              <h3>{t(lang, "paySystemBreakdownTitle")}</h3>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>{t(lang, "receivingNumberCol")}</th><th>{t(lang, "labelCol")}</th><th>{t(lang, "countCol")}</th><th>{t(lang, "totalLabel")}</th></tr></thead>
+                  <tbody>
+                    {data.paySystemByNumber.map((n) => (
+                      <tr key={n.receivingNumber} style={{ cursor: "pointer" }} onClick={() => setReceivingNumber(n.receivingNumber)}>
+                        <td>{n.receivingNumber}</td><td>{n.label || "—"}</td><td>{formatNum(n.matchedCount, lang)}</td><td>{formatMoney(n.totalPaisa, lang)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <div className="card">
+            <h3>{t(lang, "transactionsTitle")}</h3>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{t(lang, "dateCol")}</th>
+                    <th>{t(lang, "clientNameCol")}</th>
+                    <th>PPPoE</th>
+                    <th>{t(lang, "methodCol")}</th>
+                    <th>{t(lang, "receivedByCol")}</th>
+                    <th>{t(lang, "trxIdLabel")} / Ref</th>
+                    <th>{t(lang, "amountTakaLabel")}</th>
+                    <th style={{ minWidth: 230 }}>{t(lang, "actionsCol")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.transactions.map((tr) => (
+                    <tr key={tr.id}>
+                      <td style={{ whiteSpace: "nowrap" }}>{new Date(tr.receivedAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
+                      <td>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <ClientStatusDot online={tr.isOnline} lang={lang} />
+                          <span>{tr.clientName}</span>
+                          {tr.isTest && <span className="pill gray">TEST</span>}
+                        </span>
+                      </td>
+                      <td>{tr.pppoeUsername}</td>
+                      <td>{tr.method} <span style={{ fontSize: 11, color: "var(--muted)" }}>({tr.source})</span></td>
+                      <td>
+                        {tr.receivedBy
+                          ? `${tr.receivedBy.name} (${tr.receivedBy.role})`
+                          : (tr.receivingNumber ?? tr.collectorName ?? "—")}
+                      </td>
+                      <td>
+                        <div>{tr.trxId ?? "—"}</div>
+                        {tr.reference && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>Ref: {tr.reference}</div>}
+                      </td>
+                      <td>
+                        <strong>{formatMoney(tr.amountPaisa, lang)}</strong>
+                        {Number(tr.discountPaisa ?? 0) > 0 && (
+                          <div style={{ fontSize: 11, color: "var(--green-600)" }}>-{formatMoney(tr.discountPaisa!, lang)} {tr.couponCode ?? ""}</div>
+                        )}
+                      </td>
+                      <td>
+                        {/* Points 1, 2, 8: Receipt always visible; Transfer hidden on TEST; Reference Edit only on Gateway/Pay System */}
+                        <div style={{ display: "flex", gap: 6, flexWrap: "nowrap" }}>
+                          <button type="button" className="sc-btn" onClick={() => setReceiptRow(tr)}>
+                            {t(lang, "receiptBtn")}
+                          </button>
+                          {!tr.isTest && (
+                            <button type="button" className="sc-btn" onClick={() => openTransfer(tr)}>
+                              {t(lang, "transferBtn")}
+                            </button>
+                          )}
+                          {tr.isGatewayOrPaySystem && canRefEdit && (
+                            <button
+                              type="button"
+                              className="sc-btn"
+                              onClick={() => { setRefRow(tr); setNewRef(tr.reference ?? tr.pppoeUsername); setRefReason(""); setErr(null); }}
+                            >
+                              {t(lang, "refEditBtn")}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  {data.transactions.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      )}
+
+      {receiptRow && (
+        <div className="modal-backdrop" onClick={() => setReceiptRow(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "receiptBtn")}</h3>
+            <div style={{ display: "grid", gap: 8, marginTop: 12, fontSize: 14 }}>
+              <div>Client: <strong>{receiptRow.clientName}</strong> ({receiptRow.pppoeUsername})</div>
+              <div>Date: {new Date(receiptRow.receivedAt).toLocaleString()}</div>
+              <div>Method: {receiptRow.method} ({receiptRow.source})</div>
+              <div>TrxID: {receiptRow.trxId ?? "—"}</div>
+              <div>{t(lang, "amountTakaLabel")}: <strong>{formatMoney(receiptRow.amountPaisa, lang)}</strong></div>
+              <div>{t(lang, "receivedByLabel")}: {receiptRow.receivedBy ? `${receiptRow.receivedBy.name} (${receiptRow.receivedBy.role})` : (receiptRow.collectorName ?? "System")}</div>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+              <button type="button" className="sc-btn" onClick={() => window.print()}>Print</button>
+              <button type="button" className="sc-btn primary" onClick={() => setReceiptRow(null)}>OK</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {replaceRow && (
+        <div className="modal-backdrop" onClick={() => setReplaceRow(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "transferBtn")} ({formatMoney(replaceRow.amountPaisa, lang)})</h3>
+            <p style={{ fontSize: 13, color: "var(--muted)" }}>From: {replaceRow.clientName} ({replaceRow.pppoeUsername})</p>
+            <form className="form" onSubmit={submitTransfer}>
+              <label>Target Client *
+                <select required value={targetClientId} onChange={(e) => setTargetClientId(e.target.value)}>
+                  <option value="">Select target client…</option>
+                  {clientList.filter((c) => c.id !== replaceRow.clientId).map((c) => (
+                    <option key={c.id} value={c.id}>{c.name} ({c.pppoeUsername})</option>
+                  ))}
+                </select>
+              </label>
+              <label>Reason *
+                <input required minLength={3} value={replaceReason} onChange={(e) => setReplaceReason(e.target.value)} placeholder="Why is this payment being moved?" />
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setReplaceRow(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "transferBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {refRow && (
+        <div className="modal-backdrop" onClick={() => setRefRow(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "refEditBtn")}</h3>
+            <p style={{ fontSize: 13, color: "var(--muted)" }}>{replaceRow ? "" : ""}{refRow.clientName} · {formatMoney(refRow.amountPaisa, lang)}</p>
+            <form className="form" onSubmit={submitRefEdit}>
+              <label>New Reference (PPPoE / Phone) *
+                <input required value={newRef} onChange={(e) => setNewRef(e.target.value)} />
+              </label>
+              <label>Audit Reason *
+                <input required minLength={2} value={refReason} onChange={(e) => setRefReason(e.target.value)} placeholder="Mandatory reason for reference change…" />
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setRefRow(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {showCoupons && (
+        <div className="modal-backdrop" onClick={() => setShowCoupons(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>{t(lang, "couponCodeLabel")} (bKash / Nagad)</h3>
+            <form
+              className="toolbar"
+              style={{ marginTop: 10 }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                await api("/v1/merchant/billing/coupons", { method: "POST", json: { code: cpnCode, discountTaka: Number(cpnDisc) } });
+                setCpnCode(""); setCpnDisc("");
+                api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {});
+              }}
+            >
+              <input required placeholder="BKASH50" value={cpnCode} onChange={(e) => setCpnCode(e.target.value)} />
+              <input required type="number" min={1} placeholder="৳" value={cpnDisc} onChange={(e) => setCpnDisc(e.target.value)} />
+              <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+            </form>
+            {coupons.map((c) => (
+              <div key={c.id} style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", borderTop: "1px solid var(--line)" }}>
+                <code>{c.code}</code><strong>{formatMoney(c.discountPaisa, lang)}</strong>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </Shell>
   );
 }

@@ -8,6 +8,7 @@ import {
   enqueue,
   getNetworkAlertsSummary,
   pushClientSecretLive,
+  rechargeClientV2,
   tenantTx,
 } from "@isp/db";
 import { addDays, dhakaToday, takaToPaisa } from "@isp/domain";
@@ -229,8 +230,37 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       WHERE na.category = 'olt' AND na.state IN ('active', 'acknowledged')
       ORDER BY na.started_at DESC LIMIT 10`;
 
-    return { t: t!, week, forecast, routers, routerSync, oltAlerts, networkAlertsSummary, activeNetworkAlerts };
+    const [targetRow] = await tx<{
+      billable_clients: string;
+      target_paisa: string;
+      achieved_paisa: string;
+    }[]>`
+      SELECT
+        (SELECT COUNT(*) FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.is_inactive = false AND cl.client_type <> 'free'
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS billable_clients,
+        (SELECT COALESCE(SUM(GREATEST(0, pk.price_paisa - cl.discount_paisa)), 0)
+           FROM clients cl
+           JOIN packages pk ON pk.id = cl.package_id
+           WHERE cl.deleted_at IS NULL AND cl.is_inactive = false AND cl.client_type <> 'free'
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS target_paisa,
+        (SELECT COALESCE(SUM(p.amount_paisa), 0)
+           FROM payments p
+           JOIN clients cl ON cl.id = p.client_id
+           WHERE p.is_reversed = false AND p.is_test = false
+             AND to_char(p.received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS achieved_paisa`;
+
+    return { t: t!, week, forecast, routers, routerSync, oltAlerts, networkAlertsSummary, activeNetworkAlerts, targetRow: targetRow! };
   });
+
+  const targetPaisa = Number(stats.targetRow.target_paisa ?? 0);
+  const achievedPaisa = Number(stats.targetRow.achieved_paisa ?? 0);
+  const remainingPaisa = Math.max(0, targetPaisa - achievedPaisa);
+  const targetPercent = targetPaisa > 0 ? Math.min(100, Math.round((achievedPaisa / targetPaisa) * 100)) : 0;
 
   return c.json({
     role: user.role,
@@ -265,6 +295,14 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
     },
     rangeSeries: stats.week.map((w) => ({ day: w.day, totalPaisa: Number(w.total) })),
     last7Days: stats.week.map((w) => ({ day: w.day, totalPaisa: Number(w.total) })),
+    targetVsAchievement: {
+      month: today.slice(0, 7),
+      billableClients: Number(stats.targetRow.billable_clients ?? 0),
+      targetPaisa,
+      achievedPaisa,
+      remainingPaisa,
+      percent: targetPercent,
+    },
   });
 });
 
@@ -393,10 +431,13 @@ billing.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const hardMax = 3;
       if (isResellerRole(user.role)) {
         const [u] = await tx<{ max_extend_days: number }[]>`SELECT max_extend_days FROM users WHERE id = ${user.userId}`;
-        const maxDays = u?.max_extend_days ?? 3;
+        const maxDays = Math.min(hardMax, u?.max_extend_days ?? 3);
         if (b.days > maxDays) throw new HTTPException(403, { message: `extend days exceeds limit (${maxDays})` });
+      } else if (b.days > hardMax) {
+        throw new HTTPException(403, { message: `extend days exceeds limit (${hardMax})` });
       }
       const [cl] = await tx<{ status: string; is_blocked: boolean }[]>`
         SELECT status, is_blocked FROM clients WHERE id = ${b.clientId} AND deleted_at IS NULL FOR UPDATE`;
@@ -468,24 +509,157 @@ billing.get("/discounts", requirePermission("billing.view"), async (c) => {
   return c.json({ items: rows });
 });
 
+billing.get("/settings", requirePermission("billing.view"), async (c) => {
+  const user = c.get("user");
+  const [t] = await tenantTx(c.get("deps").sql, user, (tx) => tx<{
+    due_mode: number;
+    retailer_enabled: boolean;
+    partial_due_cap_paisa: string;
+    max_branches: number | null;
+  }[]>`SELECT due_mode, retailer_enabled, partial_due_cap_paisa, max_branches FROM tenants WHERE id = ${user.tenantId}`);
+  return c.json({
+    dueMode: t?.due_mode ?? 1,
+    retailerEnabled: t?.retailer_enabled ?? false,
+    partialDueCapPaisa: Number(t?.partial_due_cap_paisa ?? 20000),
+    maxBranches: t?.max_branches ?? null,
+  });
+});
+
 billing.patch(
   "/settings",
   requirePermission("settings.manage"),
   zValidator("json", z.object({
     dueMode: z.union([z.literal(1), z.literal(2)]).optional(),
     retailerEnabled: z.boolean().optional(),
+    partialDueCapTaka: z.number().nonnegative().max(100_000).optional(),
+    maxBranches: z.number().int().min(1).max(100).nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
+    const capPaisa = b.partialDueCapTaka !== undefined ? takaToPaisa(b.partialDueCapTaka) : null;
     await tenantTx(c.get("deps").sql, user, async (tx) => {
       await tx`
         UPDATE tenants
         SET due_mode = COALESCE(${b.dueMode ?? null}, due_mode),
-            retailer_enabled = COALESCE(${b.retailerEnabled ?? null}, retailer_enabled)
+            retailer_enabled = COALESCE(${b.retailerEnabled ?? null}, retailer_enabled),
+            partial_due_cap_paisa = COALESCE(${capPaisa}, partial_due_cap_paisa),
+            max_branches = CASE WHEN ${b.maxBranches !== undefined} THEN ${b.maxBranches ?? null} ELSE max_branches END
         WHERE id = ${user.tenantId}`;
     });
     return c.json({ ok: true });
+  },
+);
+
+billing.get("/coupons", requirePermission("billing.view"), async (c) => {
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT id, code::text AS code, discount_paisa AS "discountPaisa", min_bill_paisa AS "minBillPaisa",
+           active, to_char(expires_at, 'YYYY-MM-DD') AS "expiresAt"
+    FROM coupons ORDER BY created_at DESC`);
+  return c.json({ items });
+});
+
+billing.post(
+  "/coupons",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    code: z.string().trim().min(2).max(32),
+    discountTaka: z.number().nonnegative().max(100_000),
+    minBillTaka: z.number().nonnegative().default(0),
+    expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+      INSERT INTO coupons (tenant_id, code, discount_paisa, min_bill_paisa, expires_at)
+      VALUES (${user.tenantId}, ${b.code}, ${takaToPaisa(b.discountTaka)}, ${takaToPaisa(b.minBillTaka)}, ${b.expiresAt ?? null})
+      ON CONFLICT (tenant_id, code) DO UPDATE
+        SET discount_paisa = EXCLUDED.discount_paisa, min_bill_paisa = EXCLUDED.min_bill_paisa,
+            expires_at = EXCLUDED.expires_at, active = true
+      RETURNING id, code::text AS code, discount_paisa AS "discountPaisa"`);
+    return c.json(row, 201);
+  },
+);
+
+billing.post(
+  "/coupons/validate",
+  requirePermission("billing.collect"),
+  zValidator("json", z.object({
+    code: z.string().trim().min(1).max(32),
+    method: z.enum(["cash", "bkash_personal", "nagad_personal", "gateway", "pay_system"]),
+    billTaka: z.number().nonnegative(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    if (b.method !== "bkash_personal" && b.method !== "nagad_personal") {
+      throw new HTTPException(400, { message: "Coupon is only valid for bKash or Nagad payments" });
+    }
+    const [cpn] = await tenantTx(c.get("deps").sql, user, (tx) => tx<{ code: string; discount_paisa: string; min_bill_paisa: string }[]>`
+      SELECT code::text AS code, discount_paisa, min_bill_paisa FROM coupons
+      WHERE code = ${b.code} AND active = true
+        AND (expires_at IS NULL OR expires_at >= (now() AT TIME ZONE 'Asia/Dhaka')::date) LIMIT 1`);
+    if (!cpn) throw new HTTPException(404, { message: "Invalid or expired coupon code" });
+    const billPaisa = takaToPaisa(b.billTaka);
+    if (billPaisa < Number(cpn.min_bill_paisa)) throw new HTTPException(400, { message: "Bill below coupon minimum" });
+    const discountPaisa = Math.min(billPaisa, Number(cpn.discount_paisa));
+    return c.json({ valid: true, code: cpn.code, discountPaisa, payablePaisa: Math.max(0, billPaisa - discountPaisa) });
+  },
+);
+
+billing.post(
+  "/recharge",
+  requirePermission("billing.collect"),
+  zValidator("json", z.object({
+    clientId: z.string().uuid(),
+    billingMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+    method: z.enum(["cash", "bkash_personal", "nagad_personal", "gateway", "pay_system"]),
+    paidAmountTaka: z.number().nonnegative().max(10_000_000),
+    advanceExtraTaka: z.number().nonnegative().max(10_000_000).optional(),
+    payDueTaka: z.number().nonnegative().max(10_000_000).optional(),
+    couponCode: z.string().trim().max(32).nullable().optional(),
+    manualDiscountTaka: z.number().nonnegative().max(1_000_000).optional(),
+    trxId: z.string().trim().max(64).nullable().optional(),
+    receivingNumber: z.string().trim().max(32).nullable().optional(),
+    paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    isTest: z.boolean().optional(),
+  })),
+  async (c) => {
+    const key = c.req.header("idempotency-key") ?? `rch:${Date.now()}:${crypto.randomUUID()}`;
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    if (b.manualDiscountTaka && b.manualDiscountTaka > 0 && !user.permissions.has("billing.discount")) {
+      throw new HTTPException(403, { message: "missing permission billing.discount" });
+    }
+    try {
+      const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        const res = await rechargeClientV2(tx, {
+          tenantId: user.tenantId,
+          clientId: b.clientId,
+          collectorId: user.userId,
+          billingMonth: b.billingMonth ?? dhakaToday().slice(0, 7),
+          paymentMethodUi: b.method,
+          paidAmountPaisa: takaToPaisa(b.paidAmountTaka),
+          advanceExtraPaisa: b.advanceExtraTaka ? takaToPaisa(b.advanceExtraTaka) : 0,
+          payDuePaisa: b.payDueTaka ? takaToPaisa(b.payDueTaka) : 0,
+          couponCode: b.couponCode ?? null,
+          manualDiscountPaisa: b.manualDiscountTaka ? takaToPaisa(b.manualDiscountTaka) : 0,
+          trxId: b.trxId ?? null,
+          receivingNumber: b.receivingNumber ?? null,
+          paymentDate: b.paymentDate ?? dhakaToday(),
+          idempotencyKey: key,
+          isTest: b.isTest ?? false,
+        });
+        if ((res as any).reactivated) {
+          try { await pushClientSecretLive(tx, user.tenantId, b.clientId, c.get("deps").kek); } catch { /* outbox */ }
+        }
+        return res;
+      });
+      return c.json(result, 201);
+    } catch (e) {
+      throw new HTTPException(400, { message: e instanceof Error ? e.message : "Recharge failed" });
+    }
   },
 );
 

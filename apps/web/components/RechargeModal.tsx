@@ -1,0 +1,250 @@
+"use client";
+import { useEffect, useState, type FormEvent } from "react";
+import { api } from "../lib/api";
+import { formatMoney, formatNum } from "../lib/format";
+import { t, type Lang } from "../lib/i18n";
+import { ClientStatusDot } from "./ClientStatusDot";
+
+export interface RechargeClientInfo {
+  id: string;
+  name: string;
+  pppoeUsername?: string;
+  isOnline?: boolean | null;
+  monthlyBillPaisa: number;
+  duePaisa: number;
+  advancePaisa?: number;
+  expiresOn?: string | null;
+}
+
+export function RechargeModal({
+  client,
+  lang,
+  receivedByName,
+  partialDueCapPaisa = 20000,
+  onClose,
+  onSuccess,
+}: {
+  client: RechargeClientInfo;
+  lang: Lang;
+  receivedByName: string;
+  partialDueCapPaisa?: number;
+  onClose: () => void;
+  onSuccess: () => void;
+}) {
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const [billingMonth, setBillingMonth] = useState(currentMonth);
+  const [method, setMethod] = useState<"cash" | "bkash_personal" | "nagad_personal" | "gateway" | "pay_system">("cash");
+  const [couponCode, setCouponCode] = useState("");
+  const [discountPaisa, setDiscountPaisa] = useState(0);
+  const [couponMsg, setCouponMsg] = useState<string | null>(null);
+
+  const billTaka = Math.max(0, Math.round(client.monthlyBillPaisa / 100));
+  const payablePaisa = Math.max(0, client.monthlyBillPaisa - discountPaisa);
+  const payableTaka = Math.round(payablePaisa / 100);
+
+  const [paidTaka, setPaidTaka] = useState(String(payableTaka));
+  const [advanceTaka, setAdvanceTaka] = useState("0");
+  const [includeDue, setIncludeDue] = useState(false);
+  const [payDueTaka, setPayDueTaka] = useState(String(Math.round(client.duePaisa / 100)));
+  const [trxId, setTrxId] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // Coupon is enabled ONLY on bKash or Nagad (disabled on Cash)
+  const couponEnabled = method === "bkash_personal" || method === "nagad_personal";
+
+  useEffect(() => {
+    if (!couponEnabled && (discountPaisa > 0 || couponCode)) {
+      setDiscountPaisa(0);
+      setCouponCode("");
+      setCouponMsg(null);
+      setPaidTaka(String(Math.round(client.monthlyBillPaisa / 100)));
+    }
+  }, [method, couponEnabled, client.monthlyBillPaisa, discountPaisa, couponCode]);
+
+  const applyCoupon = async () => {
+    if (!couponEnabled || !couponCode.trim()) return;
+    setCouponMsg(null);
+    setErr(null);
+    try {
+      const r = await api<{ valid: boolean; code: string; discountPaisa: number; payablePaisa: number }>("/v1/merchant/billing/coupons/validate", {
+        method: "POST",
+        json: { code: couponCode.trim(), method, billTaka },
+      });
+      setDiscountPaisa(r.discountPaisa);
+      setPaidTaka(String(Math.round(r.payablePaisa / 100)));
+      setCouponMsg(`${r.code}: -${formatMoney(r.discountPaisa, lang)}`);
+    } catch (e) {
+      setDiscountPaisa(0);
+      setCouponMsg(e instanceof Error ? e.message : "Invalid coupon");
+    }
+  };
+
+  const paidPaisa = Math.max(0, Math.round((Number(paidTaka) || 0) * 100));
+  const partialShortfall = Math.max(0, payablePaisa - paidPaisa);
+  const capExceeded = partialShortfall > partialDueCapPaisa;
+
+  const advInputPaisa = Math.max(0, Math.round((Number(advanceTaka) || 0) * 100));
+  const advPoolPaisa = (client.advancePaisa ?? 0) + advInputPaisa;
+  const advMonths = client.monthlyBillPaisa > 0 ? Math.floor(advPoolPaisa / client.monthlyBillPaisa) : 0;
+  const advRemainder = client.monthlyBillPaisa > 0 ? advPoolPaisa % client.monthlyBillPaisa : advPoolPaisa;
+
+  const payDuePaisa = includeDue ? Math.min(client.duePaisa, Math.max(0, Math.round((Number(payDueTaka) || 0) * 100))) : 0;
+  const newDuePreviewPaisa = Math.max(0, client.duePaisa - payDuePaisa) + partialShortfall;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (capExceeded) {
+      setErr(`${t(lang, "newDuePreview")} > ${formatMoney(partialDueCapPaisa, lang)}`);
+      return;
+    }
+    setSaving(true);
+    setErr(null);
+    try {
+      await api("/v1/merchant/billing/recharge", {
+        method: "POST",
+        json: {
+          clientId: client.id,
+          billingMonth,
+          method,
+          paidAmountTaka: Number(paidTaka) || 0,
+          advanceExtraTaka: Number(advanceTaka) || 0,
+          payDueTaka: includeDue ? Number(payDueTaka) || 0 : 0,
+          couponCode: couponEnabled && discountPaisa > 0 ? couponCode.trim() : null,
+          trxId: trxId.trim() || null,
+        },
+      });
+      onSuccess();
+      onClose();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : "Recharge failed");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card" style={{ width: "min(560px, 96vw)", maxHeight: "92vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <h3 style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <ClientStatusDot online={client.isOnline} lang={lang} />
+            {t(lang, "rechargeBtn")} — {client.name}
+          </h3>
+          <button type="button" className="sc-btn" onClick={onClose}>✕</button>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginBottom: 12, fontSize: 12.5 }}>
+          <div className="card" style={{ padding: 10 }}>
+            <div style={{ color: "var(--muted)" }}>{t(lang, "monthlyBillLabel")}</div>
+            <div style={{ fontWeight: 800, fontSize: 15 }}>{formatMoney(client.monthlyBillPaisa, lang)}</div>
+          </div>
+          <div className="card" style={{ padding: 10 }}>
+            <div style={{ color: "var(--muted)" }}>{t(lang, "currentDueLabel")}</div>
+            <div style={{ fontWeight: 800, fontSize: 15, color: client.duePaisa > 0 ? "var(--red)" : "var(--green-600)" }}>
+              {formatMoney(client.duePaisa, lang)}
+            </div>
+          </div>
+          <div className="card" style={{ padding: 10 }}>
+            <div style={{ color: "var(--muted)" }}>{t(lang, "newDuePreview")}</div>
+            <div style={{ fontWeight: 800, fontSize: 15, color: newDuePreviewPaisa > 0 ? "var(--amber)" : "var(--green-600)" }}>
+              {formatMoney(newDuePreviewPaisa, lang)}
+            </div>
+          </div>
+        </div>
+
+        {err && <div className="error" style={{ marginBottom: 10 }}>{err}</div>}
+
+        <form className="form" style={{ maxWidth: "100%" }} onSubmit={submit}>
+          <div className="wiz-grid">
+            <label>{t(lang, "dateLabel")}
+              <input type="month" value={billingMonth} onChange={(e) => setBillingMonth(e.target.value)} required />
+            </label>
+            <label>{t(lang, "paymentMethodLabel")}
+              <select value={method} onChange={(e) => setMethod(e.target.value as any)}>
+                <option value="cash">{t(lang, "cashMethodOpt")}</option>
+                <option value="bkash_personal">{t(lang, "bkashPersonalOpt")}</option>
+                <option value="nagad_personal">{t(lang, "nagadPersonalOpt")}</option>
+                <option value="gateway">{t(lang, "gatewayMethodOpt")}</option>
+                <option value="pay_system">{t(lang, "paySystemMethodOpt")}</option>
+              </select>
+            </label>
+          </div>
+
+          <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 10, background: "var(--surface2)" }}>
+            <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>{t(lang, "couponCodeLabel")}</div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <input
+                style={{ flex: 1 }}
+                disabled={!couponEnabled}
+                placeholder={couponEnabled ? t(lang, "couponCodeLabel") : t(lang, "couponOnlyMobile")}
+                value={couponCode}
+                onChange={(e) => setCouponCode(e.target.value)}
+              />
+              <button type="button" className="sc-btn" disabled={!couponEnabled || !couponCode.trim()} onClick={applyCoupon}>
+                {t(lang, "applyCouponBtn")}
+              </button>
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
+              {!couponEnabled ? t(lang, "couponOnlyMobile") : couponMsg ?? `${formatMoney(discountPaisa, lang)} · ${formatMoney(payablePaisa, lang)}`}
+            </div>
+          </div>
+
+          <div className="wiz-grid">
+            <label>{t(lang, "paidAmountLabel")}
+              <input type="number" min={0} step="1" value={paidTaka} onChange={(e) => setPaidTaka(e.target.value)} required />
+              {partialShortfall > 0 && (
+                <span style={{ fontSize: 11.5, color: capExceeded ? "var(--red)" : "var(--amber)" }}>
+                  +{formatMoney(partialShortfall, lang)} (≤ {formatMoney(partialDueCapPaisa, lang)})
+                </span>
+              )}
+            </label>
+            <label>{t(lang, "advanceAmountLabel")}
+              <input type="number" min={0} step="1" value={advanceTaka} onChange={(e) => setAdvanceTaka(e.target.value)} />
+              <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                +{formatNum(advMonths, lang)}m · {formatMoney(advRemainder, lang)}
+              </span>
+            </label>
+          </div>
+
+          {client.duePaisa > 0 && (
+            <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 10 }}>
+              <label style={{ display: "flex", flexDirection: "row", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                <input type="checkbox" style={{ width: "auto", minHeight: 16 }} checked={includeDue} onChange={(e) => setIncludeDue(e.target.checked)} />
+                <span>{t(lang, "payPriorDueLabel")} ({formatMoney(client.duePaisa, lang)})</span>
+              </label>
+              {includeDue && (
+                <input
+                  style={{ marginTop: 8, width: "100%" }}
+                  type="number"
+                  min={0}
+                  max={Math.round(client.duePaisa / 100)}
+                  value={payDueTaka}
+                  onChange={(e) => setPayDueTaka(e.target.value)}
+                />
+              )}
+            </div>
+          )}
+
+          {method !== "cash" && (
+            <label>TrxID
+              <input value={trxId} onChange={(e) => setTrxId(e.target.value)} placeholder="TrxID..." />
+            </label>
+          )}
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13, color: "var(--muted)", borderTop: "1px solid var(--line)", paddingTop: 10 }}>
+            <span>{t(lang, "collectedByAutoLabel")}: <strong style={{ color: "var(--ink)" }}>{receivedByName}</strong></span>
+            <span>{formatMoney(payablePaisa, lang)}</span>
+          </div>
+
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <button type="button" className="sc-btn" onClick={onClose}>{t(lang, "cancel")}</button>
+            <button type="submit" className="sc-btn primary" disabled={saving || capExceeded}>
+              {saving ? t(lang, "saving") : `${t(lang, "rechargeBtn")} (${formatMoney(paidPaisa + advInputPaisa + payDuePaisa, lang)})`}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

@@ -46,6 +46,9 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 | Network Diagram (Feature 36) | Auto 3-tier topology (`MikroTik → OLT → PON → ONU`) on n8n-style dark dotted canvas with zoom/pan, MikroTik overview cards, offline dimming, Fiber Cut / POP Power alert badges, OLT & PPPoE search, 5-column PON ONU table, and `Edit Connections` uplink port assignment |
 | IP Log Server (Feature 32) | BTRC-compliant full-path IP Log (`/ip-logs/`): 4 summary cards, Live Sessions (`user → assigned IP → public IP [Direct/NAT] → MikroTik → OLT+PON` or `—`), Reverse Search (Assigned & Public IP, Activity Log audited, CSV export & print), filtered/paginated Session History across hot & 90-day archived tables (no delete anywhere) |
 | Full i18n & DD/MM/YYYY | Central `i18n.ts` dictionary covering all 28 pages & popups in Bangla and English; `<DateInput>` component displays `DD/MM/YYYY` across all date inputs |
+| Resellers & Sub-Resellers | Direct reseller table + expandable Sub-Reseller hierarchy (`parent_user_id`), Documents checklist (NID, Trade License, Photo), Granular Permission Matrix, Router-first Package Permit & OLT Permit, **1–3 days** expire extension limit (`max_extend_days <= 3`), Live Collect Payment (`reseller_ledger`) shared with Billing Reseller Due |
+| Branch, Manager & Limits | Profile Switch Branch (`+ Add Branch` with Name, Address, Optional Manager — no Phone field; direct 1-click toggle for 2 branches, arrow submenu for >2), Home Branch & single Managed Branch per employee, Multi-branch checkbox access & Specific Client scoping (`employee_clients`), Merchant-wide Client Limit across all branches, Super Admin `max_branches` & configurable `partial_due_cap_paisa` (default `৳200`), Merchant-only My Package / User Limit |
+| Billing & Collection / Tickets / Payroll / Accounts | Collapsible Module→Features sidebar (no standalone Reports; Network holds MikroTik, Packages, OLT, ONU, Network Diagram, POP/Zone/Area, Bandwidth, Network Alerts, IP Log, Online/Offline); Total Collection Receipt, Payment Replace & Gateway/Pay System Reference Edit; Normal vs VIP Due + Unmatched tab; Recharge with bKash/Nagad-only Coupon Discount, Partial Due Cap, Advance calculator; Tickets with Cable Team Work, `pending` status & soft delete; Employee Payroll & Bank Accounts / Fund Transfer / Statement / Income; Dashboard `Target vs Achievement` progress bar |
 | Multi-tenancy | Postgres Row-Level Security on every tenant table; cross-tenant attack tests over HTTP |
 
 Web panel (static export, demo's emerald theme): login, dashboard, clients (+new), collect bill, unmatched payments,
@@ -53,7 +56,7 @@ tickets, SMS, inventory, accounts, employees, activity log, trash. Unbuilt modul
 
 ### Not built yet
 
-Live MikroTik RouterOS API polling/sync (`apps/api/src/worker.ts`) and UDP SNMPv2c OLT polling work out of the box. Still not built: Free/standalone Voice SMS, HRM & Payroll, IP Phone/PBX, Live Team Chat, Mail, Vendor Admin Portal, Mobile Apps (Client App & Business App), Voucher/Prepaid Card, and production pg-boss outbox consumer. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Live MikroTik RouterOS API polling/sync (`apps/api/src/worker.ts`) and UDP SNMPv2c OLT polling work out of the box. Still not built: Free/standalone Voice SMS, IP Phone/PBX, Live Team Chat, Mail, Vendor Admin Portal, Mobile Apps (Client App & Business App), Voucher/Prepaid Card, and production pg-boss outbox consumer. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Run locally
 

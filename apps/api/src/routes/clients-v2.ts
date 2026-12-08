@@ -116,6 +116,12 @@ clientsV2.post(
     }
 
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [limRow] = await tx<{ cnt: string; max_clients: number }[]>`
+        SELECT (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS cnt,
+               COALESCE((SELECT client_limit FROM merchant_profiles WHERE tenant_id = ${user.tenantId}), 500) AS max_clients`;
+      if (limRow && Number(limRow.cnt) >= Number(limRow.max_clients)) {
+        throw new HTTPException(403, { message: `Merchant-wide client limit reached (${limRow.max_clients})` });
+      }
       const [dup] = await tx<{ id: string; code: string; name: string }[]>`
         SELECT id, code, name FROM clients WHERE pppoe_username = ${b.pppoeUsername} LIMIT 1`;
       if (dup) {
@@ -245,6 +251,12 @@ clientsV2.post(
     const billDay = Number(b.expireDate.slice(8, 10));
 
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [limRow] = await tx<{ cnt: string; max_clients: number }[]>`
+        SELECT (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS cnt,
+               COALESCE((SELECT client_limit FROM merchant_profiles WHERE tenant_id = ${user.tenantId}), 500) AS max_clients`;
+      if (limRow && Number(limRow.cnt) >= Number(limRow.max_clients)) {
+        throw new HTTPException(403, { message: `Merchant-wide client limit reached (${limRow.max_clients})` });
+      }
       const [pkg] = await tx<{ id: string; price_paisa: string; mikrotik_profile: string }[]>`
         SELECT id, price_paisa, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
       if (!pkg) throw new HTTPException(400, { message: "package not found" });

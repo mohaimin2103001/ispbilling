@@ -2,6 +2,8 @@
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { DateInput } from "../../components/DateInput";
+import { ClientStatusDot } from "../../components/ClientStatusDot";
+import { RechargeModal } from "../../components/RechargeModal";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
@@ -14,6 +16,7 @@ interface ClientRow {
   phone: string;
   pppoeUsername: string;
   status: string;
+  isOnline?: boolean | null;
   duePaisa: string | number;
   advancePaisa?: number;
   billPaisa?: number;
@@ -622,9 +625,6 @@ export default function ClientsPage() {
               {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
             </select>
           )}
-          {canCreate && (
-            <button type="button" className="sc-btn" onClick={openLessModal}>{t(lang, "addLessInfoBtn")}</button>
-          )}
         </div>
       )}
 
@@ -692,13 +692,16 @@ export default function ClientsPage() {
                         <input type="checkbox" checked={selectedIds.includes(c.id)} onChange={() => toggleRow(c.id)} />
                       </td>
                       <td>
-                        <div style={{ fontSize: 12, fontWeight: 700, color: "#f87171" }}>{c.code}</div>
-                        <div><strong>{c.name}</strong></div>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: "var(--red)" }}>{c.code}</div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <ClientStatusDot online={c.isOnline} lang={lang} />
+                          <strong>{c.name}</strong>
+                        </div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>{c.phone}</div>
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
                         {c.popName && <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 2 }}>{c.popName}</div>}
-                        <div style={{ color: "var(--green-600)", fontWeight: 600 }} onClick={() => router.push(`/clients/profile/?id=${c.id}`)}>
+                        <div style={{ color: "var(--green-600)", fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }} onClick={() => router.push(`/clients/profile/?id=${c.id}`)}>
                           {c.pppoeUsername}
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--muted)" }}>
@@ -772,8 +775,8 @@ export default function ClientsPage() {
                         </div>
                         {openMenuId === c.id && (
                           <div style={{
-                            position: "absolute", right: 0, top: "100%", zIndex: 40, background: "var(--card, #fff)",
-                            border: "1px solid var(--line)", borderRadius: 10, padding: 10, minWidth: 220, boxShadow: "0 8px 24px rgba(0,0,0,0.14)",
+                            position: "absolute", right: 0, top: "100%", zIndex: 40, background: "var(--surface)",
+                            border: "1px solid var(--line)", borderRadius: 10, padding: 10, minWidth: 220, boxShadow: "var(--shadow)",
                             display: "grid", gap: 4,
                           }}>
                             <div style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)", marginTop: 2 }}>{t(lang, "groupMoney")}</div>
@@ -931,37 +934,26 @@ export default function ClientsPage() {
       )}
 
       {rechargeClient && (
-        <div className="modal-backdrop" onClick={() => setRechargeClient(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 10 }}>{t(lang, "rechargeBtn")}: {rechargeClient.name}</h3>
-            <form className="form" onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                await api("/v1/merchant/billing/collect-v2", {
-                  method: "POST",
-                  headers: { "idempotency-key": `row-rech-${rechargeClient.id}-${Date.now()}` },
-                  json: { clientId: rechargeClient.id, amountTaka: Number(rechargeAmt), method: rechargeMethod, mode: "recharge" },
-                });
-                setActionNotice(`${rechargeClient.name}: ${t(lang, "rechargeBtn")} ✓`);
-                setRechargeClient(null);
-                reloadClients();
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-            }}>
-              <label>{t(lang, "amountTakaLabel")}<input type="number" required value={rechargeAmt} onChange={(e) => setRechargeAmt(e.target.value)} /></label>
-              <label>{t(lang, "paymentMethodLabel")}
-                <select value={rechargeMethod} onChange={(e) => setRechargeMethod(e.target.value as "cash" | "bkash" | "nagad")}>
-                  <option value="cash">{t(lang, "cashMethod")}</option>
-                  <option value="bkash">{t(lang, "bkashMethod")}</option>
-                  <option value="nagad">{t(lang, "nagadMethod")}</option>
-                </select>
-              </label>
-              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                <button type="button" className="sc-btn" onClick={() => setRechargeClient(null)}>{t(lang, "cancel")}</button>
-                <button type="submit" className="sc-btn primary">{t(lang, "rechargeBtn")}</button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <RechargeModal
+          client={{
+            id: rechargeClient.id,
+            name: rechargeClient.name,
+            pppoeUsername: rechargeClient.pppoeUsername,
+            isOnline: rechargeClient.isOnline,
+            monthlyBillPaisa: Number(rechargeClient.billPaisa ?? 0),
+            duePaisa: Number(rechargeClient.duePaisa ?? 0),
+            advancePaisa: Number(rechargeClient.advancePaisa ?? 0),
+            expiresOn: rechargeClient.expiresOn,
+          }}
+          lang={lang}
+          receivedByName={me?.name ?? "Staff"}
+          partialDueCapPaisa={me?.partialDueCapPaisa ?? 20000}
+          onClose={() => setRechargeClient(null)}
+          onSuccess={() => {
+            setActionNotice(`${rechargeClient.name}: ${t(lang, "rechargeBtn")} ✓`);
+            reloadClients();
+          }}
+        />
       )}
 
       {editClient && (

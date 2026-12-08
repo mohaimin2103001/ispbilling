@@ -37,16 +37,23 @@ network.get("/search", requirePermission("clients.view"), async (c) => {
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
   const like = `%${q}%`;
 
-  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
-    SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername",
-           c.branch_id AS "branchId", b.name AS "branchName", c.status
-    FROM clients c
-    LEFT JOIN branches b ON b.id = c.branch_id
-    WHERE c.deleted_at IS NULL
-      AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
-      AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})
-      AND (c.name ILIKE ${like} OR c.pppoe_username::text ILIKE ${like} OR c.phone ILIKE ${like} OR c.code ILIKE ${like})
-    ORDER BY c.name LIMIT 25`);
+  const rows = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [empScope] = user.role !== "merchant" && !isResellerRole(user.role)
+      ? await tx<{ specific_clients_only: boolean }[]>`SELECT specific_clients_only FROM users WHERE id = ${user.userId}`
+      : [];
+    const specificUid = empScope?.specific_clients_only ? user.userId : null;
+    return tx<Record<string, unknown>[]>`
+      SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername",
+             c.branch_id AS "branchId", b.name AS "branchName", c.status, c.is_online AS "isOnline"
+      FROM clients c
+      LEFT JOIN branches b ON b.id = c.branch_id
+      WHERE c.deleted_at IS NULL
+        AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
+        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})
+        AND (${specificUid}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = ${specificUid} AND ec.client_id = c.id))
+        AND (c.name ILIKE ${like} OR c.pppoe_username::text ILIKE ${like} OR c.phone ILIKE ${like} OR c.code ILIKE ${like})
+      ORDER BY c.name LIMIT 25`;
+  });
   return c.json({ items: rows.map((r) => sanitizeForReseller(user, r)) });
 });
 
@@ -58,19 +65,24 @@ network.get("/branches/accessible", async (c) => {
   const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
     if (user.role === "merchant") {
       return tx`
-        SELECT b.id, b.name, COUNT(cl.id)::int AS "clientCount"
+        SELECT b.id, b.name, b.address,
+               COUNT(cl.id)::int AS "clientCount",
+               (SELECT u2.id FROM users u2 WHERE u2.managed_branch_id = b.id AND u2.active = true LIMIT 1) AS "managerId",
+               (SELECT u2.name FROM users u2 WHERE u2.managed_branch_id = b.id AND u2.active = true LIMIT 1) AS "managerName"
         FROM branches b
         LEFT JOIN clients cl ON cl.branch_id = b.id AND cl.deleted_at IS NULL AND cl.is_inactive = false
-        GROUP BY b.id, b.name
+        GROUP BY b.id, b.name, b.address
         ORDER BY b.name`;
     }
     return tx`
-      SELECT DISTINCT b.id, b.name,
-             (SELECT COUNT(*)::int FROM clients cl WHERE cl.branch_id = b.id AND cl.deleted_at IS NULL AND cl.is_inactive = false) AS "clientCount"
+      SELECT DISTINCT b.id, b.name, b.address,
+             (SELECT COUNT(*)::int FROM clients cl WHERE cl.branch_id = b.id AND cl.deleted_at IS NULL AND cl.is_inactive = false) AS "clientCount",
+             (SELECT u2.id FROM users u2 WHERE u2.managed_branch_id = b.id AND u2.active = true LIMIT 1) AS "managerId",
+             (SELECT u2.name FROM users u2 WHERE u2.managed_branch_id = b.id AND u2.active = true LIMIT 1) AS "managerName"
       FROM branches b
       LEFT JOIN employee_branches eb ON eb.branch_id = b.id AND eb.user_id = ${user.userId}
       LEFT JOIN users u ON u.id = ${user.userId}
-      WHERE eb.user_id IS NOT NULL OR u.branch_id = b.id
+      WHERE eb.user_id IS NOT NULL OR u.branch_id = b.id OR u.home_branch_id = b.id OR u.managed_branch_id = b.id
       ORDER BY b.name`;
   });
 
@@ -177,27 +189,60 @@ network.get("/hierarchy/branches", requirePermission("settings.view"), async (c)
   const user = c.get("user");
   if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
   const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-    SELECT id, name, created_at AS "createdAt" FROM branches ORDER BY name`);
+    SELECT b.id, b.name, b.address, b.created_at AS "createdAt",
+           (SELECT u2.id FROM users u2 WHERE u2.managed_branch_id = b.id AND u2.active = true LIMIT 1) AS "managerId",
+           (SELECT u2.name FROM users u2 WHERE u2.managed_branch_id = b.id AND u2.active = true LIMIT 1) AS "managerName"
+    FROM branches b ORDER BY b.name`);
   return c.json({ items });
 });
 
 network.post(
   "/hierarchy/branches",
   requirePermission("settings.manage"),
-  zValidator("json", z.object({ name: z.string().trim().min(1).max(80) })),
+  zValidator("json", z.object({
+    name: z.string().trim().min(1).max(80),
+    address: z.string().trim().max(300).nullable().optional(),
+    managerId: z.string().uuid().nullable().optional(),
+  })),
   async (c) => {
     const user = c.get("user");
     if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
-    const { name } = c.req.valid("json");
+    const { name, address, managerId } = c.req.valid("json");
     const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const res = await tx<{ id: string; name: string }[]>`
-        INSERT INTO branches (tenant_id, name) VALUES (${user.tenantId}, ${name}) RETURNING id, name`;
+      const [lim] = await tx<{ max_branches: number | null; cnt: string }[]>`
+        SELECT t.max_branches, (SELECT COUNT(*) FROM branches) AS cnt
+        FROM tenants t WHERE t.id = ${user.tenantId}`;
+      if (lim?.max_branches != null && Number(lim.cnt) >= lim.max_branches) {
+        throw new HTTPException(403, { message: `Branch limit reached (${lim.max_branches})` });
+      }
+      if (managerId) {
+        const [emp] = await tx<{ id: string; home_branch_id: string | null; managed_branch_id: string | null }[]>`
+          SELECT id, home_branch_id, managed_branch_id FROM users WHERE id = ${managerId} AND active = true`;
+        if (!emp) throw new HTTPException(404, { message: "Selected manager employee not found" });
+        if (emp.managed_branch_id) {
+          throw new HTTPException(409, { message: "An employee can manage at most 1 branch" });
+        }
+      }
+
+      const res = await tx<{ id: string; name: string; address: string | null }[]>`
+        INSERT INTO branches (tenant_id, name, address) VALUES (${user.tenantId}, ${name}, ${address ?? null})
+        RETURNING id, name, address`;
+      if (managerId) {
+        await tx`
+          UPDATE users
+          SET home_branch_id = COALESCE(home_branch_id, ${res[0]!.id}),
+              managed_branch_id = ${res[0]!.id}
+          WHERE id = ${managerId} AND (home_branch_id IS NULL OR home_branch_id = ${res[0]!.id})`;
+        await tx`
+          INSERT INTO employee_branches (tenant_id, user_id, branch_id)
+          VALUES (${user.tenantId}, ${managerId}, ${res[0]!.id}) ON CONFLICT DO NOTHING`;
+      }
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "hierarchy.branch_created",
         entity: "branch",
         entityId: res[0]!.id,
-        diff: { name },
+        diff: { name, address: address ?? null, managerId: managerId ?? null },
       });
       return res;
     }).catch((e) => throwIfUniqueViolation(e, "A Branch with this name already exists."));

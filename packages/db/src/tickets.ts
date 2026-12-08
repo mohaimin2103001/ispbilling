@@ -13,15 +13,31 @@ export async function createTicket(
   tx: Tx,
   tenantId: string,
   actorId: string | null,
-  input: { clientId: string; topicId: string; subject: string; assigneeId?: string | null; body?: string },
+  input: {
+    clientId?: string | null;
+    topicId: string;
+    subject: string;
+    ticketType?: "client_problem" | "cable_team_work";
+    areaLocation?: string | null;
+    workDescription?: string | null;
+    assigneeId?: string | null;
+    body?: string;
+  },
 ) {
   const [topic] = await tx<{ sla_hours: number }[]>`SELECT sla_hours FROM ticket_topics WHERE id = ${input.topicId}`;
   if (!topic) throw new Error("topic not found");
 
+  const tType = input.ticketType ?? "client_problem";
+  if (tType === "client_problem" && !input.clientId) {
+    throw new Error("clientId is required for client problem tickets");
+  }
+
   // The creator sees the client's tickets from the last 30 days (avoid duplicates).
-  const recent = await tx<{ id: string; ticket_no: string; subject: string; status: string }[]>`
-    SELECT id, ticket_no, subject, status FROM tickets
-    WHERE client_id = ${input.clientId} AND created_at > now() - interval '30 days' ORDER BY created_at DESC`;
+  const recent = input.clientId
+    ? await tx<{ id: string; ticket_no: string; subject: string; status: string }[]>`
+        SELECT id, ticket_no, subject, status FROM tickets
+        WHERE client_id = ${input.clientId} AND deleted_at IS NULL AND created_at > now() - interval '30 days' ORDER BY created_at DESC`
+    : [];
 
   const [n] = await tx<{ value: string }[]>`
     INSERT INTO counters (tenant_id, name, value) VALUES (${tenantId}, 'ticket_no', 1)
@@ -29,14 +45,26 @@ export async function createTicket(
   const ticketNo = `T-${String(n!.value).padStart(5, "0")}`;
 
   const [t] = await tx<{ id: string }[]>`
-    INSERT INTO tickets (tenant_id, ticket_no, client_id, topic_id, subject, assignee_id, created_by, sla_due_at)
-    VALUES (${tenantId}, ${ticketNo}, ${input.clientId}, ${input.topicId}, ${input.subject}, ${input.assigneeId ?? null},
-            ${actorId}, now() + make_interval(hours => ${topic.sla_hours}))
+    INSERT INTO tickets (
+      tenant_id, ticket_no, client_id, topic_id, subject, ticket_type,
+      area_location, work_description, assignee_id, created_by, sla_due_at
+    )
+    VALUES (
+      ${tenantId}, ${ticketNo}, ${input.clientId ?? null}, ${input.topicId}, ${input.subject}, ${tType},
+      ${input.areaLocation ?? null}, ${input.workDescription ?? null}, ${input.assigneeId ?? null},
+      ${actorId}, now() + make_interval(hours => ${topic.sla_hours})
+    )
     RETURNING id`;
   if (input.body) {
     await tx`INSERT INTO ticket_messages (tenant_id, ticket_id, author_id, kind, body) VALUES (${tenantId}, ${t!.id}, ${actorId}, 'reply', ${input.body})`;
   }
-  await appendActivity(tx, tenantId, { actorId, action: "ticket.created", entity: "ticket", entityId: t!.id, diff: { ticketNo } });
+  await appendActivity(tx, tenantId, {
+    actorId,
+    action: "ticket.created",
+    entity: "ticket",
+    entityId: t!.id,
+    diff: { ticketNo, ticketType: tType, areaLocation: input.areaLocation ?? null },
+  });
   return { id: t!.id, ticketNo, recentTickets: recent };
 }
 
@@ -47,7 +75,7 @@ export async function addTicketMessage(tx: Tx, tenantId: string, actorId: string
   await tx`INSERT INTO ticket_messages (tenant_id, ticket_id, author_id, kind, body) VALUES (${tenantId}, ${ticketId}, ${actorId}, ${kind}, ${body})`;
 }
 
-export type TicketStatus = "open" | "in_progress" | "resolved" | "closed";
+export type TicketStatus = "open" | "pending" | "in_progress" | "resolved" | "closed";
 
 /** Closing needs a comment; resolving stamps resolved_at (auto-closes after 3 days). */
 export async function setTicketStatus(tx: Tx, tenantId: string, actorId: string | null, ticketId: string, status: TicketStatus, comment?: string) {

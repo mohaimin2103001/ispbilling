@@ -179,11 +179,11 @@ describe("Merchant Profile, Payment Settings & Total Collection — Acceptance T
     expect(profAfter.json.usedClients).toBe(7);
     expect(profAfter.json.effectiveClientLimit).toBe(500);
 
-    // Extra Services catalogue has no branch add-on and no Telegram Alerts
+    // Extra Services catalogue matches Settings Prompt Part 6 (6 items incl. free Extra Branch)
     const extras = await call("GET", "/v1/merchant/settings/extra-services", { token });
     expect(extras.status).toBe(200);
-    expect(extras.json.items.length).toBe(5);
-    expect(extras.json.items.some((x: any) => x.code.includes("branch") || x.code.includes("telegram"))).toBe(false);
+    expect(extras.json.items.length).toBe(6);
+    expect(extras.json.items.some((x: any) => x.code === "extra_branch" && Number(x.pricePaisa) === 0)).toBe(true);
 
     // 2FA setup, enable, login with TOTP, and disable
     const tfaSetup = await call("POST", "/v1/auth/2fa/setup", { token });
@@ -192,18 +192,14 @@ describe("Merchant Profile, Payment Settings & Total Collection — Acceptance T
     const tfaEnable = await call("POST", "/v1/auth/2fa/enable", { token, body: { code } });
     expect(tfaEnable.status).toBe(200);
 
-    const loginNo2fa = await call("POST", "/v1/auth/login", {
-      body: { email: "owner@profacc.test", password: "DemoMerchant!2026" },
+    // Point 28: Password-only login succeeds directly with no 2FA prompt gate
+    const loginPwOnly = await call("POST", "/v1/auth/login", {
+      body: { email: "owner@profacc.test", password: "DemoMerchant!2026", rememberMe: true },
     });
-    expect(loginNo2fa.status).toBe(401);
-
-    const loginWith2fa = await call("POST", "/v1/auth/login", {
-      body: { email: "owner@profacc.test", password: "DemoMerchant!2026", totpCode: code },
-    });
-    expect(loginWith2fa.status).toBe(200);
+    expect(loginPwOnly.status).toBe(200);
 
     const tfaDisable = await call("POST", "/v1/auth/2fa/disable", {
-      token: loginWith2fa.json.token,
+      token: loginPwOnly.json.token,
       body: { password: "DemoMerchant!2026", code },
     });
     expect(tfaDisable.status).toBe(200);

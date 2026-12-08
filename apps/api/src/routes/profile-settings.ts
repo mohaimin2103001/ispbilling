@@ -1,4 +1,4 @@
-import { encrypt, hashPassword, sha256Hex, verifyPassword } from "@isp/crypto";
+import { decrypt, encrypt, hashPassword, sha256Hex, verifyPassword } from "@isp/crypto";
 import { appendActivity, enqueue, tenantTx } from "@isp/db";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -90,6 +90,9 @@ profileSettings.patch(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const b = c.req.valid("json");
     if ((b.nidNumber && !b.nidDocBase64) || (!b.nidNumber && b.nidDocBase64)) {
       throw new HTTPException(400, { message: "changing NID requires both nidNumber and nidDocBase64 upload" });
@@ -148,6 +151,9 @@ profileSettings.post(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const b = c.req.valid("json");
     const code = String(Math.floor(100_000 + Math.random() * 900_000));
     const codeHash = sha256Hex(code);
@@ -177,6 +183,9 @@ profileSettings.post(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const b = c.req.valid("json");
     const codeHash = sha256Hex(b.code);
 
@@ -219,6 +228,9 @@ profileSettings.post(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const b = c.req.valid("json");
     const newHash = await hashPassword(b.newPassword);
 
@@ -254,6 +266,9 @@ profileSettings.patch(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
       await ensureProfileRow(tx, user.tenantId, user.userId);
@@ -305,6 +320,9 @@ profileSettings.get("/client-app/info", requirePermission("settings.view"), asyn
 
 profileSettings.get("/settings/invoice", requirePermission("settings.view"), async (c) => {
   const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can view Invoice settings" });
+  }
   const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
     await ensureProfileRow(tx, user.tenantId, user.userId);
     return tx`
@@ -328,6 +346,9 @@ profileSettings.patch(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
       await ensureProfileRow(tx, user.tenantId, user.userId);
@@ -354,11 +375,15 @@ profileSettings.patch(
 
 profileSettings.get("/settings/locale", requirePermission("settings.view"), async (c) => {
   const user = c.get("user");
-  const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
+  const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
     await ensureProfileRow(tx, user.tenantId, user.userId);
-    return tx`SELECT currency, timezone FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
+    const [row] = await tx`
+      SELECT currency, symbol_position AS "symbolPosition", decimal_places AS "decimalPlaces",
+             default_lang AS "defaultLang", country, timezone
+      FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
+    return row;
   });
-  return c.json(row);
+  return c.json(items);
 });
 
 profileSettings.patch(
@@ -366,16 +391,27 @@ profileSettings.patch(
   requirePermission("settings.manage"),
   zValidator("json", z.object({
     currency: z.string().trim().min(3).max(8).optional(),
+    symbolPosition: z.enum(["before", "after"]).optional(),
+    decimalPlaces: z.union([z.literal(0), z.literal(2)]).optional(),
+    defaultLang: z.enum(["bn", "en"]).optional(),
+    country: z.string().trim().min(2).max(80).optional(),
     timezone: z.string().trim().min(3).max(64).optional(),
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
       await ensureProfileRow(tx, user.tenantId, user.userId);
       await tx`
         UPDATE merchant_profiles SET
           currency = COALESCE(${b.currency ?? null}, currency),
+          symbol_position = COALESCE(${b.symbolPosition ?? null}, symbol_position),
+          decimal_places = COALESCE(${b.decimalPlaces ?? null}, decimal_places),
+          default_lang = COALESCE(${b.defaultLang ?? null}, default_lang),
+          country = COALESCE(${b.country ?? null}, country),
           timezone = COALESCE(${b.timezone ?? null}, timezone),
           updated_at = now()
         WHERE tenant_id = ${user.tenantId}`;
@@ -387,9 +423,41 @@ profileSettings.patch(
 profileSettings.get("/settings/payment", requirePermission("settings.view"), async (c) => {
   const user = c.get("user");
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const gateways = await tx`
-      SELECT id, provider, enabled, sandbox, updated_at AS "updatedAt"
+    const [tAccess] = await tx<{ gateway_access_enabled: boolean; pay_system_access_enabled: boolean }[]>`
+      SELECT gateway_access_enabled, pay_system_access_enabled FROM tenants WHERE id = ${user.tenantId}`;
+    const rawGateways = await tx<{
+      id: string; provider: string; enabled: boolean; sandbox: boolean; credentials_enc: Buffer | null; updatedAt: string;
+    }[]>`
+      SELECT id, provider, enabled, sandbox, credentials_enc, updated_at AS "updatedAt"
       FROM payment_gateways ORDER BY provider`;
+
+    const dek = rawGateways.some((g) => g.credentials_enc) ? await tenantDek(tx, user.tenantId, c.get("deps").kek) : null;
+    const gateways = rawGateways.map((g) => {
+      let maskedMerchantId: string | null = null;
+      let maskedSecret: string | null = null;
+      if (g.credentials_enc && dek) {
+        try {
+          const parsed = JSON.parse(decrypt(g.credentials_enc, dek).toString("utf8")) as Record<string, string>;
+          const mid = parsed.merchantId ?? "";
+          const sec = parsed.apiKey ?? parsed.secret ?? "";
+          if (mid) maskedMerchantId = mid.length > 4 ? `••••${mid.slice(-4)}` : "••••";
+          if (sec) maskedSecret = sec.length > 4 ? `••••${sec.slice(-4)}` : "••••";
+        } catch {
+          maskedSecret = "••••";
+        }
+      }
+      return {
+        id: g.id,
+        provider: g.provider,
+        enabled: g.enabled,
+        sandbox: g.sandbox,
+        hasCredentials: Boolean(g.credentials_enc),
+        maskedMerchantId,
+        maskedSecret,
+        updatedAt: g.updatedAt,
+      };
+    });
+
     const sendMoneyNumbers = await tx`
       SELECT s.id, s.provider, s.phone_number AS "phoneNumber", s.label,
              s.pay_system_device_id AS "paySystemDeviceId", d.device_name AS "deviceName",
@@ -397,7 +465,12 @@ profileSettings.get("/settings/payment", requirePermission("settings.view"), asy
       FROM send_money_numbers s
       LEFT JOIN pay_system_devices d ON d.id = s.pay_system_device_id
       ORDER BY s.provider, s.phone_number`;
-    return { gateways, sendMoneyNumbers };
+    return {
+      gatewayAccessEnabled: tAccess?.gateway_access_enabled ?? true,
+      paySystemAccessEnabled: tAccess?.pay_system_access_enabled ?? true,
+      gateways,
+      sendMoneyNumbers,
+    };
   });
   return c.json(data);
 });
@@ -412,12 +485,20 @@ profileSettings.put(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const provider = c.req.param("provider");
     if (!["bkash", "sslcommerz", "shurjopay"].includes(provider)) {
       throw new HTTPException(400, { message: "unsupported gateway provider" });
     }
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [tAccess] = await tx<{ gateway_access_enabled: boolean }[]>`
+        SELECT gateway_access_enabled FROM tenants WHERE id = ${user.tenantId}`;
+      if (tAccess && !tAccess.gateway_access_enabled) {
+        throw new HTTPException(403, { message: "Payment Gateway access is not enabled for your account" });
+      }
       let credEnc: Buffer | null = null;
       if (b.credentials) {
         const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
@@ -454,6 +535,9 @@ profileSettings.post(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
     const b = c.req.valid("json");
     const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const [ins] = await tx<{ id: string }[]>`
@@ -481,6 +565,58 @@ profileSettings.post(
   },
 );
 
+profileSettings.delete("/settings/payment/gateway/:provider", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  const provider = c.req.param("provider");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await tx`DELETE FROM payment_gateways WHERE provider = ${provider}`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "settings.gateway_deleted",
+      entity: "payment_gateway",
+      entityId: provider,
+    });
+  });
+  return c.json({ ok: true });
+});
+
+profileSettings.patch(
+  "/settings/payment/send-money/:id",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    provider: z.enum(["bkash", "nagad", "rocket"]).optional(),
+    phoneNumber: z.string().trim().min(10).max(20).optional(),
+    label: z.string().trim().max(80).optional(),
+    active: z.boolean().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const r = await tx`
+        UPDATE send_money_numbers
+        SET provider = COALESCE(${b.provider ?? null}, provider),
+            phone_number = COALESCE(${b.phoneNumber ?? null}, phone_number),
+            label = COALESCE(${b.label ?? null}, label),
+            active = COALESCE(${b.active ?? null}, active)
+        WHERE id = ${id}`;
+      if (!r.count) throw new HTTPException(404, { message: "send money number not found" });
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "settings.send_money_updated",
+        entity: "send_money_number",
+        entityId: id,
+        diff: b,
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
 profileSettings.delete("/settings/payment/send-money/:id", requirePermission("settings.manage"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
@@ -496,8 +632,126 @@ profileSettings.delete("/settings/payment/send-money/:id", requirePermission("se
   return c.json({ ok: true });
 });
 
+profileSettings.get("/settings/account-plan", requirePermission("settings.view"), async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can view My Package / User Limit / Invoice" });
+  }
+  const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await ensureProfileRow(tx, user.tenantId, user.userId);
+    const [plan] = await tx<{
+      plan_name: string;
+      monthly_price_paisa: string;
+      status: string;
+      start_date: string;
+      client_limit: number;
+      next_payment_date: string | null;
+      partial_due_cap_paisa: string;
+      max_branches: number | null;
+      active_clients: string;
+      total_branches: string;
+    }[]>`
+      SELECT COALESCE(mp.plan_name, 'Starter') AS plan_name,
+             COALESCE(mp.monthly_price_paisa, 150000) AS monthly_price_paisa,
+             t.status,
+             to_char(t.created_at, 'YYYY-MM-DD') AS start_date,
+             COALESCE(mp.client_limit, 500) AS client_limit,
+             to_char(mp.next_payment_date, 'YYYY-MM-DD') AS next_payment_date,
+             t.partial_due_cap_paisa, t.max_branches,
+             (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL AND is_inactive = false) AS active_clients,
+             (SELECT COUNT(*) FROM branches) AS total_branches
+      FROM tenants t
+      LEFT JOIN merchant_profiles mp ON mp.tenant_id = t.id
+      WHERE t.id = ${user.tenantId}`;
+    const [extraPack] = await tx<{ qty: string }[]>`
+      SELECT COALESCE(SUM(quantity), 0) AS qty FROM merchant_extra_services
+      WHERE tenant_id = ${user.tenantId} AND service_code = 'user_limit_pack' AND active = true`;
+    const branchBreakdown = await tx`
+      SELECT b.id AS "branchId", b.name AS "branchName", COUNT(cl.id)::int AS "clientCount"
+      FROM branches b
+      LEFT JOIN clients cl ON cl.branch_id = b.id AND cl.deleted_at IS NULL AND cl.is_inactive = false
+      GROUP BY b.id, b.name
+      ORDER BY b.name`;
+    const invoices = await tx<{
+      id: string; description: string; amount_paisa: string; status: string; paid_at: string;
+    }[]>`
+      SELECT id, description, amount_paisa, status, paid_at
+      FROM platform_payments ORDER BY paid_at DESC LIMIT 50`;
+
+    const clientLimit = Number(plan?.client_limit ?? 500) + Number(extraPack?.qty ?? 0) * 100;
+    const usedClients = Number(plan?.active_clients ?? 0);
+    return {
+      planName: plan?.plan_name ?? "Starter",
+      monthlyPricePaisa: Number(plan?.monthly_price_paisa ?? 150000),
+      planStatus: plan?.status === "suspended" ? "expired" : "active",
+      startDate: plan?.start_date ?? null,
+      clientLimit,
+      activeClientsAllBranches: usedClients,
+      remainingClients: Math.max(0, clientLimit - usedClients),
+      maxBranches: plan?.max_branches ?? null,
+      totalBranches: Number(plan?.total_branches ?? 1),
+      partialDueCapPaisa: Number(plan?.partial_due_cap_paisa ?? 20000),
+      nextPaymentDate: plan?.next_payment_date ?? null,
+      branchBreakdown,
+      invoices: invoices.map((i, idx) => ({
+        id: i.id,
+        invoiceNumber: `INV-${String(invoices.length - idx).padStart(4, "0")}`,
+        description: i.description,
+        amountPaisa: Number(i.amount_paisa ?? 0),
+        status: i.status,
+        paidAt: i.paid_at,
+      })),
+    };
+  });
+  return c.json(data);
+});
+
+profileSettings.get("/settings/invoices/:id/pdf", requirePermission("settings.view"), async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can download platform invoices" });
+  }
+  const id = c.req.param("id");
+  const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [inv] = await tx<{ id: string; description: string; amount_paisa: string; status: string; paid_at: string }[]>`
+      SELECT id, description, amount_paisa, status, to_char(paid_at, 'YYYY-MM-DD') AS paid_at
+      FROM platform_payments WHERE id = ${id}`;
+    if (!inv) return null;
+    const [mp] = await tx<{ company_name: string }[]>`SELECT company_name FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
+    return { ...inv, companyName: mp?.company_name || "Merchant" };
+  });
+  if (!row) throw new HTTPException(404, { message: "invoice not found" });
+
+  const lines = [
+    `ISP Billing Vendor Invoice`,
+    `Merchant: ${row.companyName}`,
+    `Invoice ID: ${row.id}`,
+    `Date: ${row.paid_at}`,
+    `Description: ${row.description}`,
+    `Amount: BDT ${(Number(row.amount_paisa) / 100).toFixed(2)}`,
+    `Status: ${row.status.toUpperCase()}`,
+  ];
+  const streamText = `BT /F1 12 Tf 50 750 Td 18 TL ${lines.map((l) => `(${l.replace(/[()\\]/g, "")}) Tj T*`).join(" ")} ET`;
+  const pdf = [
+    "%PDF-1.4",
+    "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+    "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+    "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj",
+    `4 0 obj << /Length ${streamText.length} >> stream\n${streamText}\nendstream endobj`,
+    "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj",
+    "xref\n0 6\n0000000000 65535 f \ntrailer << /Size 6 /Root 1 0 R >>\nstartxref\n0\n%%EOF",
+  ].join("\n");
+
+  c.header("content-type", "application/pdf");
+  c.header("content-disposition", `attachment; filename="invoice-${id.slice(0, 8)}.pdf"`);
+  return c.body(pdf);
+});
+
 profileSettings.get("/settings/extra-services", requirePermission("settings.view"), async (c) => {
   const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can access My Package and Extra Services" });
+  }
   const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
     SELECT c.code, c.name, c.description, c.price_paisa AS "pricePaisa",
            c.billing_cycle AS "billingCycle", c.stackable,
@@ -516,15 +770,30 @@ profileSettings.post(
   zValidator("json", z.object({ active: z.boolean(), quantity: z.number().int().min(1).max(100).default(1) })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
+    }
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can modify Extra Services" });
+    }
     const code = c.req.param("code");
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [cat] = await tx`SELECT code FROM extra_services_catalog WHERE code = ${code} AND active = true`;
+      const [cat] = await tx<{ code: string; name: string; price_paisa: string; stackable: boolean }[]>`
+        SELECT code, name, price_paisa, stackable FROM extra_services_catalog WHERE code = ${code} AND active = true`;
       if (!cat) throw new HTTPException(404, { message: "extra service not found" });
       await tx`
         INSERT INTO merchant_extra_services (tenant_id, service_code, active, quantity)
         VALUES (${user.tenantId}, ${code}, ${b.active}, ${b.quantity})
-        ON CONFLICT (tenant_id, service_code) DO UPDATE SET active = EXCLUDED.active, quantity = EXCLUDED.quantity`;
+        ON CONFLICT (tenant_id, service_code) DO UPDATE SET
+          active = EXCLUDED.active,
+          quantity = CASE WHEN ${cat.stackable && b.active} THEN merchant_extra_services.quantity + EXCLUDED.quantity ELSE EXCLUDED.quantity END`;
+      if (b.active && Number(cat.price_paisa) > 0) {
+        const totalPaisa = Number(cat.price_paisa) * b.quantity;
+        await tx`
+          INSERT INTO platform_payments (tenant_id, amount_paisa, description, status)
+          VALUES (${user.tenantId}, ${totalPaisa}, ${`${cat.name}${b.quantity > 1 ? ` x${b.quantity}` : ""}`}, 'paid')`;
+      }
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "settings.extra_service_toggled",

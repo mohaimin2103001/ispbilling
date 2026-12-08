@@ -28,6 +28,7 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const baseWhere = tx`
       (p.received_at AT TIME ZONE 'Asia/Dhaka')::date BETWEEN ${from}::date AND ${to}::date
+      AND p.is_reversed = false
       AND (${branchId}::uuid IS NULL OR cl.branch_id = ${branchId})
       AND (${popId}::uuid IS NULL OR cl.pop_id = ${popId})
       AND (${packageId}::uuid IS NULL OR cl.package_id = ${packageId})
@@ -102,28 +103,40 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
     const transactions = await tx<{
       id: string;
       receivedAt: string;
+      clientId: string;
       clientName: string;
       pppoeUsername: string;
+      isOnline: boolean;
       amountPaisa: string;
+      discountPaisa: string;
+      couponCode: string | null;
       source: string;
       method: string;
       receivingNumber: string | null;
       trxId: string | null;
+      reference: string | null;
+      transferId: string | null;
+      isTest: boolean;
       collectorName: string | null;
       receivedByName: string | null;
       receivedByRole: string | null;
       receivedByPanel: string | null;
     }[]>`
-      SELECT p.id, p.received_at AS "receivedAt", cl.name AS "clientName",
-             cl.pppoe_username AS "pppoeUsername", p.amount_paisa AS "amountPaisa",
+      SELECT p.id, p.received_at AS "receivedAt", cl.id AS "clientId", cl.name AS "clientName",
+             cl.pppoe_username AS "pppoeUsername", cl.is_online AS "isOnline",
+             p.amount_paisa AS "amountPaisa", p.discount_paisa AS "discountPaisa",
+             p.coupon_code AS "couponCode",
              p.channel AS source, p.method, p.receiving_number AS "receivingNumber",
-             p.trx_id AS "trxId", COALESCE(p.received_by_name, u.name) AS "collectorName",
+             p.trx_id AS "trxId", COALESCE(p.reference, it.reference) AS reference,
+             it.id AS "transferId", p.is_test AS "isTest",
+             COALESCE(p.received_by_name, u.name) AS "collectorName",
              COALESCE(p.received_by_name, u.name) AS "receivedByName",
              COALESCE(p.received_by_role, u.role) AS "receivedByRole",
              COALESCE(p.received_by_panel, CASE WHEN u.role IN ('reseller', 'sub_reseller') THEN 'reseller' ELSE 'merchant' END) AS "receivedByPanel"
       FROM payments p
       JOIN clients cl ON cl.id = p.client_id
       LEFT JOIN users u ON u.id = p.collector_id
+      LEFT JOIN incoming_transfers it ON it.payment_id = p.id
       WHERE ${baseWhere}
         AND (${source}::text IS NULL
              OR (${source} = 'cash' AND p.channel = 'manual')
@@ -147,6 +160,8 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       transactions: transactions.map((t) => ({
         ...t,
         amountPaisa: Number(t.amountPaisa),
+        discountPaisa: Number(t.discountPaisa ?? 0),
+        isGatewayOrPaySystem: t.source === "gateway" || t.source === "pay_system" || t.source === "webhook",
         receivedBy: t.receivedByName
           ? { name: t.receivedByName, role: t.receivedByRole, panel: t.receivedByPanel }
           : null,
