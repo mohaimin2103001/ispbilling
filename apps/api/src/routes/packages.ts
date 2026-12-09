@@ -31,17 +31,27 @@ const packageSchema = z.object({
   timeSchedules: z.array(timeScheduleSchema).default([]),
   burstEnabled: z.boolean().default(false),
   burstConfig: z.record(z.string(), z.unknown()).nullable().optional(),
+  applyToExistingClients: z.boolean().default(false),
 });
 
 packages.get("/", requirePermission("packages.view"), async (c) => {
+  const routerId = c.req.query("routerId") || null;
   const rows = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT id, name, price_paisa AS "pricePaisa", validity_days AS "validityDays",
-           real_speed_mbps AS "realSpeedMbps", display_speed_mbps AS "displaySpeedMbps",
-           bdix_speed_mbps AS "bdixSpeedMbps", mikrotik_profile AS "mikrotikProfile",
-           quota_type AS "quotaType", quota_mb AS "quotaMb", quota_action AS "quotaAction",
-           fup_speed_mbps AS "fupSpeedMbps", time_schedules AS "timeSchedules",
-           burst_enabled AS "burstEnabled", burst_config AS "burstConfig", active
-    FROM packages ORDER BY price_paisa`);
+    SELECT p.id, p.name, p.price_paisa AS "pricePaisa", p.validity_days AS "validityDays",
+           p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps",
+           p.bdix_speed_mbps AS "bdixSpeedMbps", p.mikrotik_profile AS "mikrotikProfile",
+           p.quota_type AS "quotaType", p.quota_mb AS "quotaMb", p.quota_action AS "quotaAction",
+           p.fup_speed_mbps AS "fupSpeedMbps", p.time_schedules AS "timeSchedules",
+           p.burst_enabled AS "burstEnabled", p.burst_config AS "burstConfig", p.active,
+           (SELECT COUNT(*)::int FROM clients cl
+            WHERE cl.package_id = p.id
+              AND cl.deleted_at IS NULL
+              AND (${routerId}::uuid IS NULL OR cl.router_id = ${routerId}::uuid)) AS "totalClients"
+    FROM packages p
+    WHERE (${routerId}::uuid IS NULL
+           OR EXISTS (SELECT 1 FROM router_ppp_profiles rp WHERE rp.package_id = p.id AND rp.router_id = ${routerId}::uuid AND rp.selected_for_sync = true)
+           OR EXISTS (SELECT 1 FROM clients cl WHERE cl.package_id = p.id AND cl.router_id = ${routerId}::uuid AND cl.deleted_at IS NULL))
+    ORDER BY p.price_paisa`);
   return c.json({ items: rows });
 });
 
@@ -97,8 +107,21 @@ packages.patch("/:id", requirePermission("packages.manage"), zValidator("json", 
         burst_config = COALESCE(${b.burstConfig ? tx.json(b.burstConfig as unknown as never) : null}, burst_config)
       WHERE id = ${id}
       RETURNING id`;
-    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "package.updated", entity: "package", entityId: id, diff: b });
-    return r;
+    let appliedClients = 0;
+    if (b.applyToExistingClients && b.priceTaka !== undefined) {
+      const [cnt] = await tx<{ n: number }[]>`
+        SELECT COUNT(*)::int AS n FROM clients
+        WHERE tenant_id = ${user.tenantId} AND package_id = ${id} AND deleted_at IS NULL AND client_type <> 'free'`;
+      appliedClients = cnt?.n ?? 0;
+    }
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "package.updated",
+      entity: "package",
+      entityId: id,
+      diff: { ...b, appliedClients },
+    });
+    return { ...(r as Record<string, unknown>), appliedClients };
   });
   return c.json(updated);
 });
