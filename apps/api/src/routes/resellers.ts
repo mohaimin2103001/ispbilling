@@ -63,7 +63,7 @@ resellers.get("/eligible-packages", requirePermission("resellers.view"), async (
       FROM packages
       WHERE active = true
       ORDER BY name`;
-    const olts = await tx`SELECT id, name, vendor, host FROM olts ORDER BY name`;
+    const olts = await tx`SELECT id, name, brand AS vendor, host FROM olts ORDER BY name`;
     return {
       routers,
       packages: packages.map((p: any) => ({ ...p, pricePaisa: Number(p.pricePaisa) })),
