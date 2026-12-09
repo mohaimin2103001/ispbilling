@@ -1393,6 +1393,8 @@ const DICT = {
     billingSystemLabel: "বিলিং সিস্টেম",
     regularStatus: "সাধারণ",
     clientIdCol: "ক্লায়েন্ট ID",
+    showPasswordLabel: "পাসওয়ার্ড দেখান",
+    hidePasswordLabel: "পাসওয়ার্ড লুকান",
   },
   en: {
     appName: "AutoNovaQ ISP Billing",
@@ -2784,6 +2786,8 @@ const DICT = {
     billingSystemLabel: "Billing System",
     regularStatus: "Regular",
     clientIdCol: "Client ID",
+    showPasswordLabel: "Show password",
+    hidePasswordLabel: "Hide password",
   },
 } as const;
 

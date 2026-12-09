@@ -101,7 +101,11 @@ td{padding:12px 14px;border-top:1px solid var(--line)}
 .login-card h2{margin-bottom:6px}
 .login-card label{display:block;font-weight:600;margin:14px 0 6px;font-size:14px}
 .login-card input{width:100%;padding:10px 14px;border:1px solid var(--line);border-radius:11px;background:var(--surface2);color:var(--ink);font-size:15px}
-.login-card button{width:100%;margin-top:18px;background:var(--green-600);color:#fff;border:0;border-radius:11px;font-weight:700;font-size:15px}
+.login-card button[type="submit"]{width:100%;margin-top:18px;background:var(--green-600);color:#fff;border:0;border-radius:11px;font-weight:700;font-size:15px}
+.pw-input-wrap{position:relative;display:flex;align-items:center}
+.pw-input-wrap input{padding-right:42px}
+.pw-eye-btn{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:32px;height:32px;min-height:32px;border:0;border-radius:8px;background:transparent;color:var(--muted);display:inline-grid;place-items:center;padding:0}
+.pw-eye-btn:hover{background:var(--surface);color:var(--ink)}
 
 @media (max-width: 860px){
   .sidebar{display:none}
