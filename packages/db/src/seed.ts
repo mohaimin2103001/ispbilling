@@ -69,6 +69,15 @@ export async function seedDemoMerchant(
       INSERT INTO packages (tenant_id, name, price_paisa, real_speed_mbps, display_speed_mbps, bdix_speed_mbps, mikrotik_profile, burst_enabled)
       VALUES (${boot.tenantId}, 'Pro 20Mbps', 100000, 20, 25, 100, 'prof-20m', true) RETURNING id`;
 
+    await tx`
+      INSERT INTO router_ppp_profiles (tenant_id, router_id, profile_name, selected_for_sync, package_id)
+      VALUES
+        (${boot.tenantId}, ${router!.id}, 'prof-10m', true, ${pkg10!.id}),
+        (${boot.tenantId}, ${router!.id}, 'prof-20m', true, ${pkg20!.id})
+      ON CONFLICT (router_id, profile_name) DO UPDATE SET
+        selected_for_sync = true,
+        package_id = EXCLUDED.package_id`;
+
     const specs = [
       { key: "active", code: "C-00001", name: "Active User", phone: "+8801711000001", pppoe: "user_active", status: "active", type: "regular", due: 0, blocked: false, inactive: false, mac: false, macAddr: null },
       { key: "due", code: "C-00002", name: "Due User", phone: "+8801711000002", pppoe: "user_due", status: "due", type: "regular", due: 50000, blocked: false, inactive: false, mac: false, macAddr: null },

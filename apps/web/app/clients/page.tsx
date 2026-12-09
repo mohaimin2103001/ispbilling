@@ -130,6 +130,7 @@ export default function ClientsPage() {
   const [bulkAction, setBulkAction] = useState("");
   const [bulkValue, setBulkValue] = useState("");
   const [bulkPreview, setBulkPreview] = useState<BulkPreviewResp | null>(null);
+  const [bulkPackages, setBulkPackages] = useState<{ id: string; name: string; pricePaisa?: number }[]>([]);
   const [bulkResult, setBulkResult] = useState<BulkRunResp | null>(null);
   const [bulkRunning, setBulkRunning] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -548,10 +549,18 @@ export default function ClientsPage() {
     try {
       setBulkValue("");
       setBulkResult(null);
-      const prev = await api<BulkPreviewResp>("/v1/merchant/clients/bulk/preview", {
-        method: "POST",
-        json: { action: bulkAction, clientIds: selectedIds },
-      });
+      const [prev, pkgResp] = await Promise.all([
+        api<BulkPreviewResp>("/v1/merchant/clients/bulk/preview", {
+          method: "POST",
+          json: { action: bulkAction, clientIds: selectedIds },
+        }),
+        bulkAction === "package_change"
+          ? api<{ items: typeof bulkPackages }>(`/v1/merchant/packages?clientIds=${encodeURIComponent(selectedIds.join(","))}`)
+          : Promise.resolve({ items: [] as typeof bulkPackages }),
+      ]);
+      if (bulkAction === "package_change") {
+        setBulkPackages(pkgResp.items ?? []);
+      }
       setBulkPreview(prev);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
@@ -1014,12 +1023,17 @@ export default function ClientsPage() {
                   <label>{t(lang, "dayOfMonthLabel")}<input type="number" min={1} max={28} value={bulkValue} onChange={(e) => setBulkValue(e.target.value)} /></label>
                 )}
                 {bulkPreview.action === "package_change" && (
-                  <label>{t(lang, "packageLabel")}
-                    <select value={bulkValue} onChange={(e) => setBulkValue(e.target.value)}>
-                      <option value="">{t(lang, "selectShort")}</option>
-                      {packages.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                    </select>
-                  </label>
+                  <>
+                    <label>{t(lang, "packageLabel")}
+                      <select value={bulkValue} onChange={(e) => setBulkValue(e.target.value)}>
+                        <option value="">{t(lang, "selectShort")}</option>
+                        {bulkPackages.map((p) => <option key={p.id} value={p.id}>{p.name}{p.pricePaisa != null ? ` (${formatMoney(p.pricePaisa, lang)})` : ""}</option>)}
+                      </select>
+                    </label>
+                    {bulkPackages.length === 0 && (
+                      <div style={{ fontSize: 12.5, color: "var(--amber)" }}>{t(lang, "bulkNoCommonPackagesMsg")}</div>
+                    )}
+                  </>
                 )}
                 {bulkPreview.action === "zone_transfer" && (
                   <label>{t(lang, "zoneLabel")}

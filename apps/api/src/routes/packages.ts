@@ -1,4 +1,4 @@
-import { appendActivity, tenantTx } from "@isp/db";
+import { appendActivity, getEligiblePackagesForClient, getEligiblePackagesForClients, tenantTx } from "@isp/db";
 import { takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -35,8 +35,29 @@ const packageSchema = z.object({
 });
 
 packages.get("/", requirePermission("packages.view"), async (c) => {
+  const user = c.get("user");
+  const clientId = c.req.query("clientId")?.trim() || null;
+  const clientIdsRaw = c.req.query("clientIds")?.trim() || "";
   const routerId = c.req.query("routerId") || null;
-  const rows = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+
+  if (clientId) {
+    const items = await tenantTx(c.get("deps").sql, user, (tx) =>
+      getEligiblePackagesForClient(tx, user.tenantId, clientId),
+    );
+    return c.json({ items });
+  }
+  if (clientIdsRaw) {
+    const ids = clientIdsRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s));
+    const items = await tenantTx(c.get("deps").sql, user, (tx) =>
+      getEligiblePackagesForClients(tx, user.tenantId, ids),
+    );
+    return c.json({ items });
+  }
+
+  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx`
     SELECT p.id, p.name, p.price_paisa AS "pricePaisa", p.validity_days AS "validityDays",
            p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps",
            p.bdix_speed_mbps AS "bdixSpeedMbps", p.mikrotik_profile AS "mikrotikProfile",

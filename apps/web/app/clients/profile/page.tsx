@@ -88,6 +88,7 @@ interface ProfileResponse {
     liveTxBps?: number | null;
   };
   clientNotes: NoteItem[];
+  eligiblePackages?: { id: string; name: string; pricePaisa: string | number; realSpeedMbps?: number; displaySpeedMbps?: number }[];
   activities?: ActivityItem[];
   opticalHistory?: { granularity: string; rxPowerDbm: number | null; txPowerDbm: number | null; recordedAt: string }[];
   money: { billPaisa: number; duePaisa: number; advancePaisa: number };
@@ -154,7 +155,6 @@ export default function ClientProfilePage() {
   const [hwThana, setHwThana] = useState("");
 
   // Extended states for remaining 23 actions & logs
-  const [packages, setPackages] = useState<{ id: string; name: string; pricePaisa: number }[]>([]);
   const [ipLogs, setIpLogs] = useState<IpLogItem[]>([]);
   const [extendDays, setExtendDays] = useState("3");
   const [newPkgId, setNewPkgId] = useState("");
@@ -200,7 +200,13 @@ export default function ClientProfilePage() {
 
   const load = useCallback((id: string) => {
     api<ProfileResponse>(`/v1/merchant/clients/${id}/profile`)
-      .then((res) => { setData(res); setErr(null); })
+      .then((res) => {
+        setData(res);
+        setErr(null);
+        const elig = res.eligiblePackages ?? [];
+        const curId = String(res.client?.packageId ?? "");
+        setNewPkgId((prev) => (prev && elig.some((p) => p.id === prev) ? prev : elig.some((p) => p.id === curId) ? curId : ""));
+      })
       .catch((e: Error) => setErr(e.message));
     api<{ items: IpLogItem[] }>(`/v1/merchant/ip-logs/client/${id}`)
       .then((r) => setIpLogs(r.items))
@@ -222,7 +228,6 @@ export default function ClientProfilePage() {
     api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy/options")
       .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); })
       .catch(() => {});
-    api<{ items: typeof packages }>("/v1/merchant/packages").then((r) => setPackages(r.items)).catch(() => {});
     if (act === "due" || act === "advance" || act === "discount" || act === "transfer" || act === "extend" || act === "package" || act === "password" || act === "cycle" || act === "location" || act === "sms") {
       setActiveModal(act);
     } else if (act === "ip" || act === "activity" || act === "payments") {
@@ -459,7 +464,15 @@ export default function ClientProfilePage() {
                     {data.client.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")}
                   </button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setErr(null); setActiveModal("extend"); }}>{t(lang, "extendExpireBtn")}</button>
-                  <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setNewPkgId(String(data.client.packageId ?? "")); setWaiveDiff(false); setErr(null); setActiveModal("package"); }}>{t(lang, "packageChangeBtn")}</button>
+                  <button type="button" className="sc-btn" onClick={() => {
+                    setProfMenuOpen(false);
+                    const curPkgId = String(data.client.packageId ?? "");
+                    const elig = data.eligiblePackages ?? [];
+                    setNewPkgId(elig.some((p) => p.id === curPkgId) ? curPkgId : "");
+                    setWaiveDiff(false);
+                    setErr(null);
+                    setActiveModal("package");
+                  }}>{t(lang, "packageChangeBtn")}</button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); quickPost("/v1/merchant/online/session-clear", t(lang, "sessionClearBtn"), { clientId }); }}>{t(lang, "sessionClearBtn")}</button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); quickPost(`/v1/merchant/clients/${clientId}/push-secret`, t(lang, "mikrotikResyncBtn")); }}>{t(lang, "mikrotikResyncBtn")}</button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setRevealedPass(null); setNewPppoePass(""); setErr(null); setActiveModal("password"); }}>{t(lang, "pppoePassBtn")}</button>
@@ -1145,12 +1158,24 @@ export default function ClientProfilePage() {
               await quickPost(`/v1/merchant/clients/${clientId}/package-change`, t(lang, "packageChangeBtn"), { packageId: newPkgId, waiveDifference: waiveDiff });
               setActiveModal(null);
             }}>
+              <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                {data.client.routerId
+                  ? `${t(lang, "mikrotikRouter")}: ${String(data.client.routerName ?? "—")}`
+                  : `${t(lang, "ownerLabel")}: ${String(data.client.ownerName ?? "Merchant")}`}
+              </div>
               <label>{t(lang, "packageLabel")}
                 <select required value={newPkgId} onChange={(e) => setNewPkgId(e.target.value)}>
                   <option value="">{t(lang, "selectShort")}</option>
-                  {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatMoney(p.pricePaisa, lang)})</option>)}
+                  {(data.eligiblePackages ?? []).map((p) => (
+                    <option key={p.id} value={p.id}>{p.name} ({formatMoney(p.pricePaisa, lang)})</option>
+                  ))}
                 </select>
               </label>
+              {(data.eligiblePackages ?? []).length === 0 && (
+                <div style={{ fontSize: 12.5, color: "var(--amber)" }}>
+                  {data.client.routerId ? t(lang, "noRouterSyncedPackagesMsg") : t(lang, "noOwnerPermittedPackagesMsg")}
+                </div>
+              )}
               {me?.role === "merchant" && (
                 <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <input type="checkbox" checked={waiveDiff} onChange={(e) => setWaiveDiff(e.target.checked)} />

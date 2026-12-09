@@ -703,6 +703,9 @@ const DICT = {
     clientPkgCol: "প্যাকেজ",
     zoneCol: "জোন",
     confirmActionBtn: "নিশ্চিত করুন",
+    noRouterSyncedPackagesMsg: "এই ক্লায়েন্ট যে MikroTik-এ আছে তাতে কোনো সিঙ্ক করা প্যাকেজ নেই।",
+    noOwnerPermittedPackagesMsg: "এই ক্লায়েন্টের মালিকের জন্য কোনো অনুমোদিত প্যাকেজ পাওয়া যায়নি।",
+    bulkNoCommonPackagesMsg: "নির্বাচিত ক্লায়েন্টদের জন্য কোনো অভিন্ন অনুমোদিত প্যাকেজ পাওয়া যায়নি (ভিন্ন MikroTik বা সিঙ্ক করা প্যাকেজ নেই)।",
     // PPPoE Clients Redesign + Imports + Bandwidth + Alerts + BTRC
     pppoeClientsTitle: "PPPoE ক্লায়েন্ট",
     totalBillLabel: "মোট বিল",
@@ -2109,6 +2112,9 @@ const DICT = {
     clientPkgCol: "Package",
     zoneCol: "Zone",
     confirmActionBtn: "Confirm",
+    noRouterSyncedPackagesMsg: "No synced packages found on this client's current MikroTik router.",
+    noOwnerPermittedPackagesMsg: "No permitted packages found for this client's owner.",
+    bulkNoCommonPackagesMsg: "No common eligible package found for the selected clients (different MikroTik routers or no synced packages).",
     // PPPoE Clients Redesign + Imports + Bandwidth + Alerts + BTRC
     pppoeClientsTitle: "PPPoE Clients",
     totalBillLabel: "Total Bill",

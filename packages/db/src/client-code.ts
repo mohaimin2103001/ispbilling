@@ -211,3 +211,172 @@ export async function syncClientFiberInventory(
   }
   return { deltaMeters: diff, itemTypeId: item.id };
 }
+
+export interface EligiblePackageRow {
+  id: string;
+  name: string;
+  pricePaisa: string;
+  validityDays: number;
+  realSpeedMbps: number;
+  displaySpeedMbps: number;
+  bdixSpeedMbps: number | null;
+  mikrotikProfile: string;
+  active: boolean;
+}
+
+async function queryRouterSyncedPackages(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+): Promise<EligiblePackageRow[]> {
+  return tx<EligiblePackageRow[]>`
+    SELECT DISTINCT p.id, p.name, p.price_paisa AS "pricePaisa", p.validity_days AS "validityDays",
+           p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps",
+           p.bdix_speed_mbps AS "bdixSpeedMbps", p.mikrotik_profile AS "mikrotikProfile", p.active
+    FROM packages p
+    JOIN router_ppp_profiles rp
+      ON rp.package_id = p.id
+     AND rp.router_id = ${routerId}
+     AND rp.tenant_id = ${tenantId}
+     AND rp.selected_for_sync = true
+    WHERE p.tenant_id = ${tenantId} AND p.active = true
+    ORDER BY p.price_paisa ASC, p.name ASC`;
+}
+
+async function getEligiblePackagesForRouterOrOwner(
+  tx: Tx,
+  tenantId: string,
+  scope: { routerId: string | null; resellerId: string | null; subResellerId: string | null },
+): Promise<EligiblePackageRow[]> {
+  if (scope.routerId) {
+    return queryRouterSyncedPackages(tx, tenantId, scope.routerId);
+  }
+
+  const ownerId = scope.subResellerId ?? scope.resellerId ?? null;
+  if (ownerId) {
+    const [rp] = await tx<{
+      has_own_mikrotik: boolean;
+      allowed_router_id: string | null;
+      allowed_package_ids: string[] | null;
+    }[]>`
+      SELECT has_own_mikrotik, allowed_router_id, allowed_package_ids
+      FROM reseller_profiles
+      WHERE user_id = ${ownerId} AND tenant_id = ${tenantId}
+      LIMIT 1`;
+
+    const ownPkgIds = rp?.allowed_package_ids ?? [];
+    if (ownPkgIds.length > 0) {
+      return tx<EligiblePackageRow[]>`
+        SELECT p.id, p.name, p.price_paisa AS "pricePaisa", p.validity_days AS "validityDays",
+               p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps",
+               p.bdix_speed_mbps AS "bdixSpeedMbps", p.mikrotik_profile AS "mikrotikProfile", p.active
+        FROM packages p
+        WHERE p.tenant_id = ${tenantId} AND p.active = true AND p.id = ANY(${ownPkgIds}::uuid[])
+        ORDER BY p.price_paisa ASC, p.name ASC`;
+    }
+
+    if (scope.subResellerId && scope.resellerId && scope.subResellerId !== scope.resellerId) {
+      const [parentRp] = await tx<{
+        has_own_mikrotik: boolean;
+        allowed_router_id: string | null;
+        allowed_package_ids: string[] | null;
+      }[]>`
+        SELECT has_own_mikrotik, allowed_router_id, allowed_package_ids
+        FROM reseller_profiles
+        WHERE user_id = ${scope.resellerId} AND tenant_id = ${tenantId}
+        LIMIT 1`;
+      const parentPkgIds = parentRp?.allowed_package_ids ?? [];
+      if (parentPkgIds.length > 0) {
+        return tx<EligiblePackageRow[]>`
+          SELECT p.id, p.name, p.price_paisa AS "pricePaisa", p.validity_days AS "validityDays",
+                 p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps",
+                 p.bdix_speed_mbps AS "bdixSpeedMbps", p.mikrotik_profile AS "mikrotikProfile", p.active
+          FROM packages p
+          WHERE p.tenant_id = ${tenantId} AND p.active = true AND p.id = ANY(${parentPkgIds}::uuid[])
+          ORDER BY p.price_paisa ASC, p.name ASC`;
+      }
+      if (parentRp && !parentRp.has_own_mikrotik && parentRp.allowed_router_id) {
+        return queryRouterSyncedPackages(tx, tenantId, parentRp.allowed_router_id);
+      }
+    }
+
+    if (rp && !rp.has_own_mikrotik) {
+      if (rp.allowed_router_id) {
+        return queryRouterSyncedPackages(tx, tenantId, rp.allowed_router_id);
+      }
+      return [];
+    }
+  }
+
+  return tx<EligiblePackageRow[]>`
+    SELECT p.id, p.name, p.price_paisa AS "pricePaisa", p.validity_days AS "validityDays",
+           p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps",
+           p.bdix_speed_mbps AS "bdixSpeedMbps", p.mikrotik_profile AS "mikrotikProfile", p.active
+    FROM packages p
+    WHERE p.tenant_id = ${tenantId} AND p.active = true
+    ORDER BY p.price_paisa ASC, p.name ASC`;
+}
+
+/**
+ * Returns packages eligible for Package Change on a single client:
+ * - If assigned to a MikroTik router: ONLY packages synced from that router (`router_ppp_profiles.selected_for_sync = true`).
+ * - If not on any MikroTik (MAC type / unpushed): packages permitted for that client's owner.
+ */
+export async function getEligiblePackagesForClient(
+  tx: Tx,
+  tenantId: string,
+  clientId: string,
+): Promise<EligiblePackageRow[]> {
+  const [cl] = await tx<{
+    router_id: string | null;
+    reseller_id: string | null;
+    sub_reseller_id: string | null;
+  }[]>`
+    SELECT router_id, reseller_id, sub_reseller_id
+    FROM clients
+    WHERE id = ${clientId} AND tenant_id = ${tenantId} AND deleted_at IS NULL
+    LIMIT 1`;
+  if (!cl) return [];
+  return getEligiblePackagesForRouterOrOwner(tx, tenantId, {
+    routerId: cl.router_id,
+    resellerId: cl.reseller_id,
+    subResellerId: cl.sub_reseller_id,
+  });
+}
+
+/**
+ * Returns the intersection of eligible packages across a set of clients (for Bulk Package Change).
+ */
+export async function getEligiblePackagesForClients(
+  tx: Tx,
+  tenantId: string,
+  clientIds: string[],
+): Promise<EligiblePackageRow[]> {
+  if (clientIds.length === 0) return [];
+  const scopes = await tx<{
+    router_id: string | null;
+    reseller_id: string | null;
+    sub_reseller_id: string | null;
+  }[]>`
+    SELECT DISTINCT router_id, reseller_id, sub_reseller_id
+    FROM clients
+    WHERE tenant_id = ${tenantId} AND deleted_at IS NULL AND id = ANY(${clientIds}::uuid[])`;
+  if (scopes.length === 0) return [];
+
+  let intersected: EligiblePackageRow[] | null = null;
+  for (const sc of scopes) {
+    const list = await getEligiblePackagesForRouterOrOwner(tx, tenantId, {
+      routerId: sc.router_id,
+      resellerId: sc.reseller_id,
+      subResellerId: sc.sub_reseller_id,
+    });
+    if (intersected === null) {
+      intersected = list;
+    } else {
+      const allowedIds = new Set(list.map((p) => p.id));
+      intersected = intersected.filter((p) => allowedIds.has(p.id));
+    }
+    if (intersected.length === 0) return [];
+  }
+  return intersected ?? [];
+}

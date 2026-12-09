@@ -327,4 +327,146 @@ describe("Work of 2026-12-09 Integration Checks (Parts 1-16)", () => {
     expect(prof.status).toBe(200);
     expect(Array.isArray(((await prof.json()) as { items: unknown[] }).items)).toBe(true);
   });
+
+  it("Package Change eligibility: router clients see ONLY their MikroTik synced packages; no-router clients see owner permitted packages", async () => {
+    const h = { "content-type": "application/json", cookie };
+    // 1. Create Router A & Router B
+    const mkRouter = async (name: string, host: string) => {
+      const r = await app.request("/v1/merchant/routers", {
+        method: "POST",
+        headers: h,
+        body: JSON.stringify({ name, host, port: 8728, username: "admin", password: "pw", apiType: "routeros_v7" }),
+      });
+      expect(r.status).toBe(201);
+      return ((await r.json()) as { id: string }).id;
+    };
+    const routerA = await mkRouter("PkgFilter-Router-A", "10.99.1.1");
+    const routerB = await mkRouter("PkgFilter-Router-B", "10.99.1.2");
+
+    // 2. Create 3 isolated packages: Pkg A1, Pkg A2 (on Router A), Pkg B1 (on Router B)
+    const mkPkg = async (name: string, priceTaka: number, speed: number) => {
+      const p = await app.request("/v1/merchant/packages", {
+        method: "POST",
+        headers: h,
+        body: JSON.stringify({
+          name,
+          priceTaka,
+          validityDays: 30,
+          realSpeedMbps: speed,
+          displaySpeedMbps: speed,
+          mikrotikProfile: name,
+        }),
+      });
+      expect(p.status).toBe(201);
+      return ((await p.json()) as { id: string }).id;
+    };
+    const pkgA1 = await mkPkg("RouterA-10M", 600, 10);
+    const pkgA2 = await mkPkg("RouterA-20M", 900, 20);
+    const pkgB1 = await mkPkg("RouterB-50M", 1500, 50);
+
+    // 3. Link synced PPP profiles strictly to respective routers
+    await tenantTx(db.admin, { tenantId }, async (tx) => {
+      await tx`
+        INSERT INTO router_ppp_profiles (tenant_id, router_id, profile_name, selected_for_sync, package_id)
+        VALUES
+          (${tenantId}, ${routerA}, 'RouterA-10M', true, ${pkgA1}),
+          (${tenantId}, ${routerA}, 'RouterA-20M', true, ${pkgA2}),
+          (${tenantId}, ${routerB}, 'RouterB-50M', true, ${pkgB1})`;
+    });
+
+    // 4. Create Client 1 on Router A
+    const c1Res = await app.request("/v1/merchant/clients/less-info", {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({
+        pppoeUsername: "router_a_u1",
+        pppoePassword: "pw1234",
+        name: "Router A Client",
+        phone: "01755556661",
+        packageId: pkgA1,
+        expireDate: "2026-12-30",
+      }),
+    });
+    expect(c1Res.status).toBe(201);
+    const cid1 = ((await c1Res.json()) as { id: string }).id;
+    await tenantTx(db.admin, { tenantId }, (tx) => tx`UPDATE clients SET router_id = ${routerA} WHERE id = ${cid1}`);
+
+    // Profile & /packages?clientId= return ONLY [Pkg A1, Pkg A2]
+    const prof1 = await app.request(`/v1/merchant/clients/${cid1}/profile`, { headers: { cookie } });
+    expect(prof1.status).toBe(200);
+    const elig1 = ((await prof1.json()) as { eligiblePackages: { id: string; name: string }[] }).eligiblePackages;
+    expect(elig1.map((x) => x.id).sort()).toEqual([pkgA1, pkgA2].sort());
+    expect(elig1.some((x) => x.id === pkgB1)).toBe(false);
+
+    const qp1 = await app.request(`/v1/merchant/packages?clientId=${cid1}`, { headers: { cookie } });
+    expect(qp1.status).toBe(200);
+    expect(((await qp1.json()) as { items: { id: string }[] }).items.map((x) => x.id).sort()).toEqual([pkgA1, pkgA2].sort());
+
+    // Changing Client 1 to Router B's package MUST be rejected (400); changing to Pkg A2 succeeds
+    const badChg = await app.request(`/v1/merchant/clients/${cid1}/package-change`, {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({ packageId: pkgB1, waiveDifference: true }),
+    });
+    expect(badChg.status).toBe(400);
+
+    const okChg = await app.request(`/v1/merchant/clients/${cid1}/package-change`, {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({ packageId: pkgA2, waiveDifference: true }),
+    });
+    expect(okChg.status).toBe(200);
+
+    // 5. Reseller with allowedPackageIds = [pkgA2] owns MAC/unpushed Client 2 (router_id IS NULL)
+    const rsRes = await app.request("/v1/merchant/resellers", {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({
+        name: "PkgLimit Reseller",
+        email: "pkglimit_rs@autonovaq.test",
+        password: "Password1!",
+        billingModel: "prepaid_invoice",
+        commissionPercent: 10,
+        hasOwnMikrotik: false,
+        allowedPackageIds: [pkgA2],
+      }),
+    });
+    expect(rsRes.status).toBe(201);
+    const rsId = ((await rsRes.json()) as { id: string }).id;
+
+    const c2Res = await app.request("/v1/merchant/clients/less-info", {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({
+        pppoeUsername: "mac_nomikrotik_u2",
+        pppoePassword: "pw1234",
+        name: "MAC Owner Client",
+        phone: "01755556662",
+        packageId: pkgA2,
+        expireDate: "2026-12-30",
+      }),
+    });
+    expect(c2Res.status).toBe(201);
+    const cid2 = ((await c2Res.json()) as { id: string }).id;
+    await tenantTx(db.admin, { tenantId }, (tx) => tx`
+      UPDATE clients SET router_id = NULL, is_mac_user = true, reseller_id = ${rsId} WHERE id = ${cid2}`);
+
+    const prof2 = await app.request(`/v1/merchant/clients/${cid2}/profile`, { headers: { cookie } });
+    expect(prof2.status).toBe(200);
+    const elig2 = ((await prof2.json()) as { eligiblePackages: { id: string }[] }).eligiblePackages;
+    expect(elig2.map((x) => x.id)).toEqual([pkgA2]);
+
+    // Switching Client 2 to unpermitted pkgA1 is rejected (400)
+    const badResellerChg = await app.request(`/v1/merchant/clients/${cid2}/package-change`, {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({ packageId: pkgA1, waiveDifference: true }),
+    });
+    expect(badResellerChg.status).toBe(400);
+
+    // Bulk package intersection across [cid1 (Router A: A1, A2), cid2 (Owner: A2)] -> [A2]
+    const bulkQp = await app.request(`/v1/merchant/packages?clientIds=${cid1},${cid2}`, { headers: { cookie } });
+    expect(bulkQp.status).toBe(200);
+    expect(((await bulkQp.json()) as { items: { id: string }[] }).items.map((x) => x.id)).toEqual([pkgA2]);
+  });
 });

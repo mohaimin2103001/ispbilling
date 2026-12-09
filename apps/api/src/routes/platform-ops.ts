@@ -1,4 +1,4 @@
-import { appendActivity, collectPaymentV2, enqueue, tenantTx, type PaymentMethodV2 } from "@isp/db";
+import { appendActivity, collectPaymentV2, enqueue, getEligiblePackagesForClient, tenantTx, type PaymentMethodV2 } from "@isp/db";
 import { dhakaToday, matchTransfer, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -505,6 +505,12 @@ platformOps.post(
         if (b.action === "expire_update" && b.expireDate) {
           await tx`UPDATE clients SET expires_on = ${b.expireDate}, version = version + 1 WHERE id = ${cid}`;
         } else if (b.action === "package_change" && b.packageId) {
+          const eligible = await getEligiblePackagesForClient(tx, user.tenantId, cid);
+          if (!eligible.some((p) => p.id === b.packageId)) {
+            skipped++;
+            errors.push({ clientId: cid, reasonKey: "package_not_available_on_mikrotik" });
+            continue;
+          }
           await tx`UPDATE clients SET package_id = ${b.packageId}, version = version + 1 WHERE id = ${cid}`;
         } else if (b.action === "line_disable") {
           await tx`UPDATE clients SET status = 'expired', version = version + 1 WHERE id = ${cid}`;
@@ -895,6 +901,10 @@ platformOps.post(
       const [cl] = await tx<{ package_id: string }[]>`SELECT package_id FROM clients WHERE id = ${b.clientId} AND deleted_at IS NULL`;
       if (!cl) throw new HTTPException(404, { message: "client not found" });
       if (cl.package_id === b.toPackageId) throw new HTTPException(400, { message: "Client is already on that package" });
+      const eligible = await getEligiblePackagesForClient(tx, user.tenantId, b.clientId);
+      if (!eligible.some((p) => p.id === b.toPackageId)) {
+        throw new HTTPException(400, { message: "Package is not available on this client's MikroTik or owner permissions" });
+      }
       const res = await tx`
         INSERT INTO package_change_requests (tenant_id, client_id, from_package_id, to_package_id, status)
         VALUES (${user.tenantId}, ${b.clientId}, ${cl.package_id}, ${b.toPackageId}, 'pending')
@@ -928,6 +938,10 @@ platformOps.post(
 
       await tx`UPDATE package_change_requests SET status = ${decision}, reviewed_by = ${user.userId} WHERE id = ${id}`;
       if (decision === "approved") {
+        const eligible = await getEligiblePackagesForClient(tx, user.tenantId, reqRow.client_id);
+        if (!eligible.some((p) => p.id === reqRow.to_package_id)) {
+          throw new HTTPException(400, { message: "Requested package is not synced on this client's MikroTik or permitted for the client's owner" });
+        }
         await tx`UPDATE clients SET package_id = ${reqRow.to_package_id}, version = version + 1 WHERE id = ${reqRow.client_id}`;
         await enqueue(tx, user.tenantId, "net.enable", { clientId: reqRow.client_id, reason: "portal_package_change_approved" });
       }

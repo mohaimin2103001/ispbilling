@@ -6,6 +6,7 @@ import {
   collectPaymentV2,
   createProRataFirstInvoice,
   enqueue,
+  getEligiblePackagesForClient,
   pushClientSecretLive,
   resolveHierarchyPath,
   resolveOwnerPromiseDays,
@@ -579,9 +580,12 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
            AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
          ORDER BY code ASC LIMIT 1) AS next_id`;
 
+    const eligiblePackages = await getEligiblePackagesForClient(tx, user.tenantId, id);
+
     return {
       cl,
       onu: onu ?? null,
+      eligiblePackages,
       opticalHistory,
       payments: payments.map((p) => ({
         id: p.id,
@@ -676,6 +680,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     sessionState,
     onu: data.onu,
     opticalHistory: data.opticalHistory,
+    eligiblePackages: data.eligiblePackages,
     payments: data.payments,
     tickets: data.tickets,
     activities: data.activities,
@@ -1281,6 +1286,11 @@ clientsV2.post(
               });
             }
           } else if (b.action === "package_change" && b.packageId) {
+            const eligible = await getEligiblePackagesForClient(tx, user.tenantId, cid);
+            if (!eligible.some((p) => p.id === b.packageId)) {
+              failures.push({ clientId: cid, reason: "package_not_available_on_client_mikrotik_or_owner" });
+              continue;
+            }
             await tx`UPDATE clients SET package_id = ${b.packageId}, version = version + 1 WHERE id = ${cid}`;
           } else if (b.action === "zone_transfer" && b.zoneId) {
             const h = await resolveHierarchyPath(tx, user.tenantId, { zoneId: b.zoneId });
@@ -2098,6 +2108,13 @@ clientsV2.post(
       const [newPkg] = await tx<{ id: string; price_paisa: string }[]>`
         SELECT id, price_paisa FROM packages WHERE id = ${b.packageId}`;
       if (!newPkg) throw new HTTPException(404, { message: "package not found" });
+
+      const eligible = await getEligiblePackagesForClient(tx, user.tenantId, id);
+      if (!eligible.some((p) => p.id === b.packageId)) {
+        throw new HTTPException(400, {
+          message: "Package is not synced on this client's MikroTik or permitted for the client's owner",
+        });
+      }
 
       const diffMonthly = Number(newPkg.price_paisa) - Number(cl.old_price);
       let proRataDiffPaisa = 0;
