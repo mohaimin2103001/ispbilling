@@ -32,19 +32,93 @@ interface AppShellCtx {
   lang: Lang;
   theme: "dark" | "light";
   toggleLang: () => void;
+  setLanguage: (next: Lang) => void;
   toggleTheme: () => void;
 }
 
 const Ctx = createContext<AppShellCtx>({
   me: null,
-  lang: "bn",
+  lang: "en",
   theme: "light",
   toggleLang: () => {},
+  setLanguage: () => {},
   toggleTheme: () => {},
 });
 
 export function useAppShell() {
   return useContext(Ctx);
+}
+
+/** Root provider mounted in layout.tsx so every page and Shell share live lang, theme & me state. */
+export function AppShellRoot({ children }: { children: ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [me, setMe] = useState<Me | null>(null);
+  const [lang, setLang] = useState<Lang>("en");
+  const [theme, setTheme] = useState<"dark" | "light">("light");
+
+  useEffect(() => {
+    const savedLang = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
+    if (savedLang === "bn" || savedLang === "en") setLang(savedLang);
+    const savedTheme = typeof window !== "undefined" ? localStorage.getItem("isp_theme") : null;
+    if (!pathname?.startsWith("/login") && (savedTheme === "dark" || savedTheme === "light")) {
+      setTheme(savedTheme);
+    } else if (pathname?.startsWith("/login")) {
+      setTheme("light");
+    }
+  }, [pathname]);
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.lang = lang;
+    }
+  }, [theme, lang]);
+
+  useEffect(() => {
+    if (pathname?.startsWith("/login")) return;
+    api<Me>("/v1/auth/me")
+      .then((u) => {
+        setMe(u);
+        const localLang = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
+        if (localLang === "bn" || localLang === "en") {
+          setLang(localLang);
+          if (u.lang !== localLang) {
+            api("/v1/auth/preferences", { method: "PATCH", json: { lang: localLang } }).catch(() => {});
+          }
+        } else if (u.lang === "bn" || u.lang === "en") {
+          setLang(u.lang);
+          if (typeof window !== "undefined") localStorage.setItem("isp_lang", u.lang);
+        }
+        const resolvedTheme = u.theme === "dark" ? "dark" : "light";
+        setTheme(resolvedTheme);
+        if (typeof window !== "undefined") localStorage.setItem("isp_theme", resolvedTheme);
+      })
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) router.replace("/login/");
+      });
+  }, [pathname, router]);
+
+  const setLanguage = (next: Lang) => {
+    setLang(next);
+    if (typeof window !== "undefined") localStorage.setItem("isp_lang", next);
+    api("/v1/auth/preferences", { method: "PATCH", json: { lang: next } }).catch(() => {});
+  };
+
+  const toggleLang = () => setLanguage(lang === "bn" ? "en" : "bn");
+
+  const toggleTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    if (typeof window !== "undefined") localStorage.setItem("isp_theme", next);
+    api("/v1/auth/preferences", { method: "PATCH", json: { theme: next } }).catch(() => {});
+  };
+
+  return (
+    <Ctx.Provider value={{ me, lang, theme, toggleLang, setLanguage, toggleTheme }}>
+      {children}
+    </Ctx.Provider>
+  );
 }
 
 interface BranchItem {
@@ -153,9 +227,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const router = useRouter();
-  const [me, setMe] = useState<Me | null>(null);
-  const [lang, setLang] = useState<Lang>("en");
-  const [theme, setTheme] = useState<"dark" | "light">("light");
+  const { me, lang, theme, toggleTheme, setLanguage } = useAppShell();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [openGroup, setOpenGroup] = useState<string | null>(() => findActiveGroupId(pathname, searchParams));
 
@@ -215,35 +287,15 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [branchErr, setBranchErr] = useState<string | null>(null);
 
   const loadContext = () => {
-    api<Me>("/v1/auth/me")
-      .then((u) => {
-        setMe(u);
-        const localLang = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
-        if (localLang === "bn" || localLang === "en") {
-          setLang(localLang);
-          if (u.lang !== localLang) {
-            api("/v1/auth/preferences", { method: "PATCH", json: { lang: localLang } }).catch(() => {});
-          }
-        } else if (u.lang === "bn" || u.lang === "en") {
-          setLang(u.lang);
-          if (typeof window !== "undefined") localStorage.setItem("isp_lang", u.lang);
-        }
-        const resolvedTheme = u.theme === "dark" ? "dark" : "light";
-        setTheme(resolvedTheme);
-        if (typeof window !== "undefined") localStorage.setItem("isp_theme", resolvedTheme);
-        if (u.branchId) setCurrentBranchId(u.branchId);
-        if (u.role !== "reseller" && u.role !== "sub_reseller" && u.role !== "retailer") {
-          api<{ currentBranchId: string | null; items: BranchItem[] }>("/v1/merchant/branches/accessible")
-            .then((b) => {
-              setBranches(b.items);
-              if (b.currentBranchId) setCurrentBranchId(b.currentBranchId);
-            })
-            .catch(() => {});
-        }
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) router.replace("/login/");
-      });
+    if (me?.branchId) setCurrentBranchId(me.branchId);
+    if (me && me.role !== "reseller" && me.role !== "sub_reseller" && me.role !== "retailer") {
+      api<{ currentBranchId: string | null; items: BranchItem[] }>("/v1/merchant/branches/accessible")
+        .then((b) => {
+          setBranches(b.items);
+          if (b.currentBranchId) setCurrentBranchId(b.currentBranchId);
+        })
+        .catch(() => {});
+    }
 
     api<{
       smsBalancePaisa: number;
@@ -299,11 +351,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   };
 
   useEffect(() => {
-    const savedLang = (typeof window !== "undefined" && localStorage.getItem("isp_lang")) as Lang | null;
-    const savedTheme = (typeof window !== "undefined" && localStorage.getItem("isp_theme")) as "dark" | "light" | null;
     const savedCol = typeof window !== "undefined" && localStorage.getItem("isp_sidebar_collapsed") === "1";
-    if (savedLang === "bn" || savedLang === "en") setLang(savedLang);
-    if (savedTheme === "dark" || savedTheme === "light") setTheme(savedTheme);
     if (savedCol) setSidebarCollapsed(true);
     loadContext();
     const onAlertsUpdated = () => {
@@ -327,17 +375,11 @@ function ShellInner({ children }: { children: ReactNode }) {
       window.removeEventListener("alerts-updated", onAlertsUpdated);
       window.removeEventListener("cti-updated", onCtiUpdated);
     };
-  }, [router]);
+  }, [me?.id]);
 
   useEffect(() => {
     setOpenGroup(findActiveGroupId(pathname, searchParams));
   }, [pathname, searchParams]);
-
-  useEffect(() => {
-    if (typeof document !== "undefined") {
-      document.documentElement.dataset.theme = theme;
-    }
-  }, [theme]);
 
   useEffect(() => {
     if (searchQ.trim().length < 2) {
@@ -356,21 +398,6 @@ function ShellInner({ children }: { children: ReactNode }) {
     const next = !sidebarCollapsed;
     setSidebarCollapsed(next);
     if (typeof window !== "undefined") localStorage.setItem("isp_sidebar_collapsed", next ? "1" : "0");
-  };
-
-  const setLanguage = (next: Lang) => {
-    setLang(next);
-    if (typeof window !== "undefined") localStorage.setItem("isp_lang", next);
-    api("/v1/auth/preferences", { method: "PATCH", json: { lang: next } }).catch(() => {});
-  };
-
-  const toggleLang = () => setLanguage(lang === "bn" ? "en" : "bn");
-
-  const toggleTheme = () => {
-    const next = theme === "dark" ? "light" : "dark";
-    setTheme(next);
-    if (typeof window !== "undefined") localStorage.setItem("isp_theme", next);
-    api("/v1/auth/preferences", { method: "PATCH", json: { theme: next } }).catch(() => {});
   };
 
   const switchBranch = async (branchId: string) => {
@@ -489,7 +516,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   };
 
   return (
-    <Ctx.Provider value={{ me, lang, theme, toggleLang, toggleTheme }}>
+    <>
       <div className="app">
         <aside className={`sidebar${sidebarCollapsed ? " collapsed" : ""}`}>
           <nav className="nav">
@@ -916,7 +943,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           )}
         </div>
       )}
-    </Ctx.Provider>
+    </>
   );
 }
 

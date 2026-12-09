@@ -849,7 +849,11 @@ export async function importSelectedRouterUsersLive(
 
   const conn = await getRouterOpts(tx, tenantId, routerId, kek);
   const dek = await unwrapDekFromMaster(tx, tenantId, kek);
-  const secrets = await withRouterOs(conn, (api) => api.command(["/ppp/secret/print"]));
+  const { secrets, actives } = await withRouterOs(conn, async (api) => ({
+    secrets: await api.command(["/ppp/secret/print"]),
+    actives: await api.command(["/ppp/active/print"]),
+  }));
+  const activeNames = new Set(actives.map((a) => (a["name"] ?? "").trim().toLowerCase()).filter(Boolean));
   const wanted = new Set(input.usernames.map((u) => u.trim().toLowerCase()).filter(Boolean));
 
   const billDay = Math.min(31, Math.max(1, Number(input.expiresOn.slice(8, 10)) || 1));
@@ -873,19 +877,22 @@ export async function importSelectedRouterUsersLive(
 
     const code = await allocateClientCode(tx, tenantId, { pppoeUsername: uname });
     const disabled = s["disabled"] === "true" || s["disabled"] === "yes";
+    const isOnline = !disabled && activeNames.has(uname.toLowerCase());
     const [cl] = await tx<{ id: string }[]>`
       INSERT INTO clients (
         tenant_id, branch_id, pop_id, router_id, code, name, phone,
         pppoe_username, package_id, bill_day, expires_on, grace_days,
-        status, approval_status, no_expire
+        status, is_online, approval_status, no_expire
       )
       VALUES (
         ${tenantId}, ${router.branch_id}, ${router.pop_id}, ${routerId}, ${code},
         ${s["comment"]?.trim() || uname}, '', ${uname}, ${pkgId}, ${billDay},
         ${input.expiresOn}::date, ${promiseDays},
-        ${disabled ? "inactive" : "active"}, 'approved', false
+        ${disabled ? "inactive" : "active"}, ${isOnline}, 'approved', false
       )
-      ON CONFLICT (tenant_id, pppoe_username) DO NOTHING
+      ON CONFLICT (tenant_id, pppoe_username) DO UPDATE SET
+        router_id = EXCLUDED.router_id,
+        is_online = EXCLUDED.is_online
       RETURNING id`;
     if (cl) {
       const pwEnc = encrypt(s["password"] ?? "changeme", dek);
@@ -899,6 +906,18 @@ export async function importSelectedRouterUsersLive(
       skippedRows.push({ pppoeUsername: uname, reason: "Already exists in clients" });
     }
   }
+
+  const [rc] = await tx<{ total: string; online: string }[]>`
+    SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_online = true) AS online
+    FROM clients WHERE tenant_id = ${tenantId} AND deleted_at IS NULL AND router_id = ${routerId}`;
+  await tx`
+    UPDATE routers
+    SET status = 'connected', poll_reachable = true, last_seen = now(), last_polled_at = now(),
+        last_sync_at = now(), last_sync_status = 'done',
+        total_users = ${Number(rc?.total ?? 0)},
+        online_users = ${Number(rc?.online ?? 0)},
+        offline_users = ${Math.max(0, Number(rc?.total ?? 0) - Number(rc?.online ?? 0))}
+    WHERE id = ${routerId}`;
 
   await appendActivity(tx, tenantId, {
     actorId,

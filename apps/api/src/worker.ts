@@ -98,6 +98,8 @@ async function tick() {
 await tick();
 await pollRoutersTick();
 setInterval(tick, 60_000);
+setInterval(pollRoutersTick, 15_000);
+setInterval(pollOltsTick, 60_000);
 setInterval(pollRoutersTick, 30_000);
 setInterval(pollOltsTick, 300_000);
 console.log("worker started (60s scheduler + 30s MikroTik PPPoE poller + 5m OLT poller)");

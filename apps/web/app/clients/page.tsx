@@ -240,6 +240,9 @@ export default function ClientsPage() {
       .catch((e: Error) => setErr(e.message === "query_too_short" ? t(lang, "searchMin3Err") : e.message));
   }, [q, status, popFilter, zoneFilter, areaFilter, pkgFilter, resellerFilter, billDayFilter, onlineFilter, routerFilter, page, lang]);
 
+  const reloadRef = useRef(() => {});
+  reloadRef.current = reloadClients;
+
   useEffect(() => {
     const timer = setTimeout(() => {
       reloadClients();
@@ -255,6 +258,16 @@ export default function ClientsPage() {
     api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items)).catch(() => {});
     api<{ items: typeof routers }>("/v1/merchant/routers").then((r) => setRouters(r.items)).catch(() => {});
     api<{ items: typeof olts }>("/v1/merchant/olts").then((r) => setOlts(r.items ?? [])).catch(() => {});
+
+    // Live poll MikroTik /ppp/active/print on mount & every 25s so online green dots stay current
+    const pollLive = () => {
+      api("/v1/merchant/online/poll", { method: "POST" })
+        .then(() => reloadRef.current())
+        .catch(() => {});
+    };
+    pollLive();
+    const timer = setInterval(pollLive, 25_000);
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
