@@ -442,7 +442,10 @@ export default function DashboardPage() {
       {showAddUser && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>{t(lang, "lessInfoTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "lessInfoTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowAddUser(false)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             {formErr && <div className="error" style={{ marginBottom: 10 }}>{formErr}</div>}
             <form className="form" onSubmit={submitLessInfo}>
               <label>{t(lang, "pppoeUsername")}<input required value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} /></label>

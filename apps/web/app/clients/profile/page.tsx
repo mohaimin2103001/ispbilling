@@ -837,7 +837,10 @@ export default function ClientProfilePage() {
       {activeModal === "recharge" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "rechargeBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "rechargeBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
@@ -872,7 +875,10 @@ export default function ClientProfilePage() {
       {activeModal === "due" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "duePromiseTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "duePromiseTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
@@ -905,7 +911,10 @@ export default function ClientProfilePage() {
       {activeModal === "advance" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "advanceApplyTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "advanceApplyTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
@@ -938,7 +947,10 @@ export default function ClientProfilePage() {
       {activeModal === "discount" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "discountTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "discountTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <p style={{ fontSize: 13, color: "var(--muted)" }}>{t(lang, "yourDiscountCapLabel")}: {formatMoney(maxDiscCap, lang)}</p>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
@@ -972,7 +984,10 @@ export default function ClientProfilePage() {
       {activeModal === "transfer" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "transferTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "transferTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
@@ -1032,7 +1047,10 @@ export default function ClientProfilePage() {
       {activeModal === "replace" && replacePay && data && (
         <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(620px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "paymentReplaceTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "paymentReplaceTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <div className="wiz-grid" style={{ marginTop: 10 }}>
               <div className="card">
                 <div className="label">{t(lang, "wrongClientLabel")}</div>
@@ -1075,7 +1093,10 @@ export default function ClientProfilePage() {
       {activeModal === "receipt" && receiptPay && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "receiptBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "receiptBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <p><strong>{data.client.name}</strong> ({data.client.code})</p>
             <p>{t(lang, "amountTakaLabel")}: <strong>{formatMoney(Number(receiptPay.amountPaisa), lang)}</strong></p>
             <p>{t(lang, "methodCol")}: {receiptPay.method} {receiptPay.trxId ? `· ${receiptPay.trxId}` : ""}</p>
@@ -1092,7 +1113,10 @@ export default function ClientProfilePage() {
       {activeModal === "extend" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "extendExpireBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "extendExpireBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               await quickPost("/v1/merchant/billing/extend-expire", t(lang, "extendExpireBtn"), { clientId, days: Number(extendDays) });
@@ -1112,7 +1136,10 @@ export default function ClientProfilePage() {
       {activeModal === "package" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "packageChangeBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "packageChangeBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               await quickPost(`/v1/merchant/clients/${clientId}/package-change`, t(lang, "packageChangeBtn"), { packageId: newPkgId, waiveDifference: waiveDiff });
@@ -1143,7 +1170,10 @@ export default function ClientProfilePage() {
       {activeModal === "password" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "pppoePassBtn")}: {data.client.pppoeUsername}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "pppoePassBtn")}: {data.client.pppoeUsername}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
               <code>{revealedPass ?? "••••••"}</code>
               <button type="button" className="sc-btn" onClick={async () => {
@@ -1172,7 +1202,10 @@ export default function ClientProfilePage() {
       {activeModal === "cycle" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "billCycleBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "billCycleBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               await quickPost("/v1/merchant/billing/cycle-change", t(lang, "billCycleBtn"), { clientId, newBillDay: Number(cycleDay), waiveGapCharge: waiveDiff });
@@ -1198,7 +1231,10 @@ export default function ClientProfilePage() {
       {activeModal === "location" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "editLocationBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "editLocationBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
@@ -1252,7 +1288,10 @@ export default function ClientProfilePage() {
       {activeModal === "sms" && data && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "sendSmsTitle")}: {data.client.phone}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "sendSmsTitle")}: {data.client.phone}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               await quickPost("/v1/merchant/sms/send", t(lang, "sendSmsTitle"), { to: data.client.phone, body: smsBody.trim(), clientId });

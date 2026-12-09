@@ -446,7 +446,10 @@ export default function NetworkDiagramPage() {
       {connOpen && activeRouter && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>{t(lang, "editConnectionsBtn")} — {activeRouter.name}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "editConnectionsBtn")} — {activeRouter.name}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setConnOpen(false)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form
               className="form"
               onSubmit={async (e) => {

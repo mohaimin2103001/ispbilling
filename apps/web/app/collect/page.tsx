@@ -316,7 +316,10 @@ export default function TotalCollectionPage() {
       {receiptRow && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "receiptBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "receiptBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setReceiptRow(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <div style={{ display: "grid", gap: 8, marginTop: 12, fontSize: 14 }}>
               <div>{t(lang, "clientPrefixLabel")}: <strong>{receiptRow.clientName}</strong> ({receiptRow.pppoeUsername})</div>
               <div>{t(lang, "dateCol")}: {formatDateTime(receiptRow.receivedAt, lang)}</div>
@@ -336,7 +339,10 @@ export default function TotalCollectionPage() {
       {replaceRow && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "transferBtn")} ({formatMoney(replaceRow.amountPaisa, lang)})</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "transferBtn")} ({formatMoney(replaceRow.amountPaisa, lang)})</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setReplaceRow(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <p style={{ fontSize: 13, color: "var(--muted)" }}>{t(lang, "fromPrefix")} {replaceRow.clientName} ({replaceRow.pppoeUsername})</p>
             <form className="form" onSubmit={submitTransfer}>
               <label>{t(lang, "targetClientLabel")} *
@@ -362,7 +368,10 @@ export default function TotalCollectionPage() {
       {refRow && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "refEditBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "refEditBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setRefRow(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <p style={{ fontSize: 13, color: "var(--muted)" }}>{refRow.clientName} · {formatMoney(refRow.amountPaisa, lang)}</p>
             <form className="form" onSubmit={submitRefEdit}>
               <label>{t(lang, "newRefLabel")} *
@@ -382,7 +391,10 @@ export default function TotalCollectionPage() {
       {showCoupons && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "couponCodeLabel")} (bKash / Nagad)</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "couponCodeLabel")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowCoupons(false)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form
               className="toolbar"
               style={{ marginTop: 10 }}

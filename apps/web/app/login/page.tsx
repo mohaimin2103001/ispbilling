@@ -150,7 +150,10 @@ export default function LoginPage() {
       {showPrivacy && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 8 }}>{t(lang, "privacyPolicy")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "privacyPolicy")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowPrivacy(false)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <p style={{ fontSize: 13.5, color: "var(--muted)" }}>
               {branding.companyName}: {t(lang, "privacyPolicyBody")}
             </p>

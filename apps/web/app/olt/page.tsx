@@ -663,7 +663,10 @@ export default function OltPage() {
       {modalOpen && (
         <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(560px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>{editingOlt ? t(lang, "editOltTitle") : t(lang, "addOltBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>{editingOlt ? t(lang, "editOltTitle") : t(lang, "addOltBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setModalOpen(false)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={saveOlt}>
               <label>{t(lang, "nameCol")} *<input required value={fName} onChange={(e) => setFName(e.target.value)} /></label>
               <label>{t(lang, "mikrotikRouter")} *
@@ -735,7 +738,10 @@ export default function OltPage() {
       {linkOnu && selectedOlt && (
         <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 10 }}>{t(lang, "linkClientBtn")}: {linkOnu.ponPort} #{formatNum(linkOnu.onuIndex, lang)}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "linkClientBtn")}: {linkOnu.ponPort} #{formatNum(linkOnu.onuIndex, lang)}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setLinkOnu(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <input placeholder={t(lang, "clientSearchPlaceholder")} value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} style={{ width: "100%", marginBottom: 10 }} />
             <div style={{ display: "grid", gap: 6, maxHeight: 240, overflowY: "auto" }}>
               {clientHits.map((c) => (
