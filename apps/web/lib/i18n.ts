@@ -1395,6 +1395,9 @@ const DICT = {
     clientIdCol: "ক্লায়েন্ট ID",
     showPasswordLabel: "পাসওয়ার্ড দেখান",
     hidePasswordLabel: "পাসওয়ার্ড লুকান",
+    packageSyncMenuLabel: "প্যাকেজ সিঙ্ক",
+    routersListTitle: "রাউটারসমূহ",
+    routersSubtitle: "প্রতিটি রাউটার নিজস্ব সিঙ্ক সময়ে সিঙ্ক হয়। প্যাকেজ সিঙ্ক ও ব্যবহারকারী সিঙ্ক প্রতিটি রাউটারের ⋮ মেনুতে রয়েছে।",
   },
   en: {
     appName: "AutoNovaQ ISP Billing",
@@ -2788,6 +2791,9 @@ const DICT = {
     clientIdCol: "Client ID",
     showPasswordLabel: "Show password",
     hidePasswordLabel: "Hide password",
+    packageSyncMenuLabel: "Package Sync",
+    routersListTitle: "Routers",
+    routersSubtitle: "Each router syncs on its own Sync Time. Package Sync and User Sync live in each router's ⋮ menu.",
   },
 } as const;
 

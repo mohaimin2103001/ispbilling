@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { CustomCalendarModal } from "../../components/CustomCalendar";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
@@ -227,6 +227,23 @@ export default function MikrotikPage() {
   const [blRouterId, setBlRouterId] = useState("");
   const [blLoading, setBlLoading] = useState(false);
   const [blItems, setBlItems] = useState<BlacklistRow[]>([]);
+
+  // Per-router ⋮ Action Menu (Package Sync + User Sync)
+  const [openRouterMenuId, setOpenRouterMenuId] = useState<string | null>(null);
+  const [routerMenuUp, setRouterMenuUp] = useState(false);
+  const routerMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openRouterMenuId) return;
+    const onDown = (e: MouseEvent) => {
+      if (routerMenuRef.current && routerMenuRef.current.contains(e.target as Node)) return;
+      const tgt = e.target as HTMLElement | null;
+      if (tgt?.closest?.("[data-router-menu-trigger]")) return;
+      setOpenRouterMenuId(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [openRouterMenuId]);
 
   const canManage = !me || me.role === "merchant" || me.permissions.includes("mikrotik.manage");
   const canSync = !me || me.role === "merchant" || me.permissions.includes("mikrotik.sync");
@@ -795,8 +812,15 @@ export default function MikrotikPage() {
 
       {mtTab === "routers" && (
         <>
-      {/* Part 1: Router List Table */}
-      <div className="table-wrap" style={{ marginBottom: 18 }}>
+      {/* Part 1: Router List Table with ⋮ menu for Package Sync & User Sync */}
+      <div className="card" style={{ marginBottom: 18 }}>
+        <div className="toolbar" style={{ marginBottom: 10 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>{t(lang, "routersListTitle")}</h3>
+            <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 2 }}>{t(lang, "routersSubtitle")}</div>
+          </div>
+        </div>
+        <div className="table-wrap" style={{ overflow: "visible" }}>
         <table>
           <thead>
             <tr>
@@ -848,25 +872,9 @@ export default function MikrotikPage() {
                 <td style={{ fontSize: 12 }}>
                   {r.lastSyncAt ? formatDateTime(r.lastSyncAt, lang) : t(lang, "neverSyncedLabel")}
                 </td>
-                <td>
-                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                <td style={{ position: "relative" }}>
+                  <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
                     <button type="button" className="sc-btn" onClick={() => testSavedRouter(r.id)}>{t(lang, "testBtn")}</button>
-                    <button type="button" className="sc-btn" onClick={() => loadProfilesForRouter(r.id)}>{t(lang, "profilesBtn")}</button>
-                    {canSync && (
-                      <div style={{ display: "inline-grid", gap: 2 }}>
-                        <button
-                          type="button"
-                          className="sc-btn primary"
-                          disabled={r.syncedPackageCount === 0}
-                          onClick={() => syncUsers(r)}
-                        >
-                          {t(lang, "userSyncBtn")}
-                        </button>
-                        {r.syncedPackageCount === 0 && (
-                          <span style={{ fontSize: 10.5, color: "var(--amber, #d97706)" }}>{t(lang, "syncPackagesFirstMsg")}</span>
-                        )}
-                      </div>
-                    )}
                     {canSync && (
                       <button type="button" className="sc-btn" onClick={() => runBulkPush(r)}>{t(lang, "bulkPushBtn")}</button>
                     )}
@@ -887,7 +895,57 @@ export default function MikrotikPage() {
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      className="sc-btn"
+                      data-router-menu-trigger="true"
+                      aria-label={t(lang, "actionsCol")}
+                      onClick={(e) => {
+                        if (openRouterMenuId === r.id) {
+                          setOpenRouterMenuId(null);
+                        } else {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setRouterMenuUp(rect.bottom > window.innerHeight - 240);
+                          setOpenRouterMenuId(r.id);
+                        }
+                      }}
+                    >
+                      ⋮
+                    </button>
                   </div>
+                  {openRouterMenuId === r.id && (
+                    <div
+                      ref={routerMenuRef}
+                      className={`action-menu-dropdown ${routerMenuUp ? "open-up" : "open-down"}`}
+                      style={{ display: "grid", gap: 4, padding: 8, minWidth: 190 }}
+                    >
+                      <button
+                        type="button"
+                        className="sc-btn"
+                        style={{ justifyContent: "flex-start" }}
+                        onClick={() => {
+                          setOpenRouterMenuId(null);
+                          loadProfilesForRouter(r.id);
+                          setTimeout(() => document.getElementById("package-sync-section")?.scrollIntoView({ behavior: "smooth" }), 80);
+                        }}
+                      >
+                        ⇅ {t(lang, "packageSyncMenuLabel")}
+                      </button>
+                      {canSync && (
+                        <button
+                          type="button"
+                          className="sc-btn"
+                          style={{ justifyContent: "flex-start" }}
+                          onClick={() => {
+                            setOpenRouterMenuId(null);
+                            syncUsers(r);
+                          }}
+                        >
+                          ⇅ {t(lang, "userSyncBtn")}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </td>
               </tr>
             ))}
@@ -896,10 +954,11 @@ export default function MikrotikPage() {
             )}
           </tbody>
         </table>
+        </div>
       </div>
 
       {/* Part 3: Package Sync (Select MikroTik First -> Checkboxes + Price + Speed + Match) */}
-      <div className="card" style={{ marginBottom: 16 }}>
+      <div id="package-sync-section" className="card" style={{ marginBottom: 16 }}>
         <div className="toolbar" style={{ marginBottom: 10 }}>
           <h3 style={{ margin: 0 }}>{t(lang, "packageSyncTitle")}</h3>
           <select value={syncRouterId} onChange={(e) => loadProfilesForRouter(e.target.value)}>
