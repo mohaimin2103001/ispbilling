@@ -1,9 +1,10 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from "react";
+import { CopyIdField } from "../../components/CopyIdBadge";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
+import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 interface Emp {
@@ -694,6 +695,11 @@ export default function EmployeesPage() {
                 <h3 style={{ margin: 0 }}>{editingEmp ? `${t(lang, "empEditTitle")}: ${editingEmp.name}` : t(lang, "addEmployeeTitle")}</h3>
                 <button type="button" className="sc-btn" onClick={() => { setShowEmpForm(false); resetEmpForm(); }}>{t(lang, "cancel")}</button>
               </div>
+              {editingEmp && (
+                <div style={{ marginBottom: 10 }}>
+                  <CopyIdField idValue={editingEmp.id} lang={lang} />
+                </div>
+              )}
 
               {/* Group 1: Personal Details */}
               <fieldset style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 14, marginBottom: 12 }}>
@@ -1189,7 +1195,7 @@ export default function EmployeesPage() {
                             <strong>{p.employeeName}</strong>
                             {p.paidAt && (
                               <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                                {new Date(p.paidAt).toLocaleDateString(lang === "bn" ? "bn-BD" : "en-GB")}
+                                {formatDisplayDate(p.paidAt, lang)}
                                 {p.paidByName ? ` · ${p.paidByName}` : ""}
                               </div>
                             )}
@@ -1262,9 +1268,12 @@ export default function EmployeesPage() {
           </div>
 
           {payModalRow && (
-            <div className="modal-backdrop" onClick={() => setPayModalRow(null)}>
+            <div className="modal-backdrop">
               <div className="modal-card" style={{ width: "min(460px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
-                <h3 style={{ marginBottom: 10 }}>{t(lang, "empPayModalTitle")}</h3>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                  <h3 style={{ margin: 0 }}>{t(lang, "empPayModalTitle")}</h3>
+                  <button type="button" className="sc-btn" onClick={() => setPayModalRow(null)} aria-label={t(lang, "cancel")}>×</button>
+                </div>
                 <form className="form" onSubmit={confirmPayrollPay}>
                   <div style={{ padding: 10, background: "var(--surface2)", borderRadius: 8, marginBottom: 8 }}>
                     <div><strong>{payModalRow.employeeName}</strong> (<code>{payModalRow.employeeCode}</code>)</div>

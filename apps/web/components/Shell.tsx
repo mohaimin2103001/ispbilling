@@ -1,9 +1,9 @@
 "use client";
-import { formatBDT } from "@isp/domain";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { createContext, Suspense, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError } from "../lib/api";
+import { formatMoney, formatNum } from "../lib/format";
 import { t, type DictKey, type Lang } from "../lib/i18n";
 import { BrandMark } from "./BrandMark";
 import { ClientStatusDot } from "./ClientStatusDot";
@@ -115,6 +115,7 @@ const NAV_GROUPS: NavGroup[] = [
   },
   { id: "employees", icon: "🪪", key: "employeeNav", href: "/employees/" },
   { id: "accounts", icon: "🏦", key: "accountsNav", href: "/accounts/" },
+  { id: "call_center", icon: "📞", key: "callCenterNav", href: "/call-center/" },
   { id: "portal", icon: "📱", key: "customerApp", href: "/customer-app/" },
   { id: "sms", icon: "✉️", key: "smsNav", href: "/sms/" },
   { id: "inventory", icon: "📦", key: "inventoryNav", href: "/inventory/" },
@@ -168,7 +169,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [bizName, setBizName] = useState("AutoNovaQ ISP");
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
   const [logoBroken, setLogoBroken] = useState(false);
-  const [planSub, setPlanSub] = useState("Starter");
+  const [planInfo, setPlanInfo] = useState<{ planName: string; usedClients: number; effectiveClientLimit: number } | null>(null);
 
   // Popovers & Short Add modal (Point 15)
   const [menuOpen, setMenuOpen] = useState(false);
@@ -188,9 +189,22 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [phone, setPhone] = useState("");
   const [packageId, setPackageId] = useState("");
   const [routerId, setRouterId] = useState("");
+  const [useCustomClientId, setUseCustomClientId] = useState(false);
+  const [customClientId, setCustomClientId] = useState("");
   const [expireDate, setExpireDate] = useState("");
   const [addErr, setAddErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // Employee Deposit Panel Notifications (Part 16.2) & Screen Pop (Part 13)
+  const [panelNotifs, setPanelNotifs] = useState<{ id: string; kind: string; amountPaisa: number; message: string; readAt: string | null; createdAt: string }[]>([]);
+  const [screenPop, setScreenPop] = useState<{
+    activeCall: { id: string; callId: string; direction: string; callerNumber: string; receiverNumber: string; status: string } | null;
+    matches: { id: string; code: string; name: string; phone: string; status: string; packageName: string; monthlyBillPaisa: number; duePaisa: number; expiresOn: string | null; zoneName: string; connectionType: string; recentTickets: { id: string; ticketNo: string; status: string }[] }[];
+    unknown?: boolean;
+  } | null>(null);
+  const [dismissedCallId, setDismissedCallId] = useState<string | null>(null);
+  const [popSearchQ, setPopSearchQ] = useState("");
+  const [popSearchHits, setPopSearchHits] = useState<{ id: string; code: string; name: string; pppoeUsername: string }[]>([]);
 
   // Add Branch modal (Point 46: Branch Name, Address, Optional Branch Manager — NO Phone field)
   const [showAddBranch, setShowAddBranch] = useState(false);
@@ -204,7 +218,16 @@ function ShellInner({ children }: { children: ReactNode }) {
     api<Me>("/v1/auth/me")
       .then((u) => {
         setMe(u);
-        if (u.lang === "bn" || u.lang === "en") setLang(u.lang);
+        const localLang = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
+        if (localLang === "bn" || localLang === "en") {
+          setLang(localLang);
+          if (u.lang !== localLang) {
+            api("/v1/auth/preferences", { method: "PATCH", json: { lang: localLang } }).catch(() => {});
+          }
+        } else if (u.lang === "bn" || u.lang === "en") {
+          setLang(u.lang);
+          if (typeof window !== "undefined") localStorage.setItem("isp_lang", u.lang);
+        }
         const resolvedTheme = u.theme === "dark" ? "dark" : "light";
         setTheme(resolvedTheme);
         if (typeof window !== "undefined") localStorage.setItem("isp_theme", resolvedTheme);
@@ -251,7 +274,26 @@ function ShellInner({ children }: { children: ReactNode }) {
           setLogoUrl(p.profile.logoDataUrl);
           setLogoBroken(false);
         }
-        setPlanSub(`${p.profile.planName} · ${p.usedClients} / ${p.effectiveClientLimit} users`);
+        setPlanInfo({
+          planName: p.profile.planName,
+          usedClients: p.usedClients,
+          effectiveClientLimit: p.effectiveClientLimit,
+        });
+      })
+      .catch(() => {});
+
+    api<{ items: typeof panelNotifs }>("/v1/merchant/accounts/notifications")
+      .then((n) => setPanelNotifs(n.items ?? []))
+      .catch(() => {});
+  };
+
+  const pollScreenPop = () => {
+    api<typeof screenPop>("/v1/merchant/cti/screen-pop/active")
+      .then((r) => {
+        setScreenPop(r);
+        if (r?.activeCall?.callId && r.activeCall.callId !== dismissedCallId) {
+          // keep open when new ringing call arrives
+        }
       })
       .catch(() => {});
   };
@@ -272,8 +314,19 @@ function ShellInner({ children }: { children: ReactNode }) {
         })
         .catch(() => {});
     };
+    const onCtiUpdated = () => {
+      setDismissedCallId(null);
+      pollScreenPop();
+    };
+    pollScreenPop();
+    const popTimer = setInterval(pollScreenPop, 5000);
     window.addEventListener("alerts-updated", onAlertsUpdated);
-    return () => window.removeEventListener("alerts-updated", onAlertsUpdated);
+    window.addEventListener("cti-updated", onCtiUpdated);
+    return () => {
+      clearInterval(popTimer);
+      window.removeEventListener("alerts-updated", onAlertsUpdated);
+      window.removeEventListener("cti-updated", onCtiUpdated);
+    };
   }, [router]);
 
   useEffect(() => {
@@ -377,10 +430,9 @@ function ShellInner({ children }: { children: ReactNode }) {
         .catch(() => {});
     }
     if (routers.length === 0) {
-      api<{ items: typeof routers }>("/v1/merchant/mikrotik/routers")
+      api<{ items: typeof routers }>("/v1/merchant/routers")
         .then((r) => {
           setRouters(r.items);
-          if (r.items[0] && !routerId) setRouterId(r.items[0].id);
         })
         .catch(() => {});
     }
@@ -401,6 +453,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           packageId,
           expireDate,
           ...(routerId ? { routerId } : {}),
+          ...(useCustomClientId && customClientId.trim() ? { customClientId: customClientId.trim() } : {}),
         },
       });
       setShowAddUser(false);
@@ -408,6 +461,8 @@ function ShellInner({ children }: { children: ReactNode }) {
       setPppoePassword("");
       setFullName("");
       setPhone("");
+      setUseCustomClientId(false);
+      setCustomClientId("");
       window.location.reload();
     } catch (ex) {
       setAddErr(ex instanceof Error ? ex.message : "Failed");
@@ -420,7 +475,8 @@ function ShellInner({ children }: { children: ReactNode }) {
   const currentBranchName = branches.find((b) => b.id === currentBranchId)?.name ?? "Main Branch";
   const otherBranches = branches.filter((b) => b.id !== currentBranchId);
   const initials = (bizName || me?.name || "AN").slice(0, 2).toUpperCase();
-  const totalNotifs = unmatchedCount + activeAlertsCount;
+  const unreadPanelNotifs = panelNotifs.filter((n) => !n.readAt).length;
+  const totalNotifs = unmatchedCount + activeAlertsCount + unreadPanelNotifs;
 
   const isChildActive = (href: string) => {
     const [base, qs] = href.split("?");
@@ -499,13 +555,13 @@ function ShellInner({ children }: { children: ReactNode }) {
               type="button"
               className="icon-btn"
               onClick={toggleSidebar}
-              title={sidebarCollapsed ? "Expand Menu" : "Collapse Menu"}
+              title={sidebarCollapsed ? t(lang, "expandMenuTooltip") : t(lang, "collapseMenuTooltip")}
               aria-label="Toggle Sidebar"
             >
               ☰
             </button>
 
-            <Link href="/" title="Dashboard" className="topbar-brand">
+            <Link href="/" title={t(lang, "dashboard")} className="topbar-brand">
               {logoUrl && !logoBroken ? (
                 <img
                   src={logoUrl}
@@ -579,24 +635,42 @@ function ShellInner({ children }: { children: ReactNode }) {
               <button type="button" className="icon-btn green" title={t(lang, "lessInfoTitle")} onClick={openAddModal}>+</button>
 
               <Link className="sms-pill" style={{ textDecoration: "none" }} href="/sms/">
-                {t(lang, "smsBalance")} : {smsBalancePaisa !== null ? formatBDT(smsBalancePaisa) : "—"}
+                {t(lang, "smsBalance")} : {smsBalancePaisa !== null ? formatMoney(smsBalancePaisa, lang) : "—"}
               </Link>
 
               <div style={{ position: "relative" }}>
                 <button type="button" className="icon-btn" onClick={() => { setNotifOpen(!notifOpen); setMenuOpen(false); }}>
                   🔔
-                  {totalNotifs > 0 && <span className="badge-dot">{totalNotifs}</span>}
+                  {totalNotifs > 0 && <span className="badge-dot">{formatNum(totalNotifs, lang)}</span>}
                 </button>
                 {notifOpen && (
                   <div className="card" style={{ position: "absolute", top: 44, right: 0, width: 280, zIndex: 70, padding: 12 }}>
                     <div style={{ fontWeight: 700, marginBottom: 8 }}>{t(lang, "notificationsTitle")}</div>
-                    <div style={{ fontSize: 13 }}><Link href="/payments/" onClick={() => setNotifOpen(false)}>{t(lang, "unmatchedPaymentsLabel")}: {lang === "bn" ? String(unmatchedCount).replace(/\d/g, (d) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(d)]!) : unmatchedCount}</Link></div>
+                    <div style={{ fontSize: 13 }}><Link href="/payments/" onClick={() => setNotifOpen(false)}>{t(lang, "unmatchedPaymentsLabel")}: {formatNum(unmatchedCount, lang)}</Link></div>
                     <div style={{ fontSize: 13, marginTop: 6 }}>
                       <Link href="/alerts/" onClick={() => setNotifOpen(false)}>
-                        {t(lang, "activeNetworkAlertsLabel")}: {lang === "bn" ? String(activeAlertsCount).replace(/\d/g, (d) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(d)]!) : activeAlertsCount}
-                        {criticalAlertsCount > 0 ? ` (${lang === "bn" ? String(criticalAlertsCount).replace(/\d/g, (d) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(d)]!) : criticalAlertsCount} ${t(lang, "criticalAlertsLabel")})` : ""}
+                        {t(lang, "activeNetworkAlertsLabel")}: {formatNum(activeAlertsCount, lang)}
+                        {criticalAlertsCount > 0 ? ` (${formatNum(criticalAlertsCount, lang)} ${t(lang, "criticalAlertsLabel")})` : ""}
                       </Link>
                     </div>
+                    {panelNotifs.slice(0, 5).map((n) => (
+                      <div key={n.id} style={{ fontSize: 12, marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--line)", opacity: n.readAt ? 0.65 : 1 }}>
+                        <div>{n.message}</div>
+                        {!n.readAt && (
+                          <button
+                            type="button"
+                            className="sc-btn"
+                            style={{ minHeight: 24, padding: "2px 8px", fontSize: 11, marginTop: 4 }}
+                            onClick={async () => {
+                              await api(`/v1/merchant/accounts/notifications/${n.id}/read`, { method: "POST" });
+                              setPanelNotifs((prev) => prev.map((x) => (x.id === n.id ? { ...x, readAt: new Date().toISOString() } : x)));
+                            }}
+                          >
+                            {t(lang, "markReadBtn")}
+                          </button>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
@@ -652,7 +726,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                                   <button key={b.id} type="button" className="pm-item" onClick={() => switchBranch(b.id)}>
                                     <span>
                                       <strong style={{ display: "block", fontSize: 13 }}>{b.name}</strong>
-                                      <span style={{ fontSize: 11, color: "var(--muted)" }}>{b.clientCount ?? 0} clients</span>
+                                      <span style={{ fontSize: 11, color: "var(--muted)" }}>{formatNum(b.clientCount ?? 0, lang)} {t(lang, "usersUnitLabel")}</span>
                                     </span>
                                     <span>›</span>
                                   </button>
@@ -680,7 +754,9 @@ function ShellInner({ children }: { children: ReactNode }) {
                       <Link href="/settings/?tab=plan" onClick={() => setMenuOpen(false)}>
                         <span>
                           <span style={{ display: "block" }}>{t(lang, "myPackage")}</span>
-                          <span style={{ fontSize: 11, color: "#8b949e" }}>{planSub}</span>
+                          <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                            {planInfo ? `${planInfo.planName} · ${formatNum(planInfo.usedClients, lang)} / ${formatNum(planInfo.effectiveClientLimit, lang)} ${t(lang, "usersUnitLabel")}` : "…"}
+                          </span>
                         </span>
                         <span>›</span>
                       </Link>
@@ -709,26 +785,36 @@ function ShellInner({ children }: { children: ReactNode }) {
         </div>
       </div>
 
-      {/* Point 15: Short Add modal includes MikroTik Router selector */}
+      {/* Point 15 & Part 2 & Part 5.3: Short Add modal includes optional MikroTik Router & Custom Client ID, closes ONLY by × / Cancel */}
       {showAddUser && (
-        <div className="modal-backdrop" onClick={() => setShowAddUser(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>{t(lang, "lessInfoTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "lessInfoTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowAddUser(false)}>×</button>
+            </div>
             {addErr && <div className="error" style={{ marginBottom: 10 }}>{addErr}</div>}
             <form className="form" onSubmit={submitLessInfo}>
+              <label style={{ display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={useCustomClientId} onChange={(e) => setUseCustomClientId(e.target.checked)} />
+                <span>{t(lang, "customClientIdLabel")}</span>
+              </label>
+              {useCustomClientId && (
+                <label>{t(lang, "clientIdCol")} *<input required value={customClientId} onChange={(e) => setCustomClientId(e.target.value)} /></label>
+              )}
               <label>{t(lang, "pppoeUsername")} *<input required value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} /></label>
               <label>{t(lang, "pppoePassword")} *<input required type="password" value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} /></label>
               <label>{t(lang, "fullName")} *<input required value={fullName} onChange={(e) => setFullName(e.target.value)} /></label>
               <label>{t(lang, "phone")} *<input required value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+88017..." /></label>
               <label>{t(lang, "mikrotikRouter")}
                 <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
-                  <option value="">— Auto / Default —</option>
+                  <option value="">{t(lang, "noMikrotikOption")}</option>
                   {routers.map((r) => <option key={r.id} value={r.id}>{r.name} ({r.host})</option>)}
                 </select>
               </label>
               <label>{t(lang, "packageLabel")} *
                 <select required value={packageId} onChange={(e) => setPackageId(e.target.value)}>
-                  {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatBDT(p.pricePaisa)})</option>)}
+                  {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatMoney(p.pricePaisa, lang)})</option>)}
                 </select>
               </label>
               <label>{t(lang, "expireDate")} *<DateInput required value={expireDate} onChange={setExpireDate} /></label>
@@ -741,18 +827,21 @@ function ShellInner({ children }: { children: ReactNode }) {
         </div>
       )}
 
-      {/* Point 46: + Add Branch (Name, Address, Optional Branch Manager — NO Phone field) */}
+      {/* Point 46: + Add Branch (never closes on backdrop click) */}
       {showAddBranch && (
-        <div className="modal-backdrop" onClick={() => setShowAddBranch(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>{t(lang, "addBranchBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "addBranchBtn")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowAddBranch(false)}>×</button>
+            </div>
             {branchErr && <div className="error" style={{ marginBottom: 10 }}>{branchErr}</div>}
             <form className="form" onSubmit={submitAddBranch}>
               <label>{t(lang, "branchNameLabel")} *<input required value={newBranchName} onChange={(e) => setNewBranchName(e.target.value)} /></label>
               <label>{t(lang, "branchAddressLabel")}<input value={newBranchAddr} onChange={(e) => setNewBranchAddr(e.target.value)} /></label>
               <label>{t(lang, "branchManagerLabel")}
                 <select value={newBranchMgr} onChange={(e) => setNewBranchMgr(e.target.value)}>
-                  <option value="">— None —</option>
+                  <option value="">{t(lang, "noneOpt")}</option>
                   {empCandidates.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
                 </select>
               </label>
@@ -764,13 +853,76 @@ function ShellInner({ children }: { children: ReactNode }) {
           </div>
         </div>
       )}
+
+      {/* Part 13.1 & 13.2: Incoming Call Screen Pop before answer */}
+      {screenPop?.activeCall && screenPop.activeCall.callId !== dismissedCallId && (
+        <div className="screen-pop-float" role="dialog" aria-label="Incoming Call Screen Pop">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="pill green">📞 {screenPop.activeCall.status.toUpperCase()}</span>
+              <strong>{formatNum(screenPop.activeCall.callerNumber, lang)}</strong>
+            </div>
+            <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setDismissedCallId(screenPop.activeCall!.callId)}>×</button>
+          </div>
+          {screenPop.matches.length > 0 ? (
+            <div style={{ display: "grid", gap: 6, fontSize: 13 }}>
+              {screenPop.matches.map((m) => (
+                <div key={m.id} style={{ padding: "8px 10px", background: "var(--surface2)", borderRadius: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong>{m.name} ({m.code})</strong>
+                    <span className="pill gray">{m.status}</span>
+                  </div>
+                  <div style={{ color: "var(--muted)", fontSize: 12, marginTop: 4 }}>
+                    {m.packageName} · {formatMoney(m.monthlyBillPaisa, lang)} · {t(lang, "dueCard")}: <strong>{formatMoney(m.duePaisa, lang)}</strong>
+                  </div>
+                  <div style={{ color: "var(--muted)", fontSize: 12 }}>
+                    {m.zoneName} ({m.connectionType}) · {t(lang, "expireDate")}: {m.expiresOn ?? "—"} (11:59 AM)
+                  </div>
+                  <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                    <Link className="sc-btn primary" href={`/clients/profile/?id=${m.id}`}>{t(lang, "viewProfileBtn")}</Link>
+                    <Link className="sc-btn" href="/call-center/">{t(lang, "callCenterNav")}</Link>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={{ fontSize: 13 }}>
+              <div style={{ marginBottom: 8 }}>
+                <span className="pill amber">{t(lang, "ctiUnknownCallerBadge")}</span>
+              </div>
+              <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+                <input
+                  value={popSearchQ}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setPopSearchQ(v);
+                    if (v.trim().length >= 2) {
+                      api<{ items: typeof popSearchHits }>(`/v1/merchant/search?q=${encodeURIComponent(v.trim())}`)
+                        .then((r) => setPopSearchHits(r.items))
+                        .catch(() => {});
+                    } else setPopSearchHits([]);
+                  }}
+                  placeholder={t(lang, "clientSearchPlaceholder")}
+                  style={{ flex: 1, fontSize: 12.5, padding: "6px 10px" }}
+                />
+                <Link className="sc-btn primary" href="/clients/?add=1">{t(lang, "addCustomerBtn")}</Link>
+              </div>
+              {popSearchHits.slice(0, 3).map((h) => (
+                <Link key={h.id} href={`/clients/profile/?id=${h.id}`} style={{ display: "block", fontSize: 12.5, padding: "4px 0" }}>
+                  {h.name} ({h.pppoeUsername})
+                </Link>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </Ctx.Provider>
   );
 }
 
 export function Shell({ children }: { children: ReactNode }) {
   return (
-    <Suspense fallback={<div style={{ padding: 24 }}>Loading…</div>}>
+    <Suspense fallback={<div style={{ padding: 24 }}>…</div>}>
       <ShellInner>{children}</ShellInner>
     </Suspense>
   );

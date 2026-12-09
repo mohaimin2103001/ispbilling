@@ -28,7 +28,9 @@ export async function createTenantWithOwner(admin: postgres.Sql, i: BootstrapInp
       INSERT INTO users (tenant_id, email, name, role, password_hash)
       VALUES (${tenantId}, ${i.ownerEmail}, ${i.ownerName}, 'merchant', ${hash}) RETURNING id`;
     for (const tp of DEFAULT_TOPICS) {
-      await tx`INSERT INTO ticket_topics (tenant_id, name, team, sla_hours) VALUES (${tenantId}, ${tp.name}, ${tp.team}, ${tp.slaHours})`;
+      await tx`
+        INSERT INTO ticket_topics (tenant_id, name, team, sla_hours, checklist_steps, is_new_connection)
+        VALUES (${tenantId}, ${tp.name}, ${tp.team}, ${tp.slaHours}, ${tx.json(tp.steps ?? [])}, ${Boolean(tp.isNewConnection)})`;
     }
     return { tenantId, ownerId: u!.id };
   });

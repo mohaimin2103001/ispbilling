@@ -1,5 +1,6 @@
 "use client";
 import { Shell, useAppShell } from "../../components/Shell";
+import { formatDateTime, formatNum } from "../../lib/format";
 import { t } from "../../lib/i18n";
 import { useApi } from "../../lib/useApi";
 
@@ -15,8 +16,8 @@ export default function ActivityPage() {
       {verify.data && (
         <div className={verify.data.ok ? "notice" : "error"} style={{ marginBottom: 12 }}>
           {verify.data.ok
-            ? `${t(lang, "hashChainOk")} (${verify.data.entries} ${t(lang, "entriesUnit")})`
-            : `${t(lang, "hashChainBroken")} (#${verify.data.brokenAt})`}
+            ? `${t(lang, "hashChainOk")} (${formatNum(verify.data.entries, lang)} ${t(lang, "entriesUnit")})`
+            : `${t(lang, "hashChainBroken")} (#${formatNum(verify.data.brokenAt, lang)})`}
         </div>
       )}
       {log.error && <div className="error">{log.error}</div>}
@@ -26,8 +27,8 @@ export default function ActivityPage() {
           <tbody>
             {(log.data?.items ?? []).map((e) => (
               <tr key={e.seq}>
-                <td>{e.seq}</td><td>{new Date(e.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td><td>{e.action}</td>
-                <td>{e.entity ?? "—"} {e.entityId?.slice(0, 8) ?? ""}</td><td>{e.actorId?.slice(0, 8) ?? "system"}</td>
+                <td>{formatNum(e.seq, lang)}</td><td>{formatDateTime(e.createdAt, lang)}</td><td>{e.action}</td>
+                <td>{e.entity ?? "—"} {e.entityId?.slice(0, 8) ?? ""}</td><td>{e.actorId?.slice(0, 8) ?? t(lang, "systemLabel")}</td>
               </tr>
             ))}
           </tbody>

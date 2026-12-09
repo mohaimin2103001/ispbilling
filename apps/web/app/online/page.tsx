@@ -3,6 +3,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { formatDateTime, formatNum } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 interface OnlineRow {
@@ -36,9 +37,9 @@ interface OnlineResponse {
   items: OnlineRow[];
 }
 
-function formatBytes(raw: string | number): string {
+function formatBytes(raw: string | number, lang: Lang): string {
   const bytes = Number(raw || 0);
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) return `${formatNum(0, lang)} B`;
   const units = ["B", "KB", "MB", "GB", "TB"];
   let val = bytes;
   let idx = 0;
@@ -46,30 +47,24 @@ function formatBytes(raw: string | number): string {
     val /= 1024;
     idx++;
   }
-  return `${val >= 10 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+  return `${formatNum(val >= 10 || idx === 0 ? Math.round(val) : val.toFixed(1), lang)} ${units[idx]}`;
 }
 
-function formatUptime(startedAt: string | null): string {
+function formatUptime(startedAt: string | null, lang: Lang): string {
   if (!startedAt) return "—";
   const sec = Math.max(0, Math.floor((Date.now() - new Date(startedAt).getTime()) / 1000));
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
-  if (d > 0) return `${d}d ${h}h ${m}m`;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
-}
-
-function formatDateTime(iso: string | null, lang: Lang): string {
-  if (!iso) return "—";
-  return new Date(iso).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB", {
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const du = t(lang, "daysShortUnit");
+  const hu = t(lang, "hoursUnit");
+  const mu = lang === "bn" ? "মি." : "m";
+  const su = lang === "bn" ? "সে." : "s";
+  if (d > 0) return `${formatNum(d, lang)}${du} ${formatNum(h, lang)}${hu} ${formatNum(m, lang)}${mu}`;
+  if (h > 0) return `${formatNum(h, lang)}${hu} ${formatNum(m, lang)}${mu}`;
+  if (m > 0) return `${formatNum(m, lang)}${mu} ${formatNum(s, lang)}${su}`;
+  return `${formatNum(s, lang)}${su}`;
 }
 
 function formatLogoutReason(key: string | null, lang: Lang): string {
@@ -238,13 +233,13 @@ export default function OnlineOfflinePage() {
                 </td>
                 <td>
                   {row.status === "online"
-                    ? formatUptime(row.startedAt)
+                    ? formatUptime(row.startedAt, lang)
                     : row.status === "offline"
                       ? formatLogoutReason(row.lastLogoutReason, lang)
                       : "—"}
                 </td>
-                <td>{row.status === "online" ? formatBytes(row.uploadBytes) : "—"}</td>
-                <td>{row.status === "online" ? formatBytes(row.downloadBytes) : "—"}</td>
+                <td>{row.status === "online" ? formatBytes(row.uploadBytes, lang) : "—"}</td>
+                <td>{row.status === "online" ? formatBytes(row.downloadBytes, lang) : "—"}</td>
                 <td>
                   <span className={`pill ${row.status === "online" ? "green" : row.status === "offline" ? "red" : "gray"}`}>
                     {row.status === "online"

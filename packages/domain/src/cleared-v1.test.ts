@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   allocatePaymentWithMode,
+  buildResellerBaseSeries,
   computeCycleChangeGap,
+  computeDateToDateRenewal,
   computeFixedDateRenewal,
   computeProRataFirstBill,
   consumeAdvanceMonths,
   convertOpticalPower,
   detectOltVendorProfile,
   diagnoseOltDownCause,
+  formatClientIdFromBase,
+  generateResellerPrefix,
   isWeakOpticalSignal,
   verifyBalanceChain,
 } from "./index.js";
@@ -31,6 +35,34 @@ describe("Cleared Modules v1 — Money & Billing Rules", () => {
 
     // Early in Feb (28 days): expires 2026-02-10, paid 2026-02-01 -> +28 days = 2026-03-10
     expect(computeFixedDateRenewal(10, "2026-02-01", "2026-02-10", 1)).toBe("2026-03-10");
+
+    // 2026-12-09 Part 4: cycle 5, current expire 30-12-2026 -> next cycle date is 05-01-2027 regardless of pay day
+    expect(computeFixedDateRenewal(5, "2026-12-20", "2026-12-30", 1)).toBe("2027-01-05");
+    expect(computeFixedDateRenewal(5, "2027-01-02", "2026-12-30", 1)).toBe("2027-01-05");
+    expect(computeFixedDateRenewal(31, "2026-01-20", "2026-01-31", 1)).toBe("2026-02-28");
+    expect(computeDateToDateRenewal("2026-12-15", "2026-12-20", 1)).toBe("2027-01-20");
+  });
+
+  it("Client ID pattern formatting and reseller prefix uniqueness (Part 2)", () => {
+    expect(formatClientIdFromBase("100", 1)).toBe("1001");
+    expect(formatClientIdFromBase("100", 10)).toBe("1010");
+    expect(formatClientIdFromBase("ANQ", 1)).toBe("ANQ1");
+    expect(formatClientIdFromBase("ANQ", 10)).toBe("ANQ10");
+    expect(formatClientIdFromBase("890@", 1)).toBe("890@1");
+    expect(formatClientIdFromBase("890@", 2)).toBe("890@2");
+    expect(formatClientIdFromBase("FM00", 1)).toBe("FM001");
+    expect(formatClientIdFromBase("FM00", 10)).toBe("FM010");
+    expect(formatClientIdFromBase("FM00", 100)).toBe("FM100");
+    expect(formatClientIdFromBase("FM00", 1000)).toBe("FM1000");
+
+    const taken = new Set<string>();
+    const p1 = generateResellerPrefix("Himel", taken);
+    expect(p1).toBe("H");
+    taken.add(p1);
+    const p2 = generateResellerPrefix("Hasan", taken);
+    expect(p2).toBe("HS");
+    expect(buildResellerBaseSeries(p1)).toBe("H100");
+    expect(formatClientIdFromBase(buildResellerBaseSeries(p1), 1)).toBe("H1001");
   });
 
   it("Advance consumes only whole months; partial Advance never extends validity", () => {

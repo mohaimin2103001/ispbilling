@@ -9,6 +9,7 @@ import { billing } from "./routes/billing.js";
 import { clearedBilling } from "./routes/cleared-billing.js";
 import { clients } from "./routes/clients.js";
 import { clientsV2 } from "./routes/clients-v2.js";
+import { cti } from "./routes/cti.js";
 import { hooks } from "./routes/hooks.js";
 import { mikrotik } from "./routes/mikrotik.js";
 import { network } from "./routes/network.js";
@@ -75,6 +76,7 @@ export function createApp(deps: Deps) {
   merchant.route("/", profileSettings);
   merchant.route("/reports", reports);
   merchant.route("/resellers", resellers);
+  merchant.route("/cti", cti);
   merchant.route("/", platformOps);
   app.route("/v1/merchant", merchant);
 

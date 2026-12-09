@@ -1,8 +1,9 @@
 "use client";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { CustomCalendarModal } from "../../components/CustomCalendar";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
+import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
 interface RouterRow {
@@ -53,6 +54,51 @@ interface RouterAlertRow {
   alertType: string;
   message: string;
   createdAt: string;
+}
+
+interface SyncPreviewItem {
+  pppoeUsername: string;
+  comment: string | null;
+  profile: string;
+  disabled: boolean;
+  hasPackage: boolean;
+  packageId: string | null;
+  packageName: string | null;
+}
+
+interface UnknownClientItem {
+  id: string;
+  code: string;
+  name: string;
+  phone: string;
+  pppoeUsername: string;
+  packageId: string;
+  packageName: string;
+  mikrotikProfile: string;
+  popId: string | null;
+  popName: string | null;
+  zoneId: string | null;
+  zoneName: string | null;
+  areaId: string | null;
+  areaName: string | null;
+  ownerId: string | null;
+  ownerName: string;
+  status: string;
+}
+
+interface BlacklistRow {
+  id: string;
+  routerId: string;
+  routerName?: string;
+  pppoeUsername: string;
+  reason: string | null;
+  createdAt: string;
+}
+
+function defaultOneMonthLaterIso(): string {
+  const d = new Date(Date.now() + 6 * 3600 * 1000);
+  d.setUTCMonth(d.getUTCMonth() + 1);
+  return d.toISOString().slice(0, 10);
 }
 
 interface BulkPushReport {
@@ -136,6 +182,52 @@ export default function MikrotikPage() {
   const [bulkReport, setBulkReport] = useState<BulkPushReport | null>(null);
   const [pushingRouterName, setPushingRouterName] = useState<string | null>(null);
 
+  // Part 7 & Part 15 Tabs
+  const [mtTab, setMtTab] = useState<"routers" | "selectClients" | "unknownClients" | "blacklist">("routers");
+  const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
+  const [zones, setZones] = useState<{ id: string; popId: string; name: string }[]>([]);
+  const [areas, setAreas] = useState<{ id: string; popId: string; zoneId: string | null; name: string }[]>([]);
+
+  // Select Clients state (Part 15)
+  const [scRouterId, setScRouterId] = useState("");
+  const [scLoading, setScLoading] = useState(false);
+  const [scData, setScData] = useState<{ hasSyncedPackages: boolean; syncedPackageCount: number; items: SyncPreviewItem[] } | null>(null);
+  const [scSearch, setScSearch] = useState("");
+  const [scSelected, setScSelected] = useState<Set<string>>(new Set());
+  const [scPage, setScPage] = useState(1);
+  const [scPageSize, setScPageSize] = useState<number>(100);
+  const [scGotoPage, setScGotoPage] = useState("");
+  const [scExpiresOn, setScExpiresOn] = useState(defaultOneMonthLaterIso);
+  const [scCalOpen, setScCalOpen] = useState(false);
+  const [scSaving, setScSaving] = useState(false);
+
+  // Unknown Client state (Part 7)
+  const [ukLoading, setUkLoading] = useState(false);
+  const [ukData, setUkData] = useState<{
+    totalUnknown: number;
+    items: UnknownClientItem[];
+    packages: { id: string; name: string; count: number }[];
+    owners: { id: string; name: string }[];
+  }>({ totalUnknown: 0, items: [], packages: [], owners: [] });
+  const [ukQ, setUkQ] = useState("");
+  const [ukPkgId, setUkPkgId] = useState("");
+  const [ukPopId, setUkPopId] = useState("");
+  const [ukZoneId, setUkZoneId] = useState("");
+  const [ukAreaId, setUkAreaId] = useState("");
+  const [ukOwnerId, setUkOwnerId] = useState("");
+  const [ukPage, setUkPage] = useState(1);
+  const [ukPageSize, setUkPageSize] = useState<number>(100);
+  const [ukSelected, setUkSelected] = useState<Set<string>>(new Set());
+  const [ukPushIds, setUkPushIds] = useState<string[] | null>(null);
+  const [ukPushRouterId, setUkPushRouterId] = useState("");
+  const [ukPushing, setUkPushing] = useState(false);
+  const [ukRowErrors, setUkRowErrors] = useState<Record<string, string>>({});
+
+  // Black List state (Part 15)
+  const [blRouterId, setBlRouterId] = useState("");
+  const [blLoading, setBlLoading] = useState(false);
+  const [blItems, setBlItems] = useState<BlacklistRow[]>([]);
+
   const canManage = !me || me.role === "merchant" || me.permissions.includes("mikrotik.manage");
   const canSync = !me || me.role === "merchant" || me.permissions.includes("mikrotik.sync");
 
@@ -152,16 +244,98 @@ export default function MikrotikPage() {
     api<{ items: typeof allPackages }>("/v1/merchant/packages")
       .then((r) => setAllPackages(r.items))
       .catch(() => {});
+    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy/options")
+      .then((r) => {
+        setPops(r.pops ?? []);
+        setZones(r.zones ?? []);
+        setAreas(r.areas ?? []);
+      })
+      .catch(() => {});
   }, []);
+
+  const loadSelectClients = useCallback(async (routerId: string) => {
+    setScRouterId(routerId);
+    setScSelected(new Set());
+    setScPage(1);
+    if (!routerId) {
+      setScData(null);
+      return;
+    }
+    setScLoading(true);
+    setErr(null);
+    try {
+      const res = await api<{ hasSyncedPackages: boolean; syncedPackageCount: number; items: SyncPreviewItem[] }>(
+        `/v1/merchant/routers/${routerId}/sync-preview`,
+      );
+      setScData(res);
+    } catch (ex) {
+      setScData(null);
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setScLoading(false);
+    }
+  }, [lang]);
+
+  const loadUnknownClients = useCallback(async () => {
+    setUkLoading(true);
+    setErr(null);
+    try {
+      const qs = new URLSearchParams();
+      if (ukQ.trim()) qs.set("q", ukQ.trim());
+      if (ukPkgId) qs.set("packageId", ukPkgId);
+      if (ukPopId) qs.set("popId", ukPopId);
+      if (ukZoneId) qs.set("zoneId", ukZoneId);
+      if (ukAreaId) qs.set("areaId", ukAreaId);
+      if (ukOwnerId) qs.set("ownerId", ukOwnerId);
+      const res = await api<typeof ukData>(`/v1/merchant/unknown-clients?${qs}`);
+      setUkData(res);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setUkLoading(false);
+    }
+  }, [ukQ, ukPkgId, ukPopId, ukZoneId, ukAreaId, ukOwnerId, lang]);
+
+  const loadBlacklist = useCallback(async (routerId: string) => {
+    setBlRouterId(routerId);
+    if (!routerId) {
+      setBlItems([]);
+      return;
+    }
+    setBlLoading(true);
+    setErr(null);
+    try {
+      const res = await api<{ items: BlacklistRow[] }>(`/v1/merchant/routers/${routerId}/blacklist`);
+      const rName = routers.find((r) => r.id === routerId)?.name;
+      setBlItems((res.items ?? []).map((it) => ({ ...it, routerName: it.routerName ?? rName })));
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setBlLoading(false);
+    }
+  }, [routers, lang]);
 
   useEffect(() => {
     load();
     if (typeof window !== "undefined") {
       const qs = new URLSearchParams(window.location.search);
       const rid = qs.get("routerId");
+      const tabParam = qs.get("tab");
       if (rid) setSyncRouterId(rid);
+      if (tabParam === "selectClients" || tabParam === "unknownClients" || tabParam === "blacklist") {
+        setMtTab(tabParam);
+        if (tabParam === "selectClients" && rid) loadSelectClients(rid);
+      }
     }
-  }, [load]);
+  }, [load, loadSelectClients]);
+
+  useEffect(() => {
+    if (mtTab === "unknownClients") loadUnknownClients();
+  }, [mtTab, loadUnknownClients]);
+
+  useEffect(() => {
+    if (mtTab === "blacklist" && blRouterId) loadBlacklist(blRouterId);
+  }, [mtTab, blRouterId, loadBlacklist]);
 
   const reasonText = (reasonKey?: string) => {
     if (reasonKey === "bad_credentials") return t(lang, "reasonBadCreds");
@@ -388,19 +562,132 @@ export default function MikrotikPage() {
       setErr(t(lang, "syncPackagesFirstMsg"));
       return;
     }
+    setMtTab("selectClients");
+    loadSelectClients(r.id);
+  };
+
+  const saveSelectedClients = async () => {
+    if (!scRouterId || scSelected.size === 0) return;
+    if (!scData?.hasSyncedPackages) {
+      setErr(t(lang, "syncPackagesFirstNote"));
+      return;
+    }
+    setScSaving(true);
     setErr(null);
     setMsg(null);
     try {
-      const res = await api<UserImportReport>(`/v1/merchant/routers/${r.id}/sync-users-live`, { method: "POST" });
-      setImportReport({ ...res, routerName: r.name });
+      const res = await api<{ importedCount: number; restoredCount: number; removedTrashedCount: number }>(
+        `/v1/merchant/routers/${scRouterId}/select-clients-import`,
+        {
+          method: "POST",
+          json: {
+            usernames: [...scSelected],
+            expiresOn: scExpiresOn,
+          },
+        },
+      );
+      setMsg(
+        `${t(lang, "saveSelectedClientsBtn")}: ${formatNum(res.importedCount, lang)} ✓`,
+      );
+      setScSelected(new Set());
       load();
-      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("alerts-updated"));
+      loadSelectClients(scRouterId);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-      load();
-      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("alerts-updated"));
+    } finally {
+      setScSaving(false);
     }
   };
+
+  const moveSelectedToBlacklist = async () => {
+    if (!scRouterId || scSelected.size === 0) return;
+    setScSaving(true);
+    setErr(null);
+    try {
+      await api(`/v1/merchant/routers/${scRouterId}/blacklist`, {
+        method: "POST",
+        json: { usernames: [...scSelected], reason: "Blacklisted during client sync" },
+      });
+      setMsg(`${t(lang, "moveToBlacklistBtn")}: ${formatNum(scSelected.size, lang)} ✓`);
+      setScSelected(new Set());
+      loadSelectClients(scRouterId);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setScSaving(false);
+    }
+  };
+
+  const removeFromBlacklist = async (routerId: string, pppoeUsername: string) => {
+    setErr(null);
+    try {
+      await api(`/v1/merchant/routers/${routerId}/blacklist/${encodeURIComponent(pppoeUsername)}`, {
+        method: "DELETE",
+      });
+      setMsg(`${pppoeUsername}: ${t(lang, "removeFromBlacklistBtn")} ✓`);
+      loadBlacklist(routerId);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
+
+  const executeUnknownPush = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ukPushIds || ukPushIds.length === 0 || !ukPushRouterId) return;
+    setUkPushing(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const rName = routers.find((r) => r.id === ukPushRouterId)?.name ?? "MikroTik";
+      const res = await api<Omit<BulkPushReport, "routerName">>(`/v1/merchant/routers/${ukPushRouterId}/bulk-push`, {
+        method: "POST",
+        json: { clientIds: ukPushIds },
+      });
+      setBulkReport({ routerName: rName, ...res });
+      const errMap: Record<string, string> = {};
+      for (const f of res.failedRows ?? []) {
+        errMap[f.pppoeUsername] = f.reason;
+      }
+      setUkRowErrors((prev) => ({ ...prev, ...errMap }));
+      setUkPushIds(null);
+      setUkSelected(new Set());
+      setMsg(`${rName}: ${formatNum(res.created + res.updated, lang)} ${t(lang, "createdCountLabel")} / ${formatNum(res.failed, lang)} ${t(lang, "failedCountLabel")}`);
+      load();
+      loadUnknownClients();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setUkPushing(false);
+    }
+  };
+
+  const scFiltered = useMemo(() => {
+    const all = scData?.items ?? [];
+    const q = scSearch.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      (it) =>
+        it.pppoeUsername.toLowerCase().includes(q) ||
+        (it.comment ?? "").toLowerCase().includes(q) ||
+        it.profile.toLowerCase().includes(q),
+    );
+  }, [scData, scSearch]);
+
+  const scTotalPages = scPageSize === 0 ? 1 : Math.max(1, Math.ceil(scFiltered.length / scPageSize));
+  const scSafePage = Math.min(scPage, scTotalPages);
+  const scPaged = useMemo(() => {
+    if (scPageSize === 0) return scFiltered;
+    const start = (scSafePage - 1) * scPageSize;
+    return scFiltered.slice(start, start + scPageSize);
+  }, [scFiltered, scSafePage, scPageSize]);
+
+  const ukTotalPages = ukPageSize === 0 ? 1 : Math.max(1, Math.ceil(ukData.items.length / ukPageSize));
+  const ukSafePage = Math.min(ukPage, ukTotalPages);
+  const ukPaged = useMemo(() => {
+    if (ukPageSize === 0) return ukData.items;
+    const start = (ukSafePage - 1) * ukPageSize;
+    return ukData.items.slice(start, start + ukPageSize);
+  }, [ukData.items, ukSafePage, ukPageSize]);
 
   const runBulkPush = async (r: RouterRow) => {
     setErr(null);
@@ -471,6 +758,43 @@ export default function MikrotikPage() {
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {pushingRouterName && <div className="banner" style={{ marginBottom: 12 }}>{t(lang, "pushingProgressMsg")} ({pushingRouterName})</div>}
 
+      {/* Part 7 & Part 15 Navigation Tabs */}
+      <div className="toolbar" style={{ marginBottom: 14, flexWrap: "wrap" }}>
+        <button type="button" className={`sc-btn ${mtTab === "routers" ? "primary" : ""}`} onClick={() => setMtTab("routers")}>
+          MikroTik ({formatNum(routers.length, lang)})
+        </button>
+        <button
+          type="button"
+          className={`sc-btn ${mtTab === "selectClients" ? "primary" : ""}`}
+          onClick={() => {
+            setMtTab("selectClients");
+            if (!scRouterId && routers[0]) loadSelectClients(routers[0].id);
+          }}
+        >
+          {t(lang, "selectClientsTab")}
+        </button>
+        <button
+          type="button"
+          className={`sc-btn ${mtTab === "unknownClients" ? "primary" : ""}`}
+          onClick={() => setMtTab("unknownClients")}
+        >
+          {t(lang, "unknownClientsTab")} ({formatNum(ukData.totalUnknown, lang)})
+        </button>
+        <button
+          type="button"
+          className={`sc-btn ${mtTab === "blacklist" ? "primary" : ""}`}
+          onClick={() => {
+            setMtTab("blacklist");
+            const rid = blRouterId || scRouterId || routers[0]?.id || "";
+            if (rid) loadBlacklist(rid);
+          }}
+        >
+          {t(lang, "blacklistTab")}
+        </button>
+      </div>
+
+      {mtTab === "routers" && (
+        <>
       {/* Part 1: Router List Table */}
       <div className="table-wrap" style={{ marginBottom: 18 }}>
         <table>
@@ -518,11 +842,11 @@ export default function MikrotikPage() {
                       load();
                     }}
                   >
-                    {r.autoHeal ? "ON" : "OFF"}
+                    {t(lang, r.autoHeal ? "onStatusUpper" : "offStatusUpper")}
                   </button>
                 </td>
                 <td style={{ fontSize: 12 }}>
-                  {r.lastSyncAt ? new Date(r.lastSyncAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB") : t(lang, "neverSyncedLabel")}
+                  {r.lastSyncAt ? formatDateTime(r.lastSyncAt, lang) : t(lang, "neverSyncedLabel")}
                 </td>
                 <td>
                   <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
@@ -809,7 +1133,7 @@ export default function MikrotikPage() {
                     <td>{a.routerName}</td>
                     <td><code>{a.alertType}</code></td>
                     <td>{a.message}</td>
-                    <td>{new Date(a.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
+                    <td>{formatDateTime(a.createdAt, lang)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -817,12 +1141,439 @@ export default function MikrotikPage() {
           </div>
         </div>
       )}
+        </>
+      )}
+
+      {/* ───────── PART 15: SELECT CLIENTS (MIKROTIK USER SYNC) ───────── */}
+      {mtTab === "selectClients" && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="toolbar" style={{ marginBottom: 12, flexWrap: "wrap", gap: 8 }}>
+            <h3 style={{ margin: 0 }}>{t(lang, "selectClientsTab")}</h3>
+            <select value={scRouterId} onChange={(e) => loadSelectClients(e.target.value)}>
+              <option value="">{t(lang, "selectRouterOpt")}</option>
+              {routers.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name} ({r.host}) — {formatNum(r.syncedPackageCount, lang)} {t(lang, "packages")}
+                </option>
+              ))}
+            </select>
+            <input
+              placeholder={t(lang, "searchShortPlaceholder")}
+              value={scSearch}
+              onChange={(e) => {
+                setScSearch(e.target.value);
+                setScPage(1);
+              }}
+              style={{ maxWidth: 260 }}
+            />
+            {scSelected.size > 0 && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+                <span className="pill green">{formatNum(scSelected.size, lang)}</span>
+                <button type="button" className="sc-btn" onClick={() => setScSelected(new Set())}>{t(lang, "clearBtn")}</button>
+              </div>
+            )}
+          </div>
+
+          {scRouterId && scData && !scData.hasSyncedPackages && (
+            <div className="banner" style={{ marginBottom: 12, color: "var(--amber, #d97706)" }}>
+              {t(lang, "syncPackagesFirstNote")}
+            </div>
+          )}
+
+          {scLoading && <p style={{ color: "var(--muted)" }}>{t(lang, "loadingText")}</p>}
+
+          {scRouterId && !scLoading && scData && (
+            <>
+              <div className="table-wrap" style={{ marginBottom: 12 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>
+                        <input
+                          type="checkbox"
+                          checked={
+                            scPaged.some((r) => r.hasPackage) &&
+                            scPaged.filter((r) => r.hasPackage).every((r) => scSelected.has(r.pppoeUsername))
+                          }
+                          onChange={(e) => {
+                            const next = new Set(scSelected);
+                            for (const r of scPaged) {
+                              if (!r.hasPackage) continue;
+                              if (e.target.checked) next.add(r.pppoeUsername);
+                              else next.delete(r.pppoeUsername);
+                            }
+                            setScSelected(next);
+                          }}
+                        />
+                      </th>
+                      <th>{t(lang, "pppoeUsername")}</th>
+                      <th>{t(lang, "profileNameLabel")}</th>
+                      <th>{t(lang, "packageCol")}</th>
+                      <th>{t(lang, "nameCol")} / {t(lang, "noteLabel")}</th>
+                      <th>{t(lang, "statusCol")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {scPaged.map((u) => {
+                      const checked = scSelected.has(u.pppoeUsername);
+                      return (
+                        <tr key={u.pppoeUsername} style={!u.hasPackage ? { opacity: 0.55 } : undefined}>
+                          <td>
+                            <input
+                              type="checkbox"
+                              disabled={!u.hasPackage}
+                              checked={checked}
+                              title={!u.hasPackage ? t(lang, "syncPackagesFirstNote") : ""}
+                              onChange={(e) => {
+                                const next = new Set(scSelected);
+                                if (e.target.checked) next.add(u.pppoeUsername);
+                                else next.delete(u.pppoeUsername);
+                                setScSelected(next);
+                              }}
+                            />
+                          </td>
+                          <td><code>{u.pppoeUsername}</code></td>
+                          <td><code>{u.profile}</code></td>
+                          <td>
+                            {u.packageName ? (
+                              <span className="pill green">{u.packageName}</span>
+                            ) : (
+                              <span className="pill amber">{t(lang, "syncPackagesFirstNote")}</span>
+                            )}
+                          </td>
+                          <td>{u.comment ?? "—"}</td>
+                          <td>
+                            <span className={`pill ${u.disabled ? "gray" : "green"}`}>
+                              {formatStatusLabel(u.disabled ? "disabled" : "active", lang)}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {scPaged.length === 0 && (
+                      <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Pagination bar */}
+              <div className="toolbar" style={{ marginBottom: 12, flexWrap: "wrap", gap: 8, fontSize: 13 }}>
+                <span>{t(lang, "rowsPerPageLabel")}:</span>
+                <select
+                  value={scPageSize}
+                  onChange={(e) => {
+                    setScPageSize(Number(e.target.value));
+                    setScPage(1);
+                  }}
+                >
+                  <option value={100}>{formatNum(100, lang)}</option>
+                  <option value={300}>{formatNum(300, lang)}</option>
+                  <option value={500}>{formatNum(500, lang)}</option>
+                  <option value={1000}>{formatNum(1000, lang)}</option>
+                  <option value={0}>{t(lang, "allStatus")}</option>
+                </select>
+                <button type="button" className="sc-btn" disabled={scSafePage <= 1} onClick={() => setScPage(1)}>«</button>
+                <button type="button" className="sc-btn" disabled={scSafePage <= 1} onClick={() => setScPage((p) => Math.max(1, p - 1))}>‹</button>
+                <span>{formatNum(scSafePage, lang)} / {formatNum(scTotalPages, lang)} ({formatNum(scFiltered.length, lang)})</span>
+                <button type="button" className="sc-btn" disabled={scSafePage >= scTotalPages} onClick={() => setScPage((p) => Math.min(scTotalPages, p + 1))}>›</button>
+                <button type="button" className="sc-btn" disabled={scSafePage >= scTotalPages} onClick={() => setScPage(scTotalPages)}>»</button>
+                <span style={{ marginLeft: 8 }}>{t(lang, "goToPageLabel")}:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={scTotalPages}
+                  value={scGotoPage}
+                  onChange={(e) => setScGotoPage(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      const n = Math.min(scTotalPages, Math.max(1, Number(scGotoPage) || 1));
+                      setScPage(n);
+                    }
+                  }}
+                  style={{ width: 64 }}
+                />
+              </div>
+
+              {/* Expire Date (Custom Calendar) + 11:59 AM + Direct Save + Move to Black List */}
+              <div className="toolbar" style={{ flexWrap: "wrap", gap: 10, padding: 12, background: "var(--surface2)", borderRadius: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <strong>{t(lang, "expireDate")}:</strong>
+                  <button type="button" className="sc-btn" onClick={() => setScCalOpen(true)}>
+                    📅 {formatDisplayDate(scExpiresOn, lang)}
+                  </button>
+                  <span style={{ color: "var(--muted)", background: "var(--surface)", border: "1px solid var(--line)", padding: "4px 8px", borderRadius: 6, fontSize: 12 }}>
+                    11:59 AM
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 8, marginLeft: "auto" }}>
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    disabled={scSaving || scSelected.size === 0}
+                    onClick={moveSelectedToBlacklist}
+                  >
+                    {t(lang, "moveToBlacklistBtn")} ({formatNum(scSelected.size, lang)})
+                  </button>
+                  <button
+                    type="button"
+                    className="sc-btn primary"
+                    disabled={scSaving || scSelected.size === 0 || !scData.hasSyncedPackages}
+                    onClick={saveSelectedClients}
+                  >
+                    {scSaving ? t(lang, "saving") : `${t(lang, "saveSelectedClientsBtn")} (${formatNum(scSelected.size, lang)})`}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ───────── PART 7: UNKNOWN CLIENT & PUSH ───────── */}
+      {mtTab === "unknownClients" && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="toolbar" style={{ marginBottom: 12, flexWrap: "wrap", gap: 8 }}>
+            <h3 style={{ margin: 0 }}>{t(lang, "unknownClientsTab")} ({formatNum(ukData.totalUnknown, lang)})</h3>
+            <input
+              placeholder={t(lang, "searchShortPlaceholder")}
+              value={ukQ}
+              onChange={(e) => { setUkQ(e.target.value); setUkPage(1); }}
+              style={{ maxWidth: 220 }}
+            />
+            <select value={ukPkgId} onChange={(e) => { setUkPkgId(e.target.value); setUkPage(1); }}>
+              <option value="">{t(lang, "packages")} ({t(lang, "allStatus")})</option>
+              {ukData.packages.map((p) => (
+                <option key={p.id} value={p.id}>{p.name} ({formatNum(p.count, lang)})</option>
+              ))}
+            </select>
+            <select value={ukPopId} onChange={(e) => { setUkPopId(e.target.value); setUkZoneId(""); setUkAreaId(""); setUkPage(1); }}>
+              <option value="">POP ({t(lang, "allStatus")})</option>
+              {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+            <select value={ukZoneId} onChange={(e) => { setUkZoneId(e.target.value); setUkAreaId(""); setUkPage(1); }}>
+              <option value="">Zone ({t(lang, "allStatus")})</option>
+              {zones.filter((z) => !ukPopId || z.popId === ukPopId).map((z) => (
+                <option key={z.id} value={z.id}>{z.name}</option>
+              ))}
+            </select>
+            <select value={ukAreaId} onChange={(e) => { setUkAreaId(e.target.value); setUkPage(1); }}>
+              <option value="">Area ({t(lang, "allStatus")})</option>
+              {areas.filter((a) => (!ukPopId || a.popId === ukPopId) && (!ukZoneId || a.zoneId === ukZoneId)).map((a) => (
+                <option key={a.id} value={a.id}>{a.name}</option>
+              ))}
+            </select>
+            <select value={ukOwnerId} onChange={(e) => { setUkOwnerId(e.target.value); setUkPage(1); }}>
+              <option value="">{t(lang, "ownerLabel")} ({t(lang, "allStatus")})</option>
+              <option value="merchant">Merchant</option>
+              {ukData.owners.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+            </select>
+            <div style={{ display: "flex", gap: 6, marginLeft: "auto" }}>
+              {ukSelected.size > 0 && (
+                <button
+                  type="button"
+                  className="sc-btn primary"
+                  onClick={() => {
+                    setUkPushIds([...ukSelected]);
+                    setUkPushRouterId(routers[0]?.id ?? "");
+                  }}
+                >
+                  {t(lang, "bulkPushBtn")} ({formatNum(ukSelected.size, lang)})
+                </button>
+              )}
+              <button type="button" className="sc-btn" onClick={loadUnknownClients}>{t(lang, "refreshBtn")}</button>
+            </div>
+          </div>
+
+          {ukLoading && <p style={{ color: "var(--muted)" }}>{t(lang, "loadingText")}</p>}
+
+          <div className="table-wrap" style={{ marginBottom: 10 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>
+                    <input
+                      type="checkbox"
+                      checked={ukPaged.length > 0 && ukPaged.every((r) => ukSelected.has(r.id))}
+                      onChange={(e) => {
+                        const next = new Set(ukSelected);
+                        for (const r of ukPaged) {
+                          if (e.target.checked) next.add(r.id);
+                          else next.delete(r.id);
+                        }
+                        setUkSelected(next);
+                      }}
+                    />
+                  </th>
+                  <th>{t(lang, "clientIdCol")}</th>
+                  <th>{t(lang, "nameCol")}</th>
+                  <th>{t(lang, "pppoeUsername")}</th>
+                  <th>{t(lang, "packageCol")}</th>
+                  <th>POP / Zone / Area</th>
+                  <th>{t(lang, "ownerLabel")}</th>
+                  <th>MikroTik</th>
+                  <th>{t(lang, "actionsCol")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ukPaged.map((c) => {
+                  const rowErr = ukRowErrors[c.pppoeUsername];
+                  return (
+                    <tr key={c.id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={ukSelected.has(c.id)}
+                          onChange={(e) => {
+                            const next = new Set(ukSelected);
+                            if (e.target.checked) next.add(c.id);
+                            else next.delete(c.id);
+                            setUkSelected(next);
+                          }}
+                        />
+                      </td>
+                      <td><code>{c.code}</code></td>
+                      <td><strong>{c.name}</strong></td>
+                      <td><code>{c.pppoeUsername}</code></td>
+                      <td>{c.packageName}</td>
+                      <td style={{ fontSize: 12 }}>{[c.popName, c.zoneName, c.areaName].filter(Boolean).join(" / ") || "—"}</td>
+                      <td>{c.ownerName}</td>
+                      <td>
+                        <span className="pill amber">{t(lang, "noMikrotikBadge")}</span>
+                        {rowErr && <div style={{ color: "var(--red)", fontSize: 11, marginTop: 2 }}>{t(lang, "failedLabel")}: {rowErr}</div>}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="sc-btn"
+                          onClick={() => {
+                            setUkPushIds([c.id]);
+                            setUkPushRouterId(routers[0]?.id ?? "");
+                          }}
+                        >
+                          {t(lang, "singlePushBtn")}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {ukPaged.length === 0 && (
+                  <tr><td colSpan={9} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="toolbar" style={{ gap: 8, fontSize: 13 }}>
+            <span>{t(lang, "rowsPerPageLabel")}:</span>
+            <select value={ukPageSize} onChange={(e) => { setUkPageSize(Number(e.target.value)); setUkPage(1); }}>
+              <option value={100}>{formatNum(100, lang)}</option>
+              <option value={300}>{formatNum(300, lang)}</option>
+              <option value={0}>{t(lang, "allStatus")}</option>
+            </select>
+            <button type="button" className="sc-btn" disabled={ukSafePage <= 1} onClick={() => setUkPage((p) => Math.max(1, p - 1))}>‹</button>
+            <span>{formatNum(ukSafePage, lang)} / {formatNum(ukTotalPages, lang)} ({formatNum(ukData.items.length, lang)})</span>
+            <button type="button" className="sc-btn" disabled={ukSafePage >= ukTotalPages} onClick={() => setUkPage((p) => Math.min(ukTotalPages, p + 1))}>›</button>
+          </div>
+        </div>
+      )}
+
+      {/* ───────── PART 15: BLACK LIST TAB ───────── */}
+      {mtTab === "blacklist" && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="toolbar" style={{ marginBottom: 12, gap: 8 }}>
+            <h3 style={{ margin: 0 }}>{t(lang, "blacklistTab")}</h3>
+            <select value={blRouterId} onChange={(e) => loadBlacklist(e.target.value)}>
+              <option value="">{t(lang, "selectRouterOpt")}</option>
+              {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+            </select>
+          </div>
+          {blLoading && <p style={{ color: "var(--muted)" }}>{t(lang, "loadingText")}</p>}
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>{t(lang, "pppoeUsername")}</th>
+                  <th>MikroTik</th>
+                  <th>{t(lang, "noteLabel")}</th>
+                  <th>{t(lang, "dateCol")}</th>
+                  <th>{t(lang, "actionsCol")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {blItems.map((b) => (
+                  <tr key={b.id}>
+                    <td><code>{b.pppoeUsername}</code></td>
+                    <td>{b.routerName ?? "—"}</td>
+                    <td>{b.reason ?? "—"}</td>
+                    <td>{formatDateTime(b.createdAt, lang)}</td>
+                    <td>
+                      <button type="button" className="sc-btn" onClick={() => removeFromBlacklist(b.routerId, b.pppoeUsername)}>
+                        {t(lang, "removeFromBlacklistBtn")}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {blItems.length === 0 && (
+                  <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Custom Calendar Modal for Select Clients Expire Date (Part 15.4) */}
+      {scCalOpen && (
+        <CustomCalendarModal
+          initialDate={scExpiresOn}
+          lang={lang}
+          title={t(lang, "expireDate")}
+          onCancel={() => setScCalOpen(false)}
+          onConfirm={(iso) => {
+            setScExpiresOn(iso);
+            setScCalOpen(false);
+          }}
+        />
+      )}
+
+      {/* Unknown Client Push Router Picker Modal */}
+      {ukPushIds && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(440px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "bulkPushBtn")} ({formatNum(ukPushIds.length, lang)})</h3>
+              <button type="button" className="sc-btn" onClick={() => setUkPushIds(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <form className="form" onSubmit={executeUnknownPush}>
+              <label>
+                {t(lang, "selectRouterOpt")} *
+                <select required value={ukPushRouterId} onChange={(e) => setUkPushRouterId(e.target.value)}>
+                  <option value="">{t(lang, "selectShort")}</option>
+                  {routers.map((r) => (
+                    <option key={r.id} value={r.id}>{r.name} ({r.host})</option>
+                  ))}
+                </select>
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 10 }}>
+                <button type="button" className="sc-btn" onClick={() => setUkPushIds(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary" disabled={ukPushing || !ukPushRouterId}>
+                  {ukPushing ? t(lang, "pushingProgressMsg") : t(lang, "bulkPushBtn")}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Part 2: Add / Edit MikroTik Modal (exact field order: Name, IP, API Port, Username, Password, Sync Time) */}
       {formOpen && (
-        <div className="modal-backdrop" onClick={() => setFormOpen(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(520px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>{editingId ? t(lang, "editMikrotikTitle") : t(lang, "addMikrotikBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>{editingId ? t(lang, "editMikrotikTitle") : t(lang, "addMikrotikBtn")}</h3>
+              <button type="button" className="sc-btn" onClick={() => setFormOpen(false)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={submitRouterForm}>
               <label>{t(lang, "routerNameLabel")} *<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
               <label>{t(lang, "routerIpLabel")} *<input required value={host} onChange={(e) => { setHost(e.target.value); setTestedStatus("unknown"); }} /></label>

@@ -16,6 +16,8 @@ export * from "./tickets.js";
 export * from "./trash.js";
 export * from "./inventory.js";
 export * from "./accounts.js";
+export * from "./client-code.js";
+export * from "./cti.js";
 export * from "./sms.js";
 export { createTenantWithOwner, type BootstrapInput } from "./bootstrap.js";
 export { seedDemoMerchant, type DemoSeedResult } from "./seed.js";

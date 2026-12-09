@@ -47,7 +47,7 @@ You are helping build a complete ISP billing and management software for the Ban
 - **Billing type:** Phase 1 = Fixed Day billing per client (same date every month; paying late does not move the date). Date-to-Date billing is a Phase 2 per-client option.
 - **Packages:** MikroTik enforces the real speed limit; the software only assigns the package. Each package also has a **Display Speed** field (e.g. real 10 Mbps, portal/app shows 15 Mbps).
 - **Reseller billing is merchant-first PREPAID, not a recharge/balance system.** Resellers are invoiced in advance on their total active+expired clients, counted **pro-rata by active days** (this closes the snapshot-count loophole). A client's unpaid due is the reseller's own risk. Partial payments carry forward with reminders. Each level of the chain (Sub-Reseller → Reseller → Merchant) is invoiced on its own total.
-- **Reseller limits (set per reseller by the merchant):** free lines 1–5; expiry-date extension 1–3 days.
+- **Reseller limits (set per reseller by the merchant):** free lines 1–5; promise/expiry-date extension 0–5 days.
 - **Webhook Payment System (Send-Money auto-activation):** incoming mobile payments are matched by (1) reference username, then (2) mobile number, then (3) amount. A match pays the bill and reactivates an expired line automatically; unmatched payments go to an Unmatched Payments list.
 - **Migration key:** bulk import/migration is keyed on the PPPoE username.
 - **OLT policy:** support many vendors (VSOL, BDCOM, C-Data, CoreLink, HSGQ...), but NO vendor goes live without testing on real hardware first. In practice: VSOL/C-Data/BDCOM connect via Telnet, CoreLink via SNMP.

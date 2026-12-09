@@ -1,11 +1,11 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { DateInput } from "../../components/DateInput";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { RechargeModal } from "../../components/RechargeModal";
 import { Shell, useAppShell } from "../../components/Shell";
-import { api } from "../../lib/api";
+import { api, apiText } from "../../lib/api";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
@@ -32,6 +32,10 @@ interface ClientRow {
   branchName?: string | null;
   resellerId?: string | null;
   resellerName?: string | null;
+  routerId?: string | null;
+  routerName?: string | null;
+  isMacUser?: boolean;
+  billDay?: number | null;
   clientType?: "regular" | "free" | "vip";
   billingSystem?: "fixed_date" | "date_to_date";
   dayLeft?: number | null;
@@ -44,7 +48,7 @@ interface ClientsSummaryResp {
   totalPages?: number;
   page?: number;
   totals?: { billPaisa: number; advancePaisa: number; duePaisa: number };
-  counts?: { all: number; paid: number; unpaid: number; due: number; expired: number; blocked: number; inactive: number; free: number };
+  counts?: { all: number; paid: number; unpaid: number; due: number; expired: number; blocked: number; inactive: number; free: number; others?: number };
 }
 
 interface BulkPreviewResp {
@@ -95,18 +99,32 @@ export default function ClientsPage() {
   const [areaFilter, setAreaFilter] = useState("");
   const [pkgFilter, setPkgFilter] = useState("");
   const [resellerFilter, setResellerFilter] = useState("");
+  const [billDayFilter, setBillDayFilter] = useState("");
+  const [onlineFilter, setOnlineFilter] = useState<"" | "online" | "offline">("");
+  const [routerFilter, setRouterFilter] = useState("");
+  const [oltFilter, setOltFilter] = useState("");
+  const [olts, setOlts] = useState<{ id: string; name: string; routerId?: string | null }[]>([]);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totals, setTotals] = useState({ billPaisa: 0, advancePaisa: 0, duePaisa: 0 });
-  const [counts, setCounts] = useState({ all: 0, paid: 0, unpaid: 0, due: 0, expired: 0, blocked: 0, inactive: 0, free: 0 });
+  const [counts, setCounts] = useState({ all: 0, paid: 0, unpaid: 0, due: 0, expired: 0, blocked: 0, inactive: 0, free: 0, others: 0 });
   const [filterOpen, setFilterOpen] = useState(false);
   const [revealedMap, setRevealedMap] = useState<Record<string, string>>({});
   const [importsOpen, setImportsOpen] = useState(false);
   const [pendingImports, setPendingImports] = useState<{ id: string; code: string; name: string; pppoeUsername: string; phone: string; packageName: string }[]>([]);
   const [selectedImportIds, setSelectedImportIds] = useState<string[]>([]);
   const [csvOpen, setCsvOpen] = useState(false);
+  const [csvMode, setCsvMode] = useState<"new" | "edit">("new");
   const [csvText, setCsvText] = useState("");
-  const [csvResult, setCsvResult] = useState<{ updatedCount: number; unmatched: { pppoeUsername: string; reason: string }[] } | null>(null);
+  const [csvUploading, setCsvUploading] = useState(false);
+  const [csvResult, setCsvResult] = useState<{
+    approvedCount: number;
+    rejectedCount: number;
+    approvedRows: { rowNumber: number; pppoeUsername: string; clientId: string; mode: string }[];
+    rejectedRows: { rowNumber: number; pppoeUsername: string; reason: string }[];
+    approvedCsv: string;
+    rejectedCsv: string;
+  } | null>(null);
   const [boxes, setBoxes] = useState<{ id: string; popId: string; areaId: string | null; name: string }[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkAction, setBulkAction] = useState("");
@@ -115,6 +133,8 @@ export default function ClientsPage() {
   const [bulkResult, setBulkResult] = useState<BulkRunResp | null>(null);
   const [bulkRunning, setBulkRunning] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [menuOpenUp, setMenuOpenUp] = useState(false);
+  const openMenuRef = useRef<HTMLDivElement | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
@@ -139,6 +159,8 @@ export default function ClientsPage() {
   const [lessPhone, setLessPhone] = useState("");
   const [lessPkg, setLessPkg] = useState("");
   const [lessExpire, setLessExpire] = useState("");
+  const [lessCustomIdEnabled, setLessCustomIdEnabled] = useState(false);
+  const [lessCustomId, setLessCustomId] = useState("");
 
   // 3-Step Add Wizard state
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -155,6 +177,8 @@ export default function ClientsPage() {
   const [resellers, setResellers] = useState<{ id: string; name: string }[]>([]);
 
   // Step 1
+  const [customIdEnabled, setCustomIdEnabled] = useState(false);
+  const [customClientId, setCustomClientId] = useState("");
   const [pppoeUsername, setPppoeUsername] = useState("");
   const [pppoePassword, setPppoePassword] = useState("");
   const [fullName, setFullName] = useState("");
@@ -200,6 +224,9 @@ export default function ClientsPage() {
     if (areaFilter) params.set("areaId", areaFilter);
     if (pkgFilter) params.set("packageId", pkgFilter);
     if (resellerFilter) params.set("resellerId", resellerFilter);
+    if (billDayFilter) params.set("billDay", billDayFilter);
+    if (onlineFilter) params.set("online", onlineFilter);
+    if (routerFilter) params.set("routerId", routerFilter);
     params.set("page", String(page));
     params.set("pageSize", "25");
     api<ClientsSummaryResp>(`/v1/merchant/clients?${params}`)
@@ -207,11 +234,11 @@ export default function ClientsPage() {
         setRows(r.items);
         setTotalPages(Math.max(1, r.totalPages ?? 1));
         if (r.totals) setTotals(r.totals);
-        if (r.counts) setCounts(r.counts);
+        if (r.counts) setCounts({ ...r.counts, others: r.counts.others ?? 0 });
         setErr(null);
       })
       .catch((e: Error) => setErr(e.message === "query_too_short" ? t(lang, "searchMin3Err") : e.message));
-  }, [q, status, popFilter, zoneFilter, areaFilter, pkgFilter, resellerFilter, page, lang]);
+  }, [q, status, popFilter, zoneFilter, areaFilter, pkgFilter, resellerFilter, billDayFilter, onlineFilter, routerFilter, page, lang]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -226,7 +253,52 @@ export default function ClientsPage() {
       .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); setBoxes(r.boxes ?? []); })
       .catch(() => {});
     api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items)).catch(() => {});
+    api<{ items: typeof routers }>("/v1/merchant/routers").then((r) => setRouters(r.items)).catch(() => {});
+    api<{ items: typeof olts }>("/v1/merchant/olts").then((r) => setOlts(r.items ?? [])).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onDown = (e: MouseEvent) => {
+      if (openMenuRef.current && openMenuRef.current.contains(e.target as Node)) return;
+      const tgt = e.target as HTMLElement | null;
+      if (tgt?.closest?.("[data-action-menu-trigger]")) return;
+      setOpenMenuId(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [openMenuId]);
+
+  const triggerDownloadCsv = (filename: string, content: string) => {
+    const blob = new Blob([content], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadExportCsv = async () => {
+    try {
+      const qStatus = status && ["active", "expired", "due", "inactive", "blocked", "disabled", "left"].includes(status)
+        ? `?status=${encodeURIComponent(status)}`
+        : "";
+      const csv = await apiText(`/v1/merchant/clients/bulk-csv/export${qStatus}`);
+      triggerDownloadCsv(`clients-bulk-26col-${new Date().toISOString().slice(0, 10)}.csv`, csv);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
+
+  const downloadTemplateCsv = async () => {
+    try {
+      const csv = await apiText("/v1/merchant/clients/bulk-csv/template");
+      triggerDownloadCsv("clients_26col_template.csv", csv);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
 
   useEffect(() => {
     if (!wizardOpen) return;
@@ -278,6 +350,7 @@ export default function ClientsPage() {
           phone: lessPhone.trim(),
           packageId: lessPkg,
           expireDate: lessExpire,
+          ...(lessCustomIdEnabled && lessCustomId.trim() ? { customClientId: lessCustomId.trim() } : {}),
         },
       });
       setLessOpen(false);
@@ -352,6 +425,7 @@ export default function ClientsPage() {
           connectionType,
           macAddress: macAddress || null,
           routerId: routerId || null,
+          ...(customIdEnabled && customClientId.trim() ? { customClientId: customClientId.trim() } : {}),
           popId: popId || null,
           zoneId: zoneId || null,
           areaId: areaId || null,
@@ -551,6 +625,7 @@ export default function ClientsPage() {
     { key: "blocked", label: t(lang, "lockedTab"), count: counts.blocked },
     { key: "inactive", label: t(lang, "inactiveTab"), count: counts.inactive },
     { key: "free", label: t(lang, "freeTab"), count: counts.free },
+    { key: "others", label: t(lang, "othersStatus"), count: counts.others ?? 0 },
   ];
 
   return (
@@ -625,11 +700,40 @@ export default function ClientsPage() {
               {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
             </select>
           )}
+          <select value={billDayFilter} onChange={(e) => { setBillDayFilter(e.target.value); setPage(1); }}>
+            <option value="">{t(lang, "billDayLabel")}: {t(lang, "allStatus")}</option>
+            {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+              <option key={d} value={String(d)}>{formatNum(d, lang)}</option>
+            ))}
+          </select>
+          <select value={onlineFilter} onChange={(e) => { setOnlineFilter(e.target.value as "" | "online" | "offline"); setPage(1); }}>
+            <option value="">{t(lang, "onlineOfflineCol")}: {t(lang, "allStatus")}</option>
+            <option value="online">{formatStatusLabel("online", lang)}</option>
+            <option value="offline">{formatStatusLabel("offline", lang)}</option>
+          </select>
+          <select value={routerFilter} onChange={(e) => { setRouterFilter(e.target.value); setOltFilter(""); setPage(1); }}>
+            <option value="">MikroTik: {t(lang, "allStatus")}</option>
+            {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select>
+          {olts.length > 0 && (
+            <select value={oltFilter} onChange={(e) => {
+              const oid = e.target.value;
+              setOltFilter(oid);
+              const matchedOlt = olts.find((o) => o.id === oid);
+              if (matchedOlt?.routerId) setRouterFilter(matchedOlt.routerId);
+              setPage(1);
+            }}>
+              <option value="">OLT: {t(lang, "allStatus")}</option>
+              {olts.filter((o) => !routerFilter || !o.routerId || o.routerId === routerFilter).map((o) => (
+                <option key={o.id} value={o.id}>{o.name}</option>
+              ))}
+            </select>
+          )}
         </div>
       )}
 
-      {/* Status Filter Pills */}
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+      {/* Status Filter Pills + Part 1 CSV Download & Upload buttons */}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
         {statusTabs.map((tab) => {
           const active = status === tab.key;
           return (
@@ -644,6 +748,16 @@ export default function ClientsPage() {
             </button>
           );
         })}
+        <div style={{ display: "flex", gap: 6, marginLeft: "auto", flexWrap: "wrap" }}>
+          <button type="button" className="sc-btn" onClick={downloadExportCsv}>
+            ⬇ {t(lang, "bulkCsvDownloadBtn")}
+          </button>
+          {canCreate && (
+            <button type="button" className="sc-btn" onClick={() => { setCsvResult(null); setCsvOpen(true); }}>
+              ⬆ {t(lang, "bulkCsvUploadBtn")}
+            </button>
+          )}
+        </div>
       </div>
 
       {selectedIds.length > 0 && (
@@ -715,6 +829,15 @@ export default function ClientsPage() {
                             👁
                           </button>
                         </div>
+                        <div style={{ marginTop: 3 }}>
+                          {!c.routerId && !c.isMacUser ? (
+                            <span className="pill amber" style={{ fontSize: 10.5 }}>{t(lang, "noMikrotikBadge")}</span>
+                          ) : c.isMacUser && !c.routerId ? (
+                            <span className="pill blue" style={{ fontSize: 10.5 }}>MAC</span>
+                          ) : c.routerName ? (
+                            <span style={{ fontSize: 11, color: "var(--muted)" }}>{c.routerName}</span>
+                          ) : null}
+                        </div>
                       </td>
                       <td>
                         <div>{c.zoneName ?? "—"}</div>
@@ -771,14 +894,29 @@ export default function ClientsPage() {
                             runRowPost(`/v1/merchant/clients/${c.id}/${c.status === "inactive" ? "reactivate" : "inactive"}`, c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn"))
                           }>{c.status === "inactive" ? "▶" : "⏸"}</button>
                           <button type="button" className="sc-btn" title={t(lang, "ticketBtn")} onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername)}`)}>🎫</button>
-                          <button type="button" className="sc-btn" onClick={() => setOpenMenuId(openMenuId === c.id ? null : c.id)}>⋮</button>
+                          <button
+                            type="button"
+                            className="sc-btn"
+                            data-action-menu-trigger="true"
+                            onClick={(e) => {
+                              if (openMenuId === c.id) {
+                                setOpenMenuId(null);
+                              } else {
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                setMenuOpenUp(rect.bottom > window.innerHeight - 360);
+                                setOpenMenuId(c.id);
+                              }
+                            }}
+                          >
+                            ⋮
+                          </button>
                         </div>
                         {openMenuId === c.id && (
-                          <div style={{
-                            position: "absolute", right: 0, top: "100%", zIndex: 40, background: "var(--surface)",
-                            border: "1px solid var(--line)", borderRadius: 10, padding: 10, minWidth: 220, boxShadow: "var(--shadow)",
-                            display: "grid", gap: 4,
-                          }}>
+                          <div
+                            ref={openMenuRef}
+                            className={`action-menu-dropdown ${menuOpenUp ? "open-up" : "open-down"}`}
+                            style={{ display: "grid", gap: 4, padding: 10 }}
+                          >
                             <div style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)", marginTop: 2 }}>{t(lang, "groupMoney")}</div>
                             <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setRechargeClient(c); setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100)); }}>{t(lang, "rechargeBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("due"))}>{t(lang, "duePromiseTitle")}</button>
@@ -841,9 +979,12 @@ export default function ClientsPage() {
       )}
 
       {bulkPreview && (
-        <div className="modal-backdrop" onClick={() => setBulkPreview(null)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{bulkResult ? t(lang, "bulkSummaryTitle") : t(lang, "bulkPreviewBtn")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{bulkResult ? t(lang, "bulkSummaryTitle") : t(lang, "bulkPreviewBtn")}</h3>
+              <button type="button" className="sc-btn" onClick={() => { setBulkPreview(null); setBulkResult(null); }} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             {!bulkResult ? (
               <div className="form" style={{ marginTop: 10 }}>
                 <p><strong>{formatNum(bulkPreview.totalSelected, lang)}</strong> {t(lang, "selectedCountLabel")}</p>
@@ -957,9 +1098,12 @@ export default function ClientsPage() {
       )}
 
       {editClient && (
-        <div className="modal-backdrop" onClick={() => setEditClient(null)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 10 }}>{t(lang, "editClientTitle")}: {editClient.code}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "editClientTitle")}: {editClient.code}</h3>
+              <button type="button" className="sc-btn" onClick={() => setEditClient(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
@@ -1009,9 +1153,12 @@ export default function ClientsPage() {
 
       {/* Pending Imports Approval Modal */}
       {importsOpen && (
-        <div className="modal-backdrop" onClick={() => setImportsOpen(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(640px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "pendingImportsBtn")} ({formatNum(pendingImports.length, lang)})</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "pendingImportsBtn")} ({formatNum(pendingImports.length, lang)})</h3>
+              <button type="button" className="sc-btn" onClick={() => setImportsOpen(false)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
             <div className="table-wrap" style={{ marginTop: 10, maxHeight: 300, overflow: "auto" }}>
               <table>
                 <thead>
@@ -1055,55 +1202,116 @@ export default function ClientsPage() {
         </div>
       )}
 
-      {/* Bulk CSV Data Import Modal */}
+      {/* Part 1: 26-Column Bulk CSV Upload & Results Modal */}
       {csvOpen && (
-        <div className="modal-backdrop" onClick={() => setCsvOpen(false)}>
-          <div className="modal-card" style={{ width: "min(620px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "bulkDataImportBtn")}</h3>
-            <p style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>{t(lang, "csvColumnsHint")}</p>
-            <textarea rows={6} style={{ width: "100%", marginTop: 8 }} value={csvText} onChange={(e) => setCsvText(e.target.value)} placeholder="rahim.uddin,Md Rahim,01711002233,Binodpur,15,2026-12-31" />
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(760px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "bulkCsvUploadBtn")} (26-Column CSV)</h3>
+              <button type="button" className="sc-btn" onClick={() => setCsvOpen(false)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+
+            <div className="toolbar" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
+              <button type="button" className={`sc-btn ${csvMode === "new" ? "primary" : ""}`} onClick={() => setCsvMode("new")}>
+                {t(lang, "csvModeNew")}
+              </button>
+              <button type="button" className={`sc-btn ${csvMode === "edit" ? "primary" : ""}`} onClick={() => setCsvMode("edit")}>
+                {t(lang, "csvModeEdit")}
+              </button>
+              <button type="button" className="sc-btn" style={{ marginLeft: "auto" }} onClick={downloadTemplateCsv}>
+                ⬇ {t(lang, "downloadTemplateCsvBtn")}
+              </button>
+              <button type="button" className="sc-btn" onClick={downloadExportCsv}>
+                ⬇ {t(lang, "bulkCsvDownloadBtn")}
+              </button>
+            </div>
+
+            <label style={{ display: "grid", gap: 6, marginBottom: 8 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>Upload .csv file (26 columns, DB IDs)</span>
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = () => setCsvText(String(reader.result ?? ""));
+                  reader.readAsText(file, "utf-8");
+                }}
+              />
+            </label>
+
+            <textarea
+              rows={6}
+              style={{ width: "100%", fontFamily: "monospace", fontSize: 12 }}
+              value={csvText}
+              onChange={(e) => setCsvText(e.target.value)}
+              placeholder="Client ID,PPPoE Username*,PPPoE Password*,Package ID*,Expire Date*,Billing Cycle Date*,POP ID*,..."
+            />
+
             {csvResult && (
-              <div className="notice" style={{ marginTop: 10 }}>
-                {t(lang, "succeededLabel")}: {formatNum(csvResult.updatedCount, lang)} · {t(lang, "failedCountLabel")}: {formatNum(csvResult.unmatched.length, lang)}
+              <div style={{ marginTop: 12, display: "grid", gap: 10 }}>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="pill green">{t(lang, "approvedDataTitle")}: {formatNum(csvResult.approvedCount, lang)}</span>
+                  <span className="pill red">{t(lang, "rejectedDataTitle")}: {formatNum(csvResult.rejectedCount, lang)}</span>
+                  {csvResult.approvedCount > 0 && (
+                    <button type="button" className="sc-btn" onClick={() => triggerDownloadCsv("clients_approved.csv", csvResult.approvedCsv)}>
+                      ⬇ {t(lang, "downloadApprovedCsvBtn")}
+                    </button>
+                  )}
+                  {csvResult.rejectedCount > 0 && (
+                    <button type="button" className="sc-btn danger" onClick={() => triggerDownloadCsv("clients_rejected.csv", csvResult.rejectedCsv)}>
+                      ⬇ {t(lang, "downloadRejectedCsvBtn")}
+                    </button>
+                  )}
+                </div>
+
+                {csvResult.rejectedRows.length > 0 && (
+                  <div className="table-wrap" style={{ maxHeight: 180, overflow: "auto" }}>
+                    <table>
+                      <thead>
+                        <tr><th>#</th><th>PPPoE</th><th>{t(lang, "rejectedDataTitle")}</th></tr>
+                      </thead>
+                      <tbody>
+                        {csvResult.rejectedRows.slice(0, 50).map((r) => (
+                          <tr key={`${r.rowNumber}-${r.pppoeUsername}`}>
+                            <td>{formatNum(r.rowNumber, lang)}</td>
+                            <td><code>{r.pppoeUsername || "—"}</code></td>
+                            <td style={{ color: "var(--red)" }}>{r.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             )}
+
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
-              <button type="button" className="sc-btn" onClick={() => setCsvOpen(false)}>{t(lang, "closeBtn")}</button>
-              <button type="button" className="sc-btn primary" disabled={!csvText.trim()} onClick={async () => {
-                try {
-                  const lines = csvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-                  const rowsPayload = lines.map((line) => {
-                    const cols = line.split(",").map((s) => s.trim());
-                    const isNineCol = /^[0-9a-f-]{36}$/i.test(cols[2] ?? "");
-                    if (isNineCol) {
-                      const [pppoeUsername, pppoePassword, pkgId, connType, name, phone, address, billDay, expireDate] = cols;
-                      return {
-                        pppoeUsername: pppoeUsername || "",
-                        ...(pppoePassword ? { pppoePassword } : {}),
-                        packageId: pkgId,
-                        ...(connType === "mac" || connType === "pppoe" ? { connectionType: connType } : { connectionType: "pppoe" }),
-                        ...(name ? { name } : {}),
-                        ...(phone ? { phone } : {}),
-                        ...(address ? { address } : {}),
-                        ...(billDay && Number(billDay) >= 1 && Number(billDay) <= 31 ? { billDay: Number(billDay) } : {}),
-                        ...(expireDate && /^\d{4}-\d{2}-\d{2}$/.test(expireDate) ? { expireDate } : {}),
-                      };
-                    }
-                    const [pppoeUsername, name, phone, address, billDay, expireDate] = cols;
-                    return {
-                      pppoeUsername: pppoeUsername || "",
-                      ...(name ? { name } : {}),
-                      ...(phone ? { phone } : {}),
-                      ...(address ? { address } : {}),
-                      ...(billDay && Number(billDay) >= 1 && Number(billDay) <= 31 ? { billDay: Number(billDay) } : {}),
-                      ...(expireDate && /^\d{4}-\d{2}-\d{2}$/.test(expireDate) ? { expireDate } : {}),
-                    };
-                  }).filter((r) => r.pppoeUsername);
-                  const res = await api<typeof csvResult>("/v1/merchant/clients/bulk-data", { method: "POST", json: { rows: rowsPayload } });
-                  setCsvResult(res);
-                  reloadClients();
-                } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-              }}>{t(lang, "confirmActionBtn")}</button>
+              <button type="button" className="sc-btn" onClick={() => setCsvOpen(false)}>{t(lang, "cancel")}</button>
+              <button
+                type="button"
+                className="sc-btn primary"
+                disabled={csvUploading || !csvText.trim()}
+                onClick={async () => {
+                  setCsvUploading(true);
+                  setErr(null);
+                  try {
+                    const res = await api<NonNullable<typeof csvResult>>("/v1/merchant/clients/bulk-csv/upload", {
+                      method: "POST",
+                      json: { mode: csvMode, csvText },
+                    });
+                    setCsvResult(res);
+                    reloadClients();
+                  } catch (ex) {
+                    setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+                  } finally {
+                    setCsvUploading(false);
+                  }
+                }}
+              >
+                {csvUploading ? t(lang, "saving") : t(lang, "bulkCsvUploadBtn")}
+              </button>
             </div>
           </div>
         </div>
@@ -1111,14 +1319,24 @@ export default function ClientsPage() {
 
       {/* Less Info Quick-Add Modal */}
       {lessOpen && (
-        <div className="modal-backdrop" onClick={() => setLessOpen(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 12 }}>
               <h3 style={{ margin: 0 }}>{t(lang, "lessInfoTitle")}</h3>
-              <button type="button" className="sc-btn" onClick={() => { setLessOpen(false); openWizard(); }}>{t(lang, "wizardTitle")}</button>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <button type="button" className="sc-btn" onClick={() => { setLessOpen(false); openWizard(); }}>{t(lang, "wizardTitle")}</button>
+                <button type="button" className="sc-btn" onClick={() => setLessOpen(false)} aria-label={t(lang, "cancel")}>×</button>
+              </div>
             </div>
             {lessErr && <div className="error" style={{ marginBottom: 10 }}>{lessErr}</div>}
             <form className="form" onSubmit={submitLessInfo}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
+                <input type="checkbox" checked={lessCustomIdEnabled} onChange={(e) => setLessCustomIdEnabled(e.target.checked)} style={{ width: "auto" }} />
+                <span>{t(lang, "customClientIdLabel")}</span>
+              </label>
+              {lessCustomIdEnabled && (
+                <label>{t(lang, "customClientIdLabel")} *<input required value={lessCustomId} onChange={(e) => setLessCustomId(e.target.value)} /></label>
+              )}
               <label>{t(lang, "pppoeUsername")} ★<input required value={lessUser} onChange={(e) => setLessUser(e.target.value)} /></label>
               <label>{t(lang, "pppoePassword")} ★<input required type="password" value={lessPass} onChange={(e) => setLessPass(e.target.value)} /></label>
               <label>{t(lang, "fullName")} ★<input required value={lessName} onChange={(e) => setLessName(e.target.value)} /></label>
@@ -1140,7 +1358,7 @@ export default function ClientsPage() {
 
       {/* 3-Step Client Add Wizard */}
       {wizardOpen && (
-        <div className="modal-backdrop" onClick={closeWizard}>
+        <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(640px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <h3 style={{ fontSize: 19 }}>{t(lang, "wizardTitle")}</h3>
@@ -1220,10 +1438,19 @@ export default function ClientsPage() {
                 <label className="wiz-field">
                   <span>{t(lang, "mikrotikRouter")}</span>
                   <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
-                    <option value="">—</option>
+                    <option value="">{t(lang, "noMikrotikOption")}</option>
                     {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
                   </select>
                 </label>
+                <div className="wiz-field">
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
+                    <input type="checkbox" checked={customIdEnabled} onChange={(e) => setCustomIdEnabled(e.target.checked)} style={{ width: "auto" }} />
+                    <span>{t(lang, "customClientIdLabel")}</span>
+                  </label>
+                  {customIdEnabled && (
+                    <input value={customClientId} onChange={(e) => setCustomClientId(e.target.value)} placeholder="e.g. VIP-101" />
+                  )}
+                </div>
                 {connectionType === "mac" && (
                   <label className="wiz-field full">
                     <span>{t(lang, "macAddress")}</span>

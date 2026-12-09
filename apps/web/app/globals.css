@@ -13,10 +13,10 @@
 }
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
-body{font-family:"Hind Siliguri",system-ui,sans-serif;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.5}
-button,input,select{font-family:inherit;min-height:40px}
+body{font-family:"Noto Sans Bengali","Plus Jakarta Sans",system-ui,sans-serif;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.5}
+button,input,select,textarea{font-family:inherit;min-height:40px}
 button{cursor:pointer}
-h1,h2,h3{font-family:"Plus Jakarta Sans","Hind Siliguri",sans-serif;margin:0}
+h1,h2,h3,h4{font-family:"Noto Sans Bengali","Plus Jakarta Sans",sans-serif;margin:0}
 a{color:var(--green-700)}
 
 .app{display:flex;min-height:100vh}
@@ -32,7 +32,7 @@ a{color:var(--green-700)}
 .topbar{background:var(--surface);border-bottom:1px solid var(--line);padding:0 18px;height:60px;display:flex;align-items:center;gap:12px;flex-wrap:nowrap;position:sticky;top:0;z-index:40}
 .topbar-brand{display:inline-flex;align-items:center;gap:10px;width:210px;flex-shrink:0;text-decoration:none;color:var(--ink);cursor:pointer;overflow:hidden}
 .merchant-corner-logo{height:34px;width:auto;max-width:90px;object-fit:contain;border-radius:6px;flex-shrink:0;display:block}
-.topbar-biz-name{font-family:"Plus Jakarta Sans",sans-serif;font-size:14.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.topbar-biz-name{font-family:"Noto Sans Bengali","Plus Jakarta Sans",sans-serif;font-size:14.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .brand-mark-svg{display:block;flex-shrink:0}
 .brand-badge{fill:var(--green-900)}
 :root[data-theme="dark"] .brand-badge{fill:var(--green-600)}
@@ -187,4 +187,13 @@ td{padding:12px 14px;border-top:1px solid var(--line)}
   .payroll-table-wrap td{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border:0}
   .payroll-table-wrap td::before{content:attr(data-label);font-size:12px;font-weight:700;color:var(--muted)}
 }
+
+/* Part 5.2: Scrollable ⋮ Action Menu (max 340px / 70vh, flips upward near bottom) */
+.action-menu-dropdown{position:absolute;right:0;min-width:240px;max-height:min(340px,70vh);overflow-y:auto;z-index:80;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:6px}
+.action-menu-dropdown.open-up{bottom:100%;top:auto;margin-bottom:4px}
+.action-menu-dropdown.open-down{top:100%;bottom:auto;margin-top:4px}
+
+/* Part 13: Global Incoming Call Screen Pop floating toast/card */
+.screen-pop-float{position:fixed;right:20px;bottom:20px;width:min(420px,94vw);z-index:90;background:var(--surface);border:2px solid var(--green-600);border-radius:14px;box-shadow:0 18px 40px rgba(0,0,0,.22);padding:16px}
+
 

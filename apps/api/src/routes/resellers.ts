@@ -1,5 +1,5 @@
 import { hashPassword } from "@isp/crypto";
-import { appendActivity, tenantTx } from "@isp/db";
+import { appendActivity, ensureResellerPrefix, tenantTx } from "@isp/db";
 import { takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -16,7 +16,8 @@ resellers.get("/", requirePermission("resellers.view"), async (c) => {
   const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
     SELECT u.id, u.name, u.email::text AS email, u.role, u.parent_user_id AS "parentUserId",
            u.billing_model AS "billingModel", u.commission_percent::float AS "commissionPercent",
-           u.max_extend_days AS "maxExtendDays", u.max_discount_paisa AS "maxDiscountPaisa",
+           u.max_extend_days AS "maxExtendDays", COALESCE(u.promise_days, 0) AS "promiseDays",
+           u.max_discount_paisa AS "maxDiscountPaisa",
            u.free_line_limit AS "freeLineLimit", u.panel_status AS "panelStatus", u.active,
            rp.phone, rp.address, rp.nid_number AS "nidNumber",
            COALESCE(rp.doc_nid, false) AS "docNid",
@@ -32,10 +33,15 @@ resellers.get("/", requirePermission("resellers.view"), async (c) => {
            COALESCE(rp.use_own_gateway, false) AS "useOwnGateway",
            COALESCE(rp.has_own_mikrotik, false) AS "hasOwnMikrotik",
            COALESCE(rp.perm_mikrotik_add, false) AS "permMikrotikAdd",
+           COALESCE(rp.is_mac_partner, false) AS "isMacPartner",
+           COALESCE(rp.perm_custom_client_id, false) AS "permCustomClientId",
+           rp.client_id_custom_name AS "clientIdCustomName",
+           rp.client_id_start AS "clientIdStart",
+           rp.client_id_prefix AS "clientIdPrefix",
            rp.allowed_router_id AS "allowedRouterId",
            COALESCE(rp.allowed_package_ids, '{}') AS "allowedPackageIds",
            COALESCE(rp.allowed_olt_ids, '{}') AS "allowedOltIds",
-           (SELECT COUNT(*)::int FROM clients cl WHERE cl.reseller_id = u.id AND cl.deleted_at IS NULL) AS "clientCount",
+           (SELECT COUNT(*)::int FROM clients cl WHERE (cl.reseller_id = u.id OR cl.sub_reseller_id = u.id) AND cl.deleted_at IS NULL) AS "clientCount",
            COALESCE((SELECT SUM(CASE WHEN kind = 'invoice' THEN amount_paisa WHEN kind = 'payment' THEN -amount_paisa ELSE amount_paisa END)
                      FROM reseller_ledger rl WHERE rl.reseller_id = u.id), 0) AS "balancePaisa"
     FROM users u
@@ -50,13 +56,12 @@ resellers.get("/", requirePermission("resellers.view"), async (c) => {
 
 resellers.get("/eligible-packages", requirePermission("resellers.view"), async (c) => {
   const user = c.get("user");
-  const routerId = c.req.query("routerId") || null;
   const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const routers = await tx`SELECT id, name, host FROM routers WHERE active = true ORDER BY name`;
+    const routers = await tx`SELECT id, name, host FROM routers ORDER BY name`;
     const packages = await tx`
-      SELECT id, name, price_paisa AS "pricePaisa", router_id AS "routerId", display_speed_mbps AS "displaySpeedMbps"
+      SELECT id, name, price_paisa AS "pricePaisa", NULL::uuid AS "routerId", display_speed_mbps AS "displaySpeedMbps"
       FROM packages
-      WHERE active = true AND (${routerId}::uuid IS NULL OR router_id = ${routerId} OR router_id IS NULL)
+      WHERE active = true
       ORDER BY name`;
     const olts = await tx`SELECT id, name, vendor, host FROM olts ORDER BY name`;
     return {
@@ -78,7 +83,8 @@ resellers.post(
     role: z.enum(["reseller", "sub_reseller", "retailer"]).default("reseller"),
     billingModel: z.enum(["prepaid_invoice", "commission"]).default("prepaid_invoice"),
     commissionPercent: z.number().min(0).max(100).default(0),
-    maxExtendDays: z.number().int().min(1).max(3).default(3),
+    maxExtendDays: z.number().int().min(0).max(5).default(3),
+    promiseDays: z.number().int().min(0).max(5).default(0),
     maxDiscountTaka: z.number().nonnegative().default(0),
     freeLineLimit: z.number().int().min(0).max(5).default(5),
     parentUserId: z.string().uuid().nullable().optional(),
@@ -98,6 +104,10 @@ resellers.post(
     useOwnGateway: z.boolean().default(false),
     hasOwnMikrotik: z.boolean().default(false),
     permMikrotikAdd: z.boolean().default(false),
+    isMacPartner: z.boolean().default(false),
+    permCustomClientId: z.boolean().default(false),
+    clientIdCustomName: z.string().trim().max(60).nullable().optional(),
+    clientIdStart: z.string().trim().max(30).nullable().optional(),
     allowedRouterId: z.string().uuid().nullable().optional(),
     allowedPackageIds: z.array(z.string().uuid()).default([]),
     allowedOltIds: z.array(z.string().uuid()).default([]),
@@ -113,31 +123,37 @@ resellers.post(
         const [t] = await tx<{ retailer_enabled: boolean }[]>`SELECT retailer_enabled FROM tenants WHERE id = ${user.tenantId}`;
         if (!t?.retailer_enabled) throw new HTTPException(403, { message: "retailer tier is disabled" });
       }
+      const [tCaps] = await tx<{ promise_days_cap: number }[]>`SELECT COALESCE(promise_days_cap, 5) AS promise_days_cap FROM tenants WHERE id = ${user.tenantId}`;
       const parentId = isActorReseller ? user.userId : (b.parentUserId ?? null);
       const roleResolved = parentId && b.role === "reseller" ? "sub_reseller" : b.role;
       let freeLimit = b.freeLineLimit;
-      let extendMax = b.maxExtendDays;
+      let extendMax = Math.min(b.maxExtendDays, tCaps?.promise_days_cap ?? 5);
       if (parentId) {
         const [par] = await tx<{ free_line_limit: number; max_extend_days: number }[]>`
           SELECT free_line_limit, max_extend_days FROM users WHERE id = ${parentId}`;
         if (par) {
           freeLimit = Math.min(5, b.freeLineLimit, par.free_line_limit);
-          extendMax = Math.min(3, b.maxExtendDays, par.max_extend_days);
+          extendMax = Math.min(5, b.maxExtendDays, par.max_extend_days);
         }
       }
+      const ownPromise = Math.min(extendMax, b.promiseDays);
 
       const [ins] = await tx<{ id: string }[]>`
         INSERT INTO users (
           tenant_id, parent_user_id, email, name, role, permissions, password_hash,
-          billing_model, commission_percent, max_extend_days, max_discount_paisa, free_line_limit
+          billing_model, commission_percent, max_extend_days, promise_days, max_discount_paisa, free_line_limit
         )
         VALUES (
           ${user.tenantId}, ${parentId}, ${b.email}, ${b.name}, ${roleResolved},
           ARRAY['dashboard.view','clients.view','clients.list','clients.create','clients.edit','billing.view','billing.collect','collection.view','packages.view','resellers.view','reports.view'],
           ${pwHash},
-          ${b.billingModel}, ${b.commissionPercent}, ${extendMax}, ${takaToPaisa(b.maxDiscountTaka)}, ${freeLimit}
+          ${b.billingModel}, ${b.commissionPercent}, ${extendMax}, ${ownPromise}, ${takaToPaisa(b.maxDiscountTaka)}, ${freeLimit}
         )
         RETURNING id`;
+      // Part 11: MAC partner with own MikroTik auto-grants perm_mikrotik_add; without own MikroTik gets no OLT
+      const effMikrotikAdd = b.hasOwnMikrotik ? true : b.permMikrotikAdd;
+      const effOltAdd = b.isMacPartner && !b.hasOwnMikrotik ? false : b.permCanAddOlt;
+      const effOltIds = b.isMacPartner && !b.hasOwnMikrotik ? [] : b.allowedOltIds;
       await tx`
         INSERT INTO reseller_profiles (
           user_id, tenant_id, phone, address, nid_number,
@@ -145,16 +161,19 @@ resellers.post(
           perm_edit, perm_profile, perm_billing_reports, perm_clients,
           perm_client_transfer, perm_login_as, perm_can_add_olt,
           use_own_gateway, has_own_mikrotik, perm_mikrotik_add,
+          is_mac_partner, perm_custom_client_id, client_id_custom_name, client_id_start,
           allowed_router_id, allowed_package_ids, allowed_olt_ids
         )
         VALUES (
           ${ins!.id}, ${user.tenantId}, ${b.phone ?? null}, ${b.address ?? null}, ${b.nidNumber ?? null},
           ${b.docNid}, ${b.docTradeLicense}, ${b.docPhoto},
           ${b.permEdit}, ${b.permProfile}, ${b.permBillingReports}, ${b.permClients},
-          ${b.permClientTransfer}, ${b.permLoginAs}, ${b.permCanAddOlt},
-          ${b.useOwnGateway}, ${b.hasOwnMikrotik}, ${b.hasOwnMikrotik ? b.permMikrotikAdd : false},
-          ${b.allowedRouterId ?? null}, ${b.allowedPackageIds}::uuid[], ${b.allowedOltIds}::uuid[]
+          ${b.permClientTransfer}, ${b.permLoginAs}, ${effOltAdd},
+          ${b.useOwnGateway}, ${b.hasOwnMikrotik}, ${effMikrotikAdd},
+          ${b.isMacPartner}, ${b.permCustomClientId}, ${b.clientIdCustomName ?? null}, ${b.clientIdStart ?? null},
+          ${b.allowedRouterId ?? null}, ${b.allowedPackageIds}::uuid[], ${effOltIds}::uuid[]
         )`;
+      await ensureResellerPrefix(tx, user.tenantId, ins!.id, b.clientIdCustomName?.trim() || b.name, Boolean(b.clientIdCustomName));
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "reseller.created",
@@ -179,7 +198,8 @@ resellers.patch(
   requirePermission("resellers.manage"),
   zValidator("json", z.object({
     name: z.string().trim().min(1).max(120).optional(),
-    maxExtendDays: z.number().int().min(1).max(3).optional(),
+    maxExtendDays: z.number().int().min(0).max(5).optional(),
+    promiseDays: z.number().int().min(0).max(5).optional(),
     maxDiscountTaka: z.number().nonnegative().optional(),
     freeLineLimit: z.number().int().min(0).max(5).optional(),
     phone: z.string().trim().max(30).nullable().optional(),
@@ -198,6 +218,10 @@ resellers.patch(
     useOwnGateway: z.boolean().optional(),
     hasOwnMikrotik: z.boolean().optional(),
     permMikrotikAdd: z.boolean().optional(),
+    isMacPartner: z.boolean().optional(),
+    permCustomClientId: z.boolean().optional(),
+    clientIdCustomName: z.string().trim().max(60).nullable().optional(),
+    clientIdStart: z.string().trim().max(30).nullable().optional(),
     allowedRouterId: z.string().uuid().nullable().optional(),
     allowedPackageIds: z.array(z.string().uuid()).optional(),
     allowedOltIds: z.array(z.string().uuid()).optional(),
@@ -207,15 +231,30 @@ resellers.patch(
     const id = c.req.param("id");
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [uCur] = await tx<{ name: string; max_extend_days: number; promise_days: number; parent_user_id: string | null }[]>`
+        SELECT name, max_extend_days, COALESCE(promise_days, 0) AS promise_days, parent_user_id FROM users WHERE id = ${id}`;
+      let capBound = 5;
+      if (uCur?.parent_user_id) {
+        const [par] = await tx<{ max_extend_days: number }[]>`SELECT max_extend_days FROM users WHERE id = ${uCur.parent_user_id}`;
+        if (par) capBound = Math.min(5, par.max_extend_days);
+      } else {
+        const [tc] = await tx<{ promise_days_cap: number }[]>`SELECT COALESCE(promise_days_cap, 5) AS promise_days_cap FROM tenants WHERE id = ${user.tenantId}`;
+        if (tc) capBound = tc.promise_days_cap;
+      }
+      const nextCap = b.maxExtendDays !== undefined ? Math.min(capBound, b.maxExtendDays) : undefined;
+      const nextPromise = b.promiseDays !== undefined ? Math.min(nextCap ?? uCur?.max_extend_days ?? 5, b.promiseDays) : undefined;
+
       await tx`
         UPDATE users
         SET name = COALESCE(${b.name ?? null}, name),
-            max_extend_days = COALESCE(${b.maxExtendDays ?? null}, max_extend_days),
+            max_extend_days = COALESCE(${nextCap ?? null}, max_extend_days),
+            promise_days = COALESCE(${nextPromise ?? null}, promise_days),
             max_discount_paisa = COALESCE(${b.maxDiscountTaka !== undefined ? takaToPaisa(b.maxDiscountTaka) : null}, max_discount_paisa),
             free_line_limit = COALESCE(${b.freeLineLimit ?? null}, free_line_limit)
         WHERE id = ${id}`;
       await tx`
         INSERT INTO reseller_profiles (user_id, tenant_id) VALUES (${id}, ${user.tenantId}) ON CONFLICT (user_id) DO NOTHING`;
+      const effMikAdd = b.hasOwnMikrotik === true ? true : b.permMikrotikAdd;
       await tx`
         UPDATE reseller_profiles
         SET phone = COALESCE(${b.phone ?? null}, phone),
@@ -230,15 +269,29 @@ resellers.patch(
             perm_clients = COALESCE(${b.permClients ?? null}, perm_clients),
             perm_client_transfer = COALESCE(${b.permClientTransfer ?? null}, perm_client_transfer),
             perm_login_as = COALESCE(${b.permLoginAs ?? null}, perm_login_as),
-            perm_can_add_olt = COALESCE(${b.permCanAddOlt ?? null}, perm_can_add_olt),
+            perm_can_add_olt = COALESCE(${b.isMacPartner && b.hasOwnMikrotik === false ? false : (b.permCanAddOlt ?? null)}, perm_can_add_olt),
             use_own_gateway = COALESCE(${b.useOwnGateway ?? null}, use_own_gateway),
             has_own_mikrotik = COALESCE(${b.hasOwnMikrotik ?? null}, has_own_mikrotik),
-            perm_mikrotik_add = COALESCE(${b.permMikrotikAdd ?? null}, perm_mikrotik_add),
+            perm_mikrotik_add = COALESCE(${effMikAdd ?? null}, perm_mikrotik_add),
+            is_mac_partner = COALESCE(${b.isMacPartner ?? null}, is_mac_partner),
+            perm_custom_client_id = COALESCE(${b.permCustomClientId ?? null}, perm_custom_client_id),
+            client_id_custom_name = CASE WHEN ${b.clientIdCustomName !== undefined} THEN ${b.clientIdCustomName ?? null} ELSE client_id_custom_name END,
+            client_id_start = CASE WHEN ${b.clientIdStart !== undefined} THEN ${b.clientIdStart ?? null} ELSE client_id_start END,
             allowed_router_id = CASE WHEN ${b.allowedRouterId !== undefined} THEN ${b.allowedRouterId ?? null} ELSE allowed_router_id END,
             allowed_package_ids = CASE WHEN ${b.allowedPackageIds !== undefined} THEN ${b.allowedPackageIds ?? []}::uuid[] ELSE allowed_package_ids END,
             allowed_olt_ids = CASE WHEN ${b.allowedOltIds !== undefined} THEN ${b.allowedOltIds ?? []}::uuid[] ELSE allowed_olt_ids END,
             updated_at = now()
         WHERE user_id = ${id}`;
+      // Existing clients keep their old IDs; update prefix ONLY for new future clients when custom name/name updates
+      if (b.clientIdCustomName || (b.permCustomClientId && b.name)) {
+        await ensureResellerPrefix(
+          tx,
+          user.tenantId,
+          id,
+          (b.clientIdCustomName ?? b.name ?? uCur?.name ?? "R").trim(),
+          Boolean(b.clientIdCustomName || b.name),
+        );
+      }
       await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "reseller.updated", entity: "user", entityId: id, diff: b });
     });
     return c.json({ ok: true });

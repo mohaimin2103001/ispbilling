@@ -28,6 +28,15 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown;
   return (await res.json()) as T;
 }
 
+export async function apiText(path: string): Promise<string> {
+  const res = await fetch(`${BASE}${path}`, { credentials: "include" });
+  if (!res.ok) {
+    const problem = (await res.json().catch(() => null)) as { title?: string } | null;
+    throw new ApiError(res.status, problem?.title ?? res.statusText);
+  }
+  return res.text();
+}
+
 export interface Me {
   id: string;
   tenantId: string;

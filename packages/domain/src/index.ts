@@ -9,3 +9,4 @@ export * from "./downcause.js";
 export * from "./olt.js";
 export * from "./balance-chain.js";
 export * from "./sla.js";
+export * from "./client-id.js";

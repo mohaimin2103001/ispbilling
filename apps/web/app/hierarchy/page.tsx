@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
+import { CopyIdField } from "../../components/CopyIdBadge";
 import { api } from "../../lib/api";
 import { formatMoney, formatNum } from "../../lib/format";
 import { t } from "../../lib/i18n";
@@ -498,15 +499,23 @@ export default function HierarchyPage() {
 
       {/* Add / Edit Modal */}
       {modalLevel && (
-        <div className="modal-backdrop" onClick={() => setModalLevel(null)}>
+        <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(480px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>
               {modalLevel === "pop"
                 ? (editingId ? t(lang, "hierEditPopTitle") : t(lang, "hierAddPopBtn").replace(/^\+\s*/, ""))
                 : modalLevel === "zone"
                   ? (editingId ? t(lang, "hierEditZoneTitle") : t(lang, "hierAddZoneBtn").replace(/^\+\s*/, ""))
                   : (editingId ? t(lang, "hierEditAreaTitle") : t(lang, "hierAddAreaBtn").replace(/^\+\s*/, ""))}
             </h3>
+              <button type="button" className="sc-btn" onClick={() => setModalLevel(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            {editingId && (
+              <div style={{ marginBottom: 10 }}>
+                <CopyIdField idValue={editingId} lang={lang} />
+              </div>
+            )}
             <form className="form" onSubmit={submitModal}>
               <label>
                 {modalLevel === "pop"

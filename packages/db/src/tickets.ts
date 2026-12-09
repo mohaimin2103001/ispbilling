@@ -1,12 +1,14 @@
 import { slaStatus } from "@isp/domain";
+import { syncClientFiberInventory } from "./client-code.js";
 import { appendActivity, enqueue } from "./ledger.js";
 import type { Tx } from "./tenant.js";
 
-export const DEFAULT_TOPICS: { name: string; team: string; slaHours: number }[] = [
-  { name: "Billing", team: "support", slaHours: 24 },
-  { name: "Fiber Down", team: "technician", slaHours: 4 },
-  { name: "Internet Slow", team: "technician", slaHours: 12 },
-  { name: "Package Change", team: "support", slaHours: 24 },
+export const DEFAULT_TOPICS: { name: string; team: string; slaHours: number; steps?: string[]; isNewConnection?: boolean }[] = [
+  { name: "Fiber", team: "technician", slaHours: 4, steps: ["Inspect drop fiber continuity", "Check ONU optical RX power", "Splice / re-terminate connector", "Verify link & speed"] },
+  { name: "Home", team: "technician", slaHours: 8, steps: ["Check ONT / router power & WAN LED", "Verify PPPoE credentials", "Test Wi-Fi / LAN throughput"] },
+  { name: "Bill", team: "support", slaHours: 12, steps: ["Verify invoice & payment history", "Check discounts / advance allocation", "Confirm updated status with client"] },
+  { name: "Online Support", team: "support", slaHours: 4, steps: ["Ping / session check in MikroTik", "Clear stale PPPoE session if needed", "Verify browsing with subscriber"] },
+  { name: "New Connection", team: "technician", slaHours: 24, steps: ["Survey drop path & pole route", "Lay drop fiber & record meters", "Splice ONU & configure router", "Mark Google Map location"], isNewConnection: true },
 ];
 
 export async function createTicket(
@@ -18,18 +20,43 @@ export async function createTicket(
     topicId: string;
     subject: string;
     ticketType?: "client_problem" | "cable_team_work";
+    ticketSource?: "staff" | "portal" | "phone_call" | "new_connection";
+    openedByLabel?: string | null;
     areaLocation?: string | null;
     workDescription?: string | null;
     assigneeId?: string | null;
+    backupAssigneeId?: string | null;
+    companionAssigneeIds?: string[];
+    fiberMeters?: number | null;
+    installMapLink?: string | null;
+    onuMac?: string | null;
+    homeRouterVendor?: string | null;
+    checklistProgress?: boolean[];
     body?: string;
   },
 ) {
-  const [topic] = await tx<{ sla_hours: number }[]>`SELECT sla_hours FROM ticket_topics WHERE id = ${input.topicId}`;
+  const [topic] = await tx<{ sla_hours: number; is_new_connection: boolean; name: string; checklist_steps: unknown }[]>`
+    SELECT sla_hours, COALESCE(is_new_connection, false) AS is_new_connection, name, checklist_steps
+    FROM ticket_topics WHERE id = ${input.topicId}`;
   if (!topic) throw new Error("topic not found");
 
   const tType = input.ticketType ?? "client_problem";
+  const isNewConn = topic.is_new_connection || input.ticketSource === "new_connection";
+  const source = isNewConn ? "new_connection" : (input.ticketSource ?? "staff");
+
   if (tType === "client_problem" && !input.clientId) {
     throw new Error("clientId is required for client problem tickets");
+  }
+
+  let openedByLabel = input.openedByLabel ?? null;
+  if (!openedByLabel && actorId) {
+    const [u] = await tx<{ name: string }[]>`SELECT name FROM users WHERE id = ${actorId}`;
+    openedByLabel = u?.name ?? null;
+  }
+  if (source === "portal" && input.clientId && !input.openedByLabel) {
+    const [cl] = await tx<{ code: string; pppoe_username: string }[]>`
+      SELECT code, pppoe_username FROM clients WHERE id = ${input.clientId}`;
+    openedByLabel = cl ? `${cl.code} / ${cl.pppoe_username}` : null;
   }
 
   // The creator sees the client's tickets from the last 30 days (avoid duplicates).
@@ -44,17 +71,58 @@ export async function createTicket(
     ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
   const ticketNo = `T-${String(n!.value).padStart(5, "0")}`;
 
+  const steps = Array.isArray(topic.checklist_steps) ? topic.checklist_steps : [];
+  const checklistProgress =
+    input.checklistProgress && input.checklistProgress.length > 0
+      ? input.checklistProgress
+      : steps.map(() => false);
+
+  const fiberVal = isNewConn && input.fiberMeters != null ? Math.max(0, Number(input.fiberMeters)) : null;
+  const mapVal = isNewConn && input.installMapLink ? input.installMapLink.trim() : null;
+  const onuMacVal = !isNewConn && input.onuMac ? input.onuMac.trim() : null;
+  const routerVendorVal = !isNewConn && input.homeRouterVendor ? input.homeRouterVendor.trim() : null;
+
   const [t] = await tx<{ id: string }[]>`
     INSERT INTO tickets (
-      tenant_id, ticket_no, client_id, topic_id, subject, ticket_type,
-      area_location, work_description, assignee_id, created_by, sla_due_at
+      tenant_id, ticket_no, client_id, topic_id, subject, ticket_type, ticket_source,
+      opened_by_label, area_location, work_description, assignee_id, backup_assignee_id,
+      companion_assignee_ids, checklist_progress, fiber_meters, install_map_link,
+      onu_mac, home_router_vendor, created_by, sla_due_at
     )
     VALUES (
-      ${tenantId}, ${ticketNo}, ${input.clientId ?? null}, ${input.topicId}, ${input.subject}, ${tType},
-      ${input.areaLocation ?? null}, ${input.workDescription ?? null}, ${input.assigneeId ?? null},
+      ${tenantId}, ${ticketNo}, ${input.clientId ?? null}, ${input.topicId}, ${input.subject}, ${tType}, ${source},
+      ${openedByLabel}, ${input.areaLocation ?? null}, ${input.workDescription ?? null},
+      ${input.assigneeId ?? null}, ${input.backupAssigneeId ?? null},
+      ${input.companionAssigneeIds ?? []}::uuid[], ${tx.json(checklistProgress)},
+      ${fiberVal}, ${mapVal}, ${onuMacVal}, ${routerVendorVal},
       ${actorId}, now() + make_interval(hours => ${topic.sla_hours})
     )
     RETURNING id`;
+
+  // Mirror permanent fields onto client profile (Part 8.3 & Part 8.8)
+  if (input.clientId) {
+    if (fiberVal != null && fiberVal >= 0) {
+      const [cl] = await tx<{ fiber_meters_used: number | null }[]>`
+        SELECT fiber_meters_used FROM clients WHERE id = ${input.clientId} AND tenant_id = ${tenantId} FOR UPDATE`;
+      const prevM = Number(cl?.fiber_meters_used ?? 0);
+      if (fiberVal !== prevM) {
+        await tx`UPDATE clients SET fiber_meters_used = ${Math.round(fiberVal)}, version = version + 1 WHERE id = ${input.clientId}`;
+        await syncClientFiberInventory(tx, tenantId, actorId, input.clientId, prevM, fiberVal);
+      }
+    }
+    if (mapVal) {
+      await tx`UPDATE clients SET google_maps_link = ${mapVal}, version = version + 1 WHERE id = ${input.clientId}`;
+    }
+    if (onuMacVal || routerVendorVal) {
+      await tx`
+        UPDATE clients
+        SET onu_mac = COALESCE(${onuMacVal}, onu_mac),
+            home_router_vendor = COALESCE(${routerVendorVal}, home_router_vendor),
+            version = version + 1
+        WHERE id = ${input.clientId}`;
+    }
+  }
+
   if (input.body) {
     await tx`INSERT INTO ticket_messages (tenant_id, ticket_id, author_id, kind, body) VALUES (${tenantId}, ${t!.id}, ${actorId}, 'reply', ${input.body})`;
   }
@@ -63,7 +131,7 @@ export async function createTicket(
     action: "ticket.created",
     entity: "ticket",
     entityId: t!.id,
-    diff: { ticketNo, ticketType: tType, areaLocation: input.areaLocation ?? null },
+    diff: { ticketNo, ticketType: tType, ticketSource: source, areaLocation: input.areaLocation ?? null },
   });
   return { id: t!.id, ticketNo, recentTickets: recent };
 }
@@ -77,19 +145,36 @@ export async function addTicketMessage(tx: Tx, tenantId: string, actorId: string
 
 export type TicketStatus = "open" | "pending" | "in_progress" | "resolved" | "closed";
 
-/** Closing needs a comment; resolving stamps resolved_at (auto-closes after 3 days). */
-export async function setTicketStatus(tx: Tx, tenantId: string, actorId: string | null, ticketId: string, status: TicketStatus, comment?: string) {
-  if (status === "closed" && !comment?.trim()) throw new Error("a close comment is required");
+/** Solving (resolved) & Closing require a mandatory resolution note; stamps updated_by. */
+export async function setTicketStatus(
+  tx: Tx,
+  tenantId: string,
+  actorId: string | null,
+  ticketId: string,
+  status: TicketStatus,
+  comment?: string,
+) {
+  if ((status === "resolved" || status === "closed") && !comment?.trim()) {
+    throw new Error(status === "resolved" ? "Resolution note is required when marking a ticket Solved" : "A close comment is required");
+  }
+  let updName: string | null = null;
+  if (actorId) {
+    const [u] = await tx<{ name: string }[]>`SELECT name FROM users WHERE id = ${actorId}`;
+    updName = u?.name ?? null;
+  }
   const closing = status === "closed";
   const resolving = status === "resolved";
   const r = await tx`
     UPDATE tickets SET status = ${status},
       resolved_at = CASE WHEN ${resolving} THEN now() ELSE resolved_at END,
       closed_at = CASE WHEN ${closing} THEN now() ELSE closed_at END,
-      close_comment = CASE WHEN ${closing} THEN ${comment ?? null} ELSE close_comment END
-    WHERE id = ${ticketId} AND status <> 'closed'`;
+      resolution_note = CASE WHEN ${resolving} THEN ${comment ? comment.trim() : null} ELSE resolution_note END,
+      close_comment = CASE WHEN ${closing} THEN ${comment ?? null} ELSE close_comment END,
+      updated_by_id = COALESCE(${actorId}, updated_by_id),
+      updated_by_name = COALESCE(${updName}, updated_by_name)
+    WHERE id = ${ticketId} AND deleted_at IS NULL AND status <> 'closed'`;
   if (!r.count) throw new Error("ticket not found or already closed");
-  await appendActivity(tx, tenantId, { actorId, action: `ticket.${status}`, entity: "ticket", entityId: ticketId });
+  await appendActivity(tx, tenantId, { actorId, action: `ticket.${status}`, entity: "ticket", entityId: ticketId, diff: { note: comment ?? null } });
 }
 
 export async function assignTicket(tx: Tx, tenantId: string, actorId: string | null, ticketId: string, assigneeId: string) {

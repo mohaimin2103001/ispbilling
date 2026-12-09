@@ -93,7 +93,25 @@ platformOps.get("/accounts/notifications", async (c) => {
     FROM employee_notifications
     WHERE employee_id = ${user.userId}
     ORDER BY created_at DESC LIMIT 50`);
-  return c.json({ items });
+  const unreadCount = items.filter((n: any) => !n.readAt).length;
+  return c.json({ items, unreadCount });
+});
+
+platformOps.post("/accounts/notifications/:id/read", async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, (tx) =>
+    tx`UPDATE employee_notifications SET read_at = COALESCE(read_at, now()) WHERE id = ${id} AND employee_id = ${user.userId}`,
+  );
+  return c.json({ ok: true });
+});
+
+platformOps.post("/accounts/notifications/read-all", async (c) => {
+  const user = c.get("user");
+  await tenantTx(c.get("deps").sql, user, (tx) =>
+    tx`UPDATE employee_notifications SET read_at = now() WHERE employee_id = ${user.userId} AND read_at IS NULL`,
+  );
+  return c.json({ ok: true });
 });
 
 platformOps.post(
@@ -114,12 +132,20 @@ platformOps.post(
 );
 
 platformOps.get("/accounts/deposits", requirePermission("accounts.view"), async (c) => {
+  const dateFrom = c.req.query("dateFrom") || null;
+  const dateTo = c.req.query("dateTo") || null;
+  const status = c.req.query("status") || null;
+  const depositBy = c.req.query("depositBy") || null;
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
     SELECT d.id, d.employee_id AS "employeeId", u.name AS "fullName", d.amount_paisa AS "amountPaisa",
            d.method, d.note, d.status, d.rejection_reason AS "rejectionReason", d.created_at AS "createdAt"
     FROM employee_deposits d
     JOIN users u ON u.id = d.employee_id
-    ORDER BY d.created_at DESC LIMIT 100`);
+    WHERE (${dateFrom}::date IS NULL OR (d.created_at AT TIME ZONE 'Asia/Dhaka')::date >= ${dateFrom}::date)
+      AND (${dateTo}::date IS NULL OR (d.created_at AT TIME ZONE 'Asia/Dhaka')::date <= ${dateTo}::date)
+      AND (${status}::text IS NULL OR d.status = ${status})
+      AND (${depositBy}::uuid IS NULL OR d.employee_id = ${depositBy}::uuid)
+    ORDER BY d.created_at DESC LIMIT 200`);
   return c.json({ items });
 });
 
@@ -747,6 +773,7 @@ platformOps.get("/bandwidth/client/:clientId/live", requirePermission("bandwidth
 /* ───────── 6. Customer App & Portal Settings ───────── */
 platformOps.get("/customer-app/settings", requirePermission("settings.view"), async (c) => {
   const user = c.get("user");
+  const pkgFilter = c.req.query("packageId") || null;
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
     await tx`INSERT INTO portal_feature_settings (tenant_id) VALUES (${user.tenantId}) ON CONFLICT DO NOTHING`;
     const [settings] = await tx`SELECT * FROM portal_feature_settings WHERE tenant_id = ${user.tenantId}`;
@@ -767,6 +794,7 @@ platformOps.get("/customer-app/settings", requirePermission("settings.view"), as
       JOIN packages fp ON fp.id = pcr.from_package_id
       JOIN packages tp ON tp.id = pcr.to_package_id
       LEFT JOIN users u ON u.id = pcr.reviewed_by
+      WHERE (${pkgFilter}::uuid IS NULL OR pcr.from_package_id = ${pkgFilter}::uuid OR pcr.to_package_id = ${pkgFilter}::uuid)
       ORDER BY CASE pcr.status WHEN 'pending' THEN 0 ELSE 1 END, pcr.created_at DESC LIMIT 100`;
     return {
       settings,
@@ -790,6 +818,13 @@ platformOps.patch(
     allowOffers: z.boolean().optional(),
     allowBulletin: z.boolean().optional(),
     allowMovieServer: z.boolean().optional(),
+    allowPasswordChange: z.boolean().optional(),
+    allowPaymentHistory: z.boolean().optional(),
+    allowAdvancePayment: z.boolean().optional(),
+    allowPackagePriceList: z.boolean().optional(),
+    allowProfileEdit: z.boolean().optional(),
+    allowSupportPhone: z.boolean().optional(),
+    allowQuickPay: z.boolean().optional(),
     movieServerUrl: z.string().nullable().optional(),
   })),
   async (c) => {
@@ -807,6 +842,13 @@ platformOps.patch(
           allow_offers = COALESCE(${b.allowOffers ?? null}, allow_offers),
           allow_bulletin = COALESCE(${b.allowBulletin ?? null}, allow_bulletin),
           allow_movie_server = COALESCE(${b.allowMovieServer ?? null}, allow_movie_server),
+          allow_password_change = COALESCE(${b.allowPasswordChange ?? null}, allow_password_change),
+          allow_payment_history = COALESCE(${b.allowPaymentHistory ?? null}, allow_payment_history),
+          allow_advance_payment = COALESCE(${b.allowAdvancePayment ?? null}, allow_advance_payment),
+          allow_package_price_list = COALESCE(${b.allowPackagePriceList ?? null}, allow_package_price_list),
+          allow_profile_edit = COALESCE(${b.allowProfileEdit ?? null}, allow_profile_edit),
+          allow_support_phone = COALESCE(${b.allowSupportPhone ?? null}, allow_support_phone),
+          allow_quick_pay = COALESCE(${b.allowQuickPay ?? null}, allow_quick_pay),
           movie_server_url = COALESCE(${b.movieServerUrl ?? null}, movie_server_url)
         WHERE tenant_id = ${user.tenantId}`;
     });

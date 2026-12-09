@@ -69,18 +69,19 @@ describe("56 Finalized Decisions — API & Business Rules", () => {
       Math.max(0, dash.json.targetVsAchievement.targetPaisa - dash.json.targetVsAchievement.achievedPaisa),
     );
 
-    // 3. Coupon + Recharge (allowed on bKash, blocked on Cash; partial due cap default 200 Taka)
+    // 3. Coupon + Recharge (Part 10 2026-12-09: coupons enabled on all methods including Cash; partial due cap default 200 Taka)
     const cpn = await call("POST", "/v1/merchant/billing/coupons", {
       token,
       body: { code: "BKASH50", discountTaka: 50 },
     });
     expect(cpn.status).toBe(201);
 
-    const cashCpnFail = await call("POST", "/v1/merchant/billing/coupons/validate", {
+    const cashCpnOk = await call("POST", "/v1/merchant/billing/coupons/validate", {
       token,
       body: { code: "BKASH50", method: "cash", billTaka: 1000 },
     });
-    expect(cashCpnFail.status).toBe(400);
+    expect(cashCpnOk.status).toBe(200);
+    expect(cashCpnOk.json.payablePaisa).toBe(95000);
 
     // Partial due > 200 fails
     const partialOverFail = await call("POST", "/v1/merchant/billing/recharge", {

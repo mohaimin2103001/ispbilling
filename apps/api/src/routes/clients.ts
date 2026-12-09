@@ -1,6 +1,6 @@
 import { clientQueryPolicy, isResellerRole } from "@isp/authz";
 import { decrypt, encrypt } from "@isp/crypto";
-import { appendActivity, enqueue, removeClientSecretLive, resolveHierarchyPath, setPromiseDate, tenantTx } from "@isp/db";
+import { allocateClientCode, appendActivity, enqueue, removeClientSecretLive, resolveHierarchyPath, resolveOwnerPromiseDays, setPromiseDate, tenantTx } from "@isp/db";
 import { tenantDek } from "../secrets.js";
 import { normalizeBdPhone } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
@@ -21,7 +21,14 @@ const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "
   c.pop_id AS "popId", pop.name AS "popName",
   c.zone_id AS "zoneId", z.name AS "zoneName",
   c.area_id AS "areaId", a.name AS "areaName",
-  c.reseller_id AS "resellerId", u.name AS "resellerName",
+  c.splitter_box_id AS "splitterBoxId", sb.name AS "splitterBoxName",
+  c.reseller_id AS "resellerId", COALESCE(sr.name, u.name) AS "resellerName",
+  c.sub_reseller_id AS "subResellerId", sr.name AS "subResellerName",
+  COALESCE(sr.name, u.name, 'Merchant') AS "ownerName",
+  CASE WHEN c.sub_reseller_id IS NOT NULL THEN 'sub_reseller' WHEN c.reseller_id IS NOT NULL THEN 'reseller' ELSE 'merchant' END AS "ownerType",
+  c.router_id AS "routerId", r.name AS "routerName",
+  c.is_mac_user AS "isMacUser", c.mac_address AS "macAddress",
+  (COALESCE(c.is_mac_user, false) AND c.router_id IS NULL) AS "isMacNoRouter",
   c.client_type AS "clientType", c.billing_system AS "billingSystem",
   c.bill_day AS "billDay", c.status, c.is_online AS "isOnline", c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
   to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
@@ -34,22 +41,29 @@ const CLIENT_FROM = `FROM clients c
   LEFT JOIN pops pop ON pop.id = c.pop_id
   LEFT JOIN zones z ON z.id = c.zone_id
   LEFT JOIN areas a ON a.id = c.area_id
-  LEFT JOIN users u ON u.id = c.reseller_id`;
+  LEFT JOIN splitter_boxes sb ON sb.id = c.splitter_box_id
+  LEFT JOIN users u ON u.id = c.reseller_id
+  LEFT JOIN users sr ON sr.id = c.sub_reseller_id
+  LEFT JOIN routers r ON r.id = c.router_id`;
 
 clients.get("/", requirePermission("clients.view"), zValidator("query", z.object({
   q: z.string().trim().max(100).optional(),
-  status: z.enum(["active", "expired", "due", "paid", "unpaid", "free", "inactive", "blocked", "disabled", "left", "online", "offline"]).optional(),
+  status: z.enum(["active", "expired", "due", "paid", "unpaid", "free", "inactive", "blocked", "disabled", "left", "online", "offline", "others"]).optional(),
   due: z.coerce.boolean().optional(),
   popId: z.string().uuid().optional(),
   zoneId: z.string().uuid().optional(),
   areaId: z.string().uuid().optional(),
+  boxId: z.string().uuid().optional(),
   packageId: z.string().uuid().optional(),
   resellerId: z.string().uuid().optional(),
+  routerId: z.string().uuid().optional(),
+  billDay: z.coerce.number().int().min(1).max(31).optional(),
+  online: z.enum(["online", "offline"]).optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(200).optional(),
 })), async (c) => {
   const user = c.get("user");
-  const { q, status, due, popId, zoneId, areaId, packageId, resellerId, page, pageSize } = c.req.valid("query");
+  const { q, status, due, popId, zoneId, areaId, boxId, packageId, resellerId, routerId, billDay, online, page, pageSize } = c.req.valid("query");
   const policy = clientQueryPolicy({ granted: user.permissions, entitlements: new Set() }, q);
   if (!policy.allowed) throw new HTTPException(403, { message: policy.reason });
   const branchScope = getBranchScope(user);
@@ -62,16 +76,20 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       : [];
     const specificScopeUserId = empScope?.specific_clients_only ? user.userId : null;
 
-    const scopeWhere = `
+    const scopeWhere = (pEmp: number, pBox: number, pRouter: number, pBillDay: number, pOnline: number) => `
        WHERE c.deleted_at IS NULL
          AND c.approval_status = 'approved'
          AND ($1::uuid IS NULL OR c.branch_id = $1)
          AND ($2::uuid IS NULL OR c.zone_id = $2)
          AND ($3::uuid IS NULL OR c.package_id = $3)
-         AND ($4::uuid IS NULL OR c.reseller_id = $4)
+         AND ($4::uuid IS NULL OR c.reseller_id = $4 OR c.sub_reseller_id = $4)
          AND ($5::uuid IS NULL OR c.pop_id = $5)
          AND ($6::uuid IS NULL OR c.area_id = $6)
-         AND ($10::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = $10 AND ec.client_id = c.id))`;
+         AND ($${pEmp}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = $${pEmp} AND ec.client_id = c.id))
+         AND ($${pBox}::uuid IS NULL OR c.splitter_box_id = $${pBox})
+         AND ($${pRouter}::uuid IS NULL OR c.router_id = $${pRouter})
+         AND ($${pBillDay}::int IS NULL OR c.bill_day = $${pBillDay})
+         AND ($${pOnline}::text IS NULL OR ($${pOnline} = 'online' AND c.is_online = true) OR ($${pOnline} = 'offline' AND c.is_online = false))`;
     const scopeParams = [branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null, popId ?? null, areaId ?? null];
     const [sum] = await tx.unsafe<Record<string, string>[]>(
       `SELECT COUNT(*) AS all_cnt,
@@ -82,17 +100,23 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               COUNT(*) FILTER (WHERE c.status = 'blocked') AS blocked_cnt,
               COUNT(*) FILTER (WHERE c.status = 'inactive') AS inactive_cnt,
               COUNT(*) FILTER (WHERE c.client_type = 'free') AS free_cnt,
+              COUNT(*) FILTER (WHERE NOT (
+                (c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
+                OR (c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive'))
+                OR (c.status IN ('expired', 'blocked', 'inactive'))
+                OR (c.client_type = 'free')
+              )) AS others_cnt,
               COALESCE(SUM(CASE WHEN c.client_type = 'free' THEN 0 ELSE GREATEST(0, p.price_paisa - c.discount_paisa) END), 0) AS total_bill_paisa,
               COALESCE(SUM(c.advance_paisa), 0) AS total_advance_paisa,
               COALESCE(SUM(CASE WHEN c.client_type = 'free' THEN 0 ELSE c.due_paisa END), 0) AS total_due_paisa
        FROM clients c
        JOIN packages p ON p.id = c.package_id
-       ${scopeWhere.replaceAll("$10", "$7")}`,
-      [...scopeParams, specificScopeUserId],
+       ${scopeWhere(7, 8, 9, 10, 11)}`,
+      [...scopeParams, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null],
     );
 
     const whereSql = `
-       ${scopeWhere}
+       ${scopeWhere(10, 11, 12, 13, 14)}
          AND ($7::text IS NULL OR c.name ILIKE '%'||$7||'%' OR c.pppoe_username::text ILIKE '%'||$7||'%' OR c.phone LIKE '%'||$7||'%' OR c.address ILIKE '%'||$7||'%' OR c.code ILIKE '%'||$7||'%')
          AND ($8::text IS NULL
               OR ($8 = 'paid' AND c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
@@ -101,9 +125,15 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               OR ($8 = 'free' AND c.client_type = 'free')
               OR ($8 = 'online' AND c.is_online = true)
               OR ($8 = 'offline' AND c.is_online = false AND c.is_inactive = false)
-              OR ($8 NOT IN ('paid', 'unpaid', 'due', 'free', 'online', 'offline') AND c.status = $8))
+              OR ($8 = 'others' AND NOT (
+                (c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
+                OR (c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive'))
+                OR (c.status IN ('expired', 'blocked', 'inactive'))
+                OR (c.client_type = 'free')
+              ))
+              OR ($8 NOT IN ('paid', 'unpaid', 'due', 'free', 'online', 'offline', 'others') AND c.status = $8))
          AND (NOT $9::boolean OR c.due_paisa > 0)`;
-    const params = [...scopeParams, q ?? null, status ?? null, due ?? false, specificScopeUserId];
+    const params = [...scopeParams, q ?? null, status ?? null, due ?? false, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null];
     const [cnt] = await tx.unsafe<{ total: string }[]>(
       `SELECT COUNT(*) AS total FROM clients c ${whereSql}`,
       params,
@@ -112,7 +142,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       `SELECT ${COLUMNS}
        ${CLIENT_FROM}
        ${whereSql}
-       ORDER BY c.created_at DESC LIMIT $11 OFFSET $12`,
+       ORDER BY c.created_at DESC LIMIT $15 OFFSET $16`,
       [...params, limit, offset],
     );
     return { rows: items, total: Number(cnt?.total ?? 0), summary: sum ?? {} };
@@ -137,6 +167,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       blocked: Number(summary.blocked_cnt ?? 0),
       inactive: Number(summary.inactive_cnt ?? 0),
       free: Number(summary.free_cnt ?? 0),
+      others: Number(summary.others_cnt ?? 0),
     },
   });
 });
@@ -174,6 +205,8 @@ const CreateClient = z.object({
   popId: z.string().uuid().optional(),
   zoneId: z.string().uuid().optional(),
   areaId: z.string().uuid().optional(),
+  customClientId: z.string().trim().max(40).optional(),
+  routerId: z.string().uuid().nullable().optional(),
 });
 
 clients.post("/", requirePermission("clients.create"), zValidator("json", CreateClient), async (c) => {
@@ -195,18 +228,33 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
       areaId: body.areaId ?? null,
     });
     const dek = await tenantDek(tx, user.tenantId, kek);
-    const [{ value } = { value: "1" }] = await tx<{ value: string }[]>`
-      INSERT INTO counters (tenant_id, name, value) VALUES (${user.tenantId}, 'client_code', 1)
-      ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
-    const code = `C-${String(value).padStart(5, "0")}`;
+    const resellerId = isResellerRole(user.role) && user.role !== "sub_reseller" ? user.userId : null;
+    const subResellerId = user.role === "sub_reseller" ? user.userId : null;
+    const code = await allocateClientCode(tx, user.tenantId, {
+      pppoeUsername: body.pppoeUsername,
+      explicitCode: body.customClientId ?? null,
+      resellerId,
+      subResellerId,
+    }).catch((err: Error) => {
+      throw new HTTPException(409, { message: err.message });
+    });
+    const promiseDays = await resolveOwnerPromiseDays(tx, user.tenantId, resellerId, subResellerId);
     const [row] = await tx<{ id: string }[]>`
-      INSERT INTO clients (tenant_id, branch_id, pop_id, zone_id, area_id, code, name, phone, address, pppoe_username, package_id, bill_day)
-      VALUES (${user.tenantId}, ${resolved.branchId ?? branchScope}, ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${code}, ${body.name}, ${body.phone}, ${body.address ?? null}, ${body.pppoeUsername},
-              ${body.packageId}, ${body.billDay})
+      INSERT INTO clients (
+        tenant_id, branch_id, reseller_id, sub_reseller_id, router_id,
+        pop_id, zone_id, area_id, code, name, phone, address, pppoe_username, package_id, bill_day, grace_days
+      )
+      VALUES (
+        ${user.tenantId}, ${resolved.branchId ?? branchScope}, ${resellerId}, ${subResellerId}, ${body.routerId ?? null},
+        ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${code}, ${body.name}, ${body.phone},
+        ${body.address ?? null}, ${body.pppoeUsername}, ${body.packageId}, ${body.billDay}, ${promiseDays}
+      )
       RETURNING id`;
     await tx`INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc) VALUES (${row!.id}, ${user.tenantId}, ${encrypt(body.pppoePassword, dek)})`;
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.created", entity: "client", entityId: row!.id, diff: { code, pppoeUsername: body.pppoeUsername } });
-    await enqueue(tx, user.tenantId, "net.create", { clientId: row!.id }); // router user is created by the network daemon
+    if (body.routerId) {
+      await enqueue(tx, user.tenantId, "net.create", { clientId: row!.id });
+    }
     return { id: row!.id, code };
   }).catch((e: unknown) => {
     if (e && typeof e === "object" && "code" in e && e.code === "23505") throw new HTTPException(409, { message: "PPPoE username already exists" });

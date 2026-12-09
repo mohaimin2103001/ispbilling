@@ -36,15 +36,23 @@ export async function runBilling(tx: Tx, tenantId: string, today: DateStr): Prom
     price_paisa: string; promise_until: string | null;
   }[]>`
     SELECT c.id, c.bill_day, c.discount_paisa, c.advance_paisa, c.grace_days, p.price_paisa,
-           to_char(c.promise_until, 'YYYY-MM-DD') AS promise_until
+           to_char(c.promise_until, 'YYYY-MM-DD') AS promise_until,
+           to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on
     FROM clients c JOIN packages p ON p.id = c.package_id
-    WHERE c.deleted_at IS NULL AND c.status IN ('active','expired')`;
+    WHERE c.deleted_at IS NULL
+      AND COALESCE(c.is_blocked, false) = false
+      AND COALESCE(c.is_inactive, false) = false
+      AND COALESCE(c.no_expire, false) = false
+      AND c.client_type IN ('regular', 'vip')
+      AND c.status IN ('active', 'due', 'expired')`;
 
   const result: BillingRunResult = { created: 0, skipped: 0, advanceAppliedPaisa: 0 };
   const ym = today.slice(0, 7).replace("-", "");
 
   for (const c of candidates) {
     if (!isBillDay(c.bill_day, today)) continue;
+    const isFree = false;
+    void isFree;
     const total = Math.max(0, Number(c.price_paisa) - Number(c.discount_paisa));
     const advance = Math.min(total, Number(c.advance_paisa));
     const payable = total - advance;
@@ -74,7 +82,8 @@ export async function runBilling(tx: Tx, tenantId: string, today: DateStr): Prom
       }
     }
 
-    const expires = expiryDate(c.bill_day, today, c.grace_days, c.promise_until);
+    const expires = (c as { expires_on?: string | null }).expires_on
+      ?? expiryDate(c.bill_day, today, c.grace_days, c.promise_until);
     await tx`
       UPDATE clients SET due_paisa = due_paisa + ${payable}, advance_paisa = advance_paisa - ${advance},
         expires_on = ${expires}, version = version + 1
@@ -89,15 +98,23 @@ export async function runBilling(tx: Tx, tenantId: string, today: DateStr): Prom
 }
 
 /**
- * Expire active clients whose expiry date has passed and who still owe money.
- * Disabling on the router is a queued job — never done inside this transaction.
+ * Safety sweep after past grace period: respects Promise Days (grace_days) and skips MAC-only clients (Part 11).
  */
 export async function runExpirySweep(tx: Tx, tenantId: string, today: DateStr): Promise<number> {
   const rows = await tx<{ id: string }[]>`
-    UPDATE clients SET status = 'expired', version = version + 1
-    WHERE deleted_at IS NULL AND status = 'active' AND due_paisa > 0
-      AND expires_on IS NOT NULL AND expires_on < ${today}
-    RETURNING id`;
+    UPDATE clients c SET status = 'expired', version = c.version + 1
+    WHERE c.tenant_id = ${tenantId}
+      AND c.deleted_at IS NULL
+      AND c.status = 'active'
+      AND c.client_type = 'regular'
+      AND COALESCE(c.is_blocked, false) = false
+      AND COALESCE(c.is_inactive, false) = false
+      AND COALESCE(c.no_expire, false) = false
+      AND NOT (COALESCE(c.is_mac_user, false) AND c.router_id IS NULL)
+      AND c.due_paisa > 0
+      AND c.expires_on IS NOT NULL
+      AND (c.expires_on + COALESCE(c.grace_days, 0)) < ${today}::date
+    RETURNING c.id`;
   for (const r of rows) {
     await enqueue(tx, tenantId, "net.disable", { clientId: r.id, reason: "expired" });
     await enqueue(tx, tenantId, "notify.sms", { template: "expire_notice", clientId: r.id });

@@ -3,7 +3,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDisplayDate, formatNum } from "../../lib/format";
+import { formatDateTime, formatDisplayDate, formatNum } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 interface DayRow {
@@ -301,8 +301,8 @@ export default function BandwidthPage() {
                 <div key={idx} style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13.5 }}>
                   <span>{t(lang, "mikrotikRouter")}: <strong>{s.routerName ?? "—"}</strong></span>
                   <span>IP: <code>{s.assignedIp}</code></span>
-                  <span style={{ color: "var(--green-600)" }}>Download: <strong>{s.rxBps !== null ? fmtBps(s.rxBps, lang) : fmtBytes(s.downloadBytes, lang)}</strong></span>
-                  <span style={{ color: "#3b82f6" }}>Upload: <strong>{s.txBps !== null ? fmtBps(s.txBps, lang) : fmtBytes(s.uploadBytes, lang)}</strong></span>
+                  <span style={{ color: "var(--green-600)" }}>{t(lang, "downloadLabel")}: <strong>{s.rxBps !== null ? fmtBps(s.rxBps, lang) : fmtBytes(s.downloadBytes, lang)}</strong></span>
+                  <span style={{ color: "#3b82f6" }}>{t(lang, "uploadLabel")}: <strong>{s.txBps !== null ? fmtBps(s.txBps, lang) : fmtBytes(s.uploadBytes, lang)}</strong></span>
                 </div>
               ))}
             </div>
@@ -357,7 +357,7 @@ export default function BandwidthPage() {
                   <td><strong>{cl.hasMonthData ? fmtBytes(cl.totalBytes, lang) : t(lang, "bwNoLiveData")}</strong></td>
                   <td>{formatNum(cl.sessions, lang)}</td>
                   <td style={{ fontSize: 12 }}>
-                    {cl.lastLoggedOutAt ? new Date(cl.lastLoggedOutAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB") : "—"}
+                    {cl.lastLoggedOutAt ? formatDateTime(cl.lastLoggedOutAt, lang) : "—"}
                   </td>
                   <td><strong>{cl.lifetimeBytes > 0 || cl.hasMonthData ? fmtBytes(cl.lifetimeBytes, lang) : t(lang, "bwNoLiveData")}</strong></td>
                 </tr>

@@ -4,7 +4,7 @@ import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { RechargeModal } from "../../components/RechargeModal";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDisplayDate, formatMoney, formatNum } from "../../lib/format";
+import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
 interface ExpiryClientRow {
@@ -88,12 +88,12 @@ export default function ExpiryCalendarPage() {
 
   const makeInactive = async () => {
     if (picked.size === 0) return;
-    if (!window.confirm(`${t(lang, "confirmMakeInactivePrefix")} ${picked.size}?`)) return;
+    if (!window.confirm(`${t(lang, "confirmMakeInactivePrefix")} ${formatNum(picked.size, lang)}?`)) return;
     const res = await api<{ affected: number }>("/v1/merchant/billing/expiry-calendar/bulk-action", {
       method: "POST",
       json: { action: "make_inactive", clientIds: [...picked] },
     });
-    setMsg(`${t(lang, "makeInactiveBtn")}: ${res.affected}`);
+    setMsg(`${t(lang, "makeInactiveBtn")}: ${formatNum(res.affected, lang)}`);
     setPicked(new Set());
     if (selectedDay) openDay(selectedDay);
     loadCalendar();
@@ -128,20 +128,20 @@ export default function ExpiryCalendarPage() {
       {/* Filter + Full-Month Search */}
       <div className="toolbar">
         <input
-          placeholder="Search month clients by Name / PPPoE / Phone..."
+          placeholder={t(lang, "monthSearchClientsPh")}
           value={q}
           onChange={(e) => { setQ(e.target.value); setSelectedDay(null); }}
         />
         <select value={filter} onChange={(e) => { setFilter(e.target.value); setSelectedDay(null); }}>
           <option value="all">{t(lang, "allStatus")}</option>
-          <option value="expired_unrecharged">Expired – Not Recharged (Make Inactive Priority)</option>
+          <option value="expired_unrecharged">{t(lang, "expiredMakeInactivePriority")}</option>
           <option value="unpaid">{t(lang, "unpaidStatus")}</option>
           <option value="due">{t(lang, "dueCard")}</option>
           <option value="free">{t(lang, "freeStatus")}</option>
           <option value="vip">{t(lang, "vipStatus")}</option>
         </select>
         {selectedDay && (
-          <button type="button" className="sc-btn" onClick={() => setSelectedDay(null)}>Show Full Month List</button>
+          <button type="button" className="sc-btn" onClick={() => setSelectedDay(null)}>{t(lang, "showFullMonthBtn")}</button>
         )}
       </div>
 
@@ -170,11 +170,11 @@ export default function ExpiryCalendarPage() {
       <div className="card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
           <h3>
-            {selectedDay ? `${t(lang, "expiringOnLabel")}: ${formatDisplayDate(selectedDay, lang)}` : "Month / Overdue Expiry Clients"} ({shownClients.length})
+            {selectedDay ? `${t(lang, "expiringOnLabel")}: ${formatDisplayDate(selectedDay, lang)}` : t(lang, "monthOverdueExpiryTitle")} ({formatNum(shownClients.length, lang)})
           </h3>
           {picked.size > 0 && (
             <button type="button" className="sc-btn danger" onClick={makeInactive}>
-              {t(lang, "makeInactiveBtn")} ({picked.size})
+              {t(lang, "makeInactiveBtn")} ({formatNum(picked.size, lang)})
             </button>
           )}
         </div>
@@ -206,7 +206,7 @@ export default function ExpiryCalendarPage() {
                         <ClientStatusDot online={u.isOnline} lang={lang} />
                         <strong>{u.name}</strong>
                       </span>
-                      <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{u.mobile}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{formatNum(u.mobile, lang)}</div>
                     </td>
                     <td>{u.pppoeUsername}</td>
                     <td>{u.packageName}</td>
@@ -215,7 +215,7 @@ export default function ExpiryCalendarPage() {
                     <td style={{ color: u.duePaisa > 0 ? "var(--red)" : "var(--green-600)", fontWeight: 700 }}>{formatMoney(u.duePaisa, lang)}</td>
                     <td>
                       <span className={`pill ${overdue ? "red" : u.paid ? "green" : "amber"}`}>
-                        {overdue ? "Expired (Not Recharged)" : u.paid ? t(lang, "paid") : u.status}
+                        {overdue ? t(lang, "expiredNotRechargedPill") : u.paid ? t(lang, "paid") : formatStatusLabel(u.status, lang)}
                       </span>
                     </td>
                     <td>
@@ -246,7 +246,7 @@ export default function ExpiryCalendarPage() {
             expiresOn: rechargeClient.expiresOn,
           }}
           lang={lang}
-          receivedByName={me?.name ?? "Staff"}
+          receivedByName={me?.name ?? t(lang, "staffDefaultLabel")}
           partialDueCapPaisa={me?.partialDueCapPaisa ?? 20000}
           onClose={() => setRechargeClient(null)}
           onSuccess={() => {

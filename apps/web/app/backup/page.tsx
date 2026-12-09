@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatStatusLabel } from "../../lib/format";
+import { formatDateTime, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
 export default function BackupPage() {
@@ -27,7 +27,7 @@ export default function BackupPage() {
           <tbody>
             {items.map((b) => (
               <tr key={b.id}>
-                <td>{new Date(b.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}</td>
+                <td>{formatDateTime(b.createdAt, lang)}</td>
                 <td>{b.kind}</td>
                 <td><span className={`pill ${b.status === "success" ? "green" : "amber"}`}>{formatStatusLabel(b.status, lang)}</span></td>
                 <td>{b.offsiteConfirmed ? t(lang, "offsiteConfirmed") : t(lang, "offsiteLocal")}</td>

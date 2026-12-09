@@ -74,13 +74,19 @@ function SettingsInner() {
   const [smLabel, setSmLabel] = useState("");
   const [editingSm, setEditingSm] = useState<SendMoneyRow | null>(null);
 
-  // Currency & Language/Country
+  // Currency, Language, Client ID Series & Promise Days (Parts 2 & 3)
   const [currency, setCurrency] = useState("BDT");
   const [symbolPosition, setSymbolPosition] = useState<"before" | "after">("before");
   const [decimalPlaces, setDecimalPlaces] = useState<0 | 2>(0);
   const [defaultLang, setDefaultLang] = useState<"bn" | "en">("bn");
   const [country, setCountry] = useState("Bangladesh");
   const [timezone, setTimezone] = useState("Asia/Dhaka");
+  const [gwFeePercent, setGwFeePercent] = useState("0");
+  const [clientIdStart, setClientIdStart] = useState("100");
+  const [clientIdMode, setClientIdMode] = useState<"series" | "pppoe">("series");
+  const [clientIdPppoeAllowed, setClientIdPppoeAllowed] = useState(false);
+  const [promiseDaysCap, setPromiseDaysCap] = useState(5);
+  const [ownerPromiseDays, setOwnerPromiseDays] = useState(0);
 
   // Extra Services
   const [extras, setExtras] = useState<{ code: string; name: string; description: string; pricePaisa: number; billingCycle: string; stackable: boolean; active: boolean; quantity: number }[]>([]);
@@ -104,6 +110,15 @@ function SettingsInner() {
         if (r.defaultLang) setDefaultLang(r.defaultLang);
         if (r.country) setCountry(r.country);
         if (r.timezone) setTimezone(r.timezone);
+      })
+      .catch(() => {});
+    api<{ clientIdStart: string; clientIdMode: "series" | "pppoe"; clientIdPppoeAllowed: boolean; promiseDaysCap: number; ownerPromiseDays: number }>("/v1/merchant/settings/client-id")
+      .then((c) => {
+        setClientIdStart(c.clientIdStart || "100");
+        setClientIdMode(c.clientIdMode || "series");
+        setClientIdPppoeAllowed(Boolean(c.clientIdPppoeAllowed));
+        setPromiseDaysCap(c.promiseDaysCap ?? 5);
+        setOwnerPromiseDays(c.ownerPromiseDays ?? 0);
       })
       .catch(() => {});
   }, [me?.role]);
@@ -157,6 +172,7 @@ function SettingsInner() {
         json: {
           enabled: gwEnabled,
           sandbox: true,
+          feePercent: Number(gwFeePercent) || 0,
           credentials: { merchantId: gwMerchantId, apiKey: gwSecret },
         },
       });
@@ -187,7 +203,7 @@ function SettingsInner() {
       }
       setSmPhone("");
       setSmLabel("");
-      setMsg("Send Money ✓");
+      setMsg(t(lang, "sendMoneySavedMsg"));
       loadAll();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
@@ -333,15 +349,16 @@ function SettingsInner() {
                 ) : (
                   <>
                     <form className="form" style={{ marginTop: 10, marginBottom: 14 }} onSubmit={saveGateway}>
-                      <label>Gateway
+                      <label>{t(lang, "gatewaySectionLabel")}
                         <select value={gwProvider} onChange={(e) => setGwProvider(e.target.value as any)}>
-                          <option value="bkash">bKash (Direct)</option>
+                          <option value="bkash">{t(lang, "bkashDirectOpt")}</option>
                           <option value="sslcommerz">SSLCommerz</option>
                           <option value="shurjopay">ShurjoPay</option>
                         </select>
                       </label>
                       <label>{t(lang, "gatewayMerchantIdLabel")}<input required value={gwMerchantId} onChange={(e) => setGwMerchantId(e.target.value)} /></label>
                       <label>{t(lang, "gatewaySecretLabel")}<input required type="password" value={gwSecret} onChange={(e) => setGwSecret(e.target.value)} /></label>
+                      <label>{t(lang, "gatewayFeePercentLabel")}<input type="number" min={0} max={25} step="0.1" value={gwFeePercent} onChange={(e) => setGwFeePercent(e.target.value)} /></label>
                       <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
                         <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={gwEnabled} onChange={(e) => setGwEnabled(e.target.checked)} />
                         <span>{t(lang, "activeBadge")}</span>
@@ -354,7 +371,7 @@ function SettingsInner() {
                         <div>
                           <strong style={{ textTransform: "uppercase" }}>{g.provider}</strong>
                           <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                            ID: <code>{g.maskedMerchantId ?? "—"}</code> · Key: <code>{g.maskedSecret ?? "—"}</code>
+                            {t(lang, "idShortLabel")}: <code>{g.maskedMerchantId ?? "—"}</code> · {t(lang, "keyShortLabel")}: <code>{g.maskedSecret ?? "—"}</code>
                           </div>
                         </div>
                         <div style={{ display: "flex", gap: 6 }}>
@@ -365,7 +382,7 @@ function SettingsInner() {
                             {g.enabled ? formatStatusLabel("active", lang) : formatStatusLabel("disabled", lang)}
                           </button>
                           <button type="button" className="sc-btn danger" onClick={async () => {
-                            if (!window.confirm(`Delete ${g.provider}?`)) return;
+                            if (!window.confirm(`${t(lang, "deleteConfirmPrefix")} ${g.provider}?`)) return;
                             await api(`/v1/merchant/settings/payment/gateway/${g.provider}`, { method: "DELETE" });
                             loadAll();
                           }}>{t(lang, "deleteBtn")}</button>
@@ -391,11 +408,11 @@ function SettingsInner() {
                 </form>
                 {sendNumbers.map((s) => (
                   <div key={s.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderTop: "1px solid var(--line)", gap: 8 }}>
-                    <span><strong>{s.provider}</strong> · {s.phoneNumber} {s.label ? `(${s.label})` : ""} <span className={`pill ${s.active ? "green" : "gray"}`}>{formatStatusLabel(s.active ? "active" : "inactive", lang)}</span></span>
+                    <span><strong>{s.provider}</strong> · {formatNum(s.phoneNumber, lang)} {s.label ? `(${s.label})` : ""} <span className={`pill ${s.active ? "green" : "gray"}`}>{formatStatusLabel(s.active ? "active" : "inactive", lang)}</span></span>
                     <div style={{ display: "flex", gap: 6 }}>
                       <button type="button" className="sc-btn" onClick={() => { setEditingSm(s); setSmProvider(s.provider); setSmPhone(s.phoneNumber); setSmLabel(s.label); }}>{t(lang, "editBtn")}</button>
                       <button type="button" className="sc-btn danger" onClick={async () => {
-                        if (!window.confirm(`Delete ${s.phoneNumber}?`)) return;
+                        if (!window.confirm(`${t(lang, "deleteConfirmPrefix")} ${s.phoneNumber}?`)) return;
                         await api(`/v1/merchant/settings/payment/send-money/${s.id}`, { method: "DELETE" });
                         loadAll();
                       }}>{t(lang, "deleteBtn")}</button>
@@ -434,28 +451,72 @@ function SettingsInner() {
             </form>
           )}
 
-          {/* 7. Language & Country */}
+          {/* 7. Language & Country + Client ID Start & Promise Days (0-5) */}
           {tab === "language_country" && (
-            <form className="card form" onSubmit={saveLocale}>
-              <h3>{t(lang, "tabLanguageCountry")}</h3>
-              <label>{t(lang, "defaultLangLabel")}
-                <select value={defaultLang} onChange={(e) => setDefaultLang(e.target.value as "bn" | "en")}>
-                  <option value="bn">বাংলা</option>
-                  <option value="en">English</option>
-                </select>
-              </label>
-              <label>{t(lang, "countryLabel")}
-                <select value={country} onChange={(e) => setCountry(e.target.value)}>
-                  <option value="Bangladesh">Bangladesh</option>
-                </select>
-              </label>
-              <label>{t(lang, "timezoneLabel")}
-                <select value={timezone} onChange={(e) => setTimezone(e.target.value)}>
-                  <option value="Asia/Dhaka">Asia/Dhaka (+06:00)</option>
-                </select>
-              </label>
-              <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
-            </form>
+            <div style={{ display: "grid", gap: 16 }}>
+              <form className="card form" onSubmit={saveLocale}>
+                <h3>{t(lang, "tabLanguageCountry")}</h3>
+                <label>{t(lang, "defaultLangLabel")}
+                  <select value={defaultLang} onChange={(e) => setDefaultLang(e.target.value as "bn" | "en")}>
+                    <option value="bn">বাংলা</option>
+                    <option value="en">English</option>
+                  </select>
+                </label>
+                <label>{t(lang, "countryLabel")}
+                  <select value={country} onChange={(e) => setCountry(e.target.value)}>
+                    <option value="Bangladesh">{t(lang, "countryBangladeshOpt")}</option>
+                  </select>
+                </label>
+                <label>{t(lang, "timezoneLabel")}
+                  <select value={timezone} onChange={(e) => setTimezone(e.target.value)}>
+                    <option value="Asia/Dhaka">Asia/Dhaka (+06:00)</option>
+                  </select>
+                </label>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </form>
+
+              <form
+                className="card form"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setErr(null);
+                  try {
+                    await api("/v1/merchant/settings/client-id", {
+                      method: "PATCH",
+                      json: {
+                        clientIdStart,
+                        clientIdMode,
+                        promiseDaysCap,
+                        ownerPromiseDays,
+                      },
+                    });
+                    setMsg(t(lang, "save") + " ✓");
+                    loadAll();
+                  } catch (ex) {
+                    setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+                  }
+                }}
+              >
+                <h3>{t(lang, "clientIdStartLabel")} & {t(lang, "promiseDaysLabel")}</h3>
+                {isMerchant && (
+                  <>
+                    <label>{t(lang, "clientIdStartLabel")}
+                      <input value={clientIdStart} onChange={(e) => setClientIdStart(e.target.value)} placeholder="100 / ANQ / 890@ / FM00" />
+                    </label>
+                    <label>{t(lang, "clientIdModeLabel")}
+                      <select value={clientIdMode} onChange={(e) => setClientIdMode(e.target.value as "series" | "pppoe")}>
+                        <option value="series">{t(lang, "clientIdSeriesOpt")}</option>
+                        {clientIdPppoeAllowed && <option value="pppoe">{t(lang, "clientIdPppoeOpt")}</option>}
+                      </select>
+                    </label>
+                  </>
+                )}
+                <label>{t(lang, "promiseDaysLabel")}
+                  <input type="number" min={0} max={promiseDaysCap} value={ownerPromiseDays} onChange={(e) => setOwnerPromiseDays(Number(e.target.value))} />
+                </label>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </form>
+            </div>
           )}
 
           {/* 8. Extra Services */}
@@ -496,7 +557,7 @@ function SettingsInner() {
 
 export default function SettingsPage() {
   return (
-    <Suspense fallback={<div style={{ padding: 24 }}>Loading…</div>}>
+    <Suspense fallback={<div style={{ padding: 24 }}>…</div>}>
       <SettingsInner />
     </Suspense>
   );

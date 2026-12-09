@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatNum, formatStatusLabel, toBanglaDigits } from "../../lib/format";
+import { formatDateTime, formatNum, formatStatusLabel, formatTime, toBanglaDigits } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 interface OltSummary {
@@ -342,7 +342,7 @@ export default function OltPage() {
         { method: "POST" },
       );
       if (res.ok) {
-        const timeStr = res.syncedAt ? new Date(res.syncedAt).toLocaleTimeString(lang === "bn" ? "bn-BD" : "en-GB") : "";
+        const timeStr = res.syncedAt ? formatTime(res.syncedAt, lang) : "";
         setMsg(
           `${o.name}: ${t(lang, "syncedAtResult")} ${timeStr} · ${t(lang, "foundLabel")}: ${formatNum(res.found ?? 0, lang)} · ${t(lang, "newOnusLabel")}: ${formatNum(res.newCount ?? 0, lang)} · ${t(lang, "goneOnusLabel")}: ${formatNum(res.goneCount ?? 0, lang)}`,
         );
@@ -463,7 +463,7 @@ export default function OltPage() {
                       )}
                     </td>
                     <td>
-                      {o.lastSyncAt ? new Date(o.lastSyncAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB") : "—"}
+                      {o.lastSyncAt ? formatDateTime(o.lastSyncAt, lang) : "—"}
                       {o.lastSyncStatus === "failed" && (
                         <div style={{ fontSize: 11.5, color: "var(--red)" }}>
                           {t(lang, "syncFailedLabel")}
@@ -507,7 +507,7 @@ export default function OltPage() {
                   return (
                     <li key={a.id}>
                       <strong>{a.oltName ?? "OLT"}</strong> · {label}{a.ponPort ? ` (${a.ponPort})` : ""}{a.onuSerial ? ` [${a.onuSerial}]` : ""} —{" "}
-                      {new Date(a.createdAt).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")}
+                      {formatDateTime(a.createdAt, lang)}
                     </li>
                   );
                 })}
@@ -635,7 +635,7 @@ export default function OltPage() {
                                   const rx = pt.rxPowerDbm ?? -40;
                                   const h = Math.max(8, Math.min(64, Math.round((45 + rx) * 2)));
                                   return (
-                                    <div key={idx} style={{ flex: 1 }} title={`${new Date(pt.recordedAt).toLocaleString()} · Rx: ${rx} dBm`}>
+                                    <div key={idx} style={{ flex: 1 }} title={`${formatDateTime(pt.recordedAt, lang)} · Rx: ${formatNum(rx, lang)} dBm`}>
                                       <div className="bar" style={{ height: `${h}px`, background: rx < -27 ? "var(--red)" : undefined }} />
                                     </div>
                                   );
@@ -661,7 +661,7 @@ export default function OltPage() {
 
       {/* Part 2: Add / Edit OLT Modal */}
       {modalOpen && (
-        <div className="modal-backdrop" onClick={() => setModalOpen(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(560px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
             <h3 style={{ marginBottom: 12 }}>{editingOlt ? t(lang, "editOltTitle") : t(lang, "addOltBtn")}</h3>
             <form className="form" onSubmit={saveOlt}>
@@ -733,7 +733,7 @@ export default function OltPage() {
 
       {/* Manual Link Client Modal */}
       {linkOnu && selectedOlt && (
-        <div className="modal-backdrop" onClick={() => setLinkOnu(null)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 style={{ marginBottom: 10 }}>{t(lang, "linkClientBtn")}: {linkOnu.ponPort} #{formatNum(linkOnu.onuIndex, lang)}</h3>
             <input placeholder={t(lang, "clientSearchPlaceholder")} value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} style={{ width: "100%", marginBottom: 10 }} />

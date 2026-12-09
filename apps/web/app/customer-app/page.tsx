@@ -1,9 +1,9 @@
 "use client";
-import { formatBDT } from "@isp/domain";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
 interface OfferItem {
@@ -47,10 +47,12 @@ export default function CustomerAppPage() {
   // Bulletin Form
   const [bulTitle, setBulTitle] = useState("");
   const [bulBody, setBulBody] = useState("");
+  const [pkgFilter, setPkgFilter] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    api<{ settings: any; offers: OfferItem[]; bulletins: typeof bulletins; packageRequests: PackageChangeReq[] }>("/v1/merchant/customer-app/settings")
+    const qs = pkgFilter ? `?packageId=${pkgFilter}` : "";
+    api<{ settings: any; offers: OfferItem[]; bulletins: typeof bulletins; packageRequests: PackageChangeReq[] }>(`/v1/merchant/customer-app/settings${qs}`)
       .then((r) => {
         setSettings(r.settings);
         setOffers(r.offers ?? []);
@@ -59,7 +61,7 @@ export default function CustomerAppPage() {
       })
       .catch(() => {});
     api<{ items: typeof packages }>("/v1/merchant/packages").then((r) => setPackages(r.items)).catch(() => {});
-  }, []);
+  }, [pkgFilter]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -81,7 +83,7 @@ export default function CustomerAppPage() {
       },
     });
     setOffTitle(""); setOffDesc(""); setOffPrice(""); setOffImage(""); setOffPkgId("");
-    setMsg("Offer published ✓");
+    setMsg(t(lang, "offerPublishedMsg"));
     load();
   };
 
@@ -89,7 +91,7 @@ export default function CustomerAppPage() {
     e.preventDefault();
     await api("/v1/merchant/customer-app/bulletins", { method: "POST", json: { title: bulTitle, body: bulBody } });
     setBulTitle(""); setBulBody("");
-    setMsg("Bulletin published ✓");
+    setMsg(t(lang, "bulletinPublishedMsg"));
     load();
   };
 
@@ -98,7 +100,7 @@ export default function CustomerAppPage() {
       method: "POST",
       json: { decision },
     });
-    setMsg(`Request ${decision} ✓`);
+    setMsg(`${formatStatusLabel(decision, lang)} ✓`);
     load();
   };
 
@@ -106,17 +108,23 @@ export default function CustomerAppPage() {
     <Shell>
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
 
-      {/* Point 30: Package Change Approval Queue (Client requests -> Merchant/Reseller approves) */}
+      {/* Point 30 & Part 6.8: Package Change Approval Queue with Package-wise Filter */}
       <div className="card" style={{ marginBottom: 16 }}>
-        <h3>{t(lang, "packageChangeRequestsTitle")} ({requests.filter((r) => r.status === "pending").length} pending)</h3>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <h3 style={{ margin: 0 }}>{t(lang, "packageChangeRequestsTitle")} ({formatNum(requests.filter((r) => r.status === "pending").length, lang)} {t(lang, "pendingCountSuffix")})</h3>
+          <select value={pkgFilter} onChange={(e) => setPkgFilter(e.target.value)} style={{ minWidth: 200 }}>
+            <option value="">{t(lang, "allPkgOpt")}</option>
+            {packages.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </div>
         <div className="table-wrap" style={{ marginTop: 10 }}>
           <table>
             <thead>
               <tr>
                 <th>{t(lang, "clientNameCol")}</th>
                 <th>PPPoE</th>
-                <th>From Package</th>
-                <th>Requested Package</th>
+                <th>{t(lang, "fromPackageCol")}</th>
+                <th>{t(lang, "requestedPackageCol")}</th>
                 <th>{t(lang, "statusCol")}</th>
                 <th>{t(lang, "actionsCol")}</th>
               </tr>
@@ -132,10 +140,10 @@ export default function CustomerAppPage() {
                   </td>
                   <td>{r.pppoeUsername}</td>
                   <td>{r.fromPackageName}</td>
-                  <td><strong>{r.toPackageName}</strong> ({formatBDT(r.toPackagePricePaisa)})</td>
+                  <td><strong>{r.toPackageName}</strong> ({formatMoney(r.toPackagePricePaisa, lang)})</td>
                   <td>
                     <span className={`pill ${r.status === "approved" ? "green" : r.status === "rejected" ? "red" : "amber"}`}>
-                      {r.status}
+                      {formatStatusLabel(r.status, lang)}
                     </span>
                   </td>
                   <td>
@@ -159,24 +167,24 @@ export default function CustomerAppPage() {
       {/* Point 29: Offer Module + Bulletin */}
       <div className="grid-2" style={{ marginBottom: 16 }}>
         <div className="card">
-          <h3>{t(lang, "offerModuleTitle")} ({offers.length})</h3>
+          <h3>{t(lang, "offerModuleTitle")} ({formatNum(offers.length, lang)})</h3>
           <form className="form" style={{ marginTop: 10, marginBottom: 14 }} onSubmit={addOffer}>
-            <input required placeholder="Offer Title" value={offTitle} onChange={(e) => setOffTitle(e.target.value)} />
-            <input required placeholder="Offer Description" value={offDesc} onChange={(e) => setOffDesc(e.target.value)} />
+            <input required placeholder={t(lang, "offerTitlePlaceholder")} value={offTitle} onChange={(e) => setOffTitle(e.target.value)} />
+            <input required placeholder={t(lang, "offerDescPlaceholder")} value={offDesc} onChange={(e) => setOffDesc(e.target.value)} />
             <div className="wiz-grid">
-              <input type="number" min={0} placeholder="Price (৳)" value={offPrice} onChange={(e) => setOffPrice(e.target.value)} />
+              <input type="number" min={0} placeholder={t(lang, "offerPricePlaceholder")} value={offPrice} onChange={(e) => setOffPrice(e.target.value)} />
               <select value={offPkgId} onChange={(e) => setOffPkgId(e.target.value)}>
-                <option value="">Linked Package (Optional)</option>
-                {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatBDT(p.pricePaisa)})</option>)}
+                <option value="">{t(lang, "linkedPackageOpt")}</option>
+                {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatMoney(p.pricePaisa, lang)})</option>)}
               </select>
             </div>
-            <input placeholder="Image URL (Optional)" value={offImage} onChange={(e) => setOffImage(e.target.value)} />
+            <input placeholder={t(lang, "imageUrlOptPlaceholder")} value={offImage} onChange={(e) => setOffImage(e.target.value)} />
             <button type="submit" className="sc-btn primary">{t(lang, "createBtn")}</button>
           </form>
           {offers.map((o) => (
             <div key={o.id} style={{ padding: "8px 0", borderTop: "1px solid var(--line)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
               <div>
-                <strong>{o.title}</strong> {o.pricePaisa != null ? <span className="pill green">{formatBDT(o.pricePaisa)}</span> : null}
+                <strong>{o.title}</strong> {o.pricePaisa != null ? <span className="pill green">{formatMoney(o.pricePaisa, lang)}</span> : null}
                 <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{o.description}</div>
               </div>
               <button type="button" className="sc-btn danger" onClick={async () => {
@@ -188,10 +196,10 @@ export default function CustomerAppPage() {
         </div>
 
         <div className="card">
-          <h3>{t(lang, "bulletinsTitle")} ({bulletins.length})</h3>
+          <h3>{t(lang, "bulletinsTitle")} ({formatNum(bulletins.length, lang)})</h3>
           <form className="form" style={{ marginTop: 10, marginBottom: 14 }} onSubmit={addBulletin}>
-            <input required placeholder="Bulletin Title" value={bulTitle} onChange={(e) => setBulTitle(e.target.value)} />
-            <input required placeholder="Message" value={bulBody} onChange={(e) => setBulBody(e.target.value)} />
+            <input required placeholder={t(lang, "bulletinTitlePlaceholder")} value={bulTitle} onChange={(e) => setBulTitle(e.target.value)} />
+            <input required placeholder={t(lang, "bulletinMsgPlaceholder")} value={bulBody} onChange={(e) => setBulBody(e.target.value)} />
             <button type="submit" className="sc-btn primary">{t(lang, "createBtn")}</button>
           </form>
           {bulletins.map((b) => (
@@ -202,21 +210,29 @@ export default function CustomerAppPage() {
         </div>
       </div>
 
+      {/* Part 9: Complete 15 Customer App Permission Switches (OFF = hidden from client portal completely) */}
       <div className="card">
         <h3>{t(lang, "portalSwitchesTitle")}</h3>
         {settings && (
-          <div style={{ display: "grid", gap: 8, marginTop: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 10, marginTop: 12 }}>
             {[
-              ["allowOnlinePayment", "allow_online_payment", t(lang, "onlinePaymentSwitch")],
-              ["allowTickets", "allow_tickets", t(lang, "ticketsSwitch")],
+              ["allowPasswordChange", "allow_password_change", t(lang, "passwordChangeSwitch")],
               ["allowPackageChange", "allow_package_change", t(lang, "pkgChangeSwitch")],
-              ["allowInvoices", "allow_invoices", t(lang, "invoicesSwitch")],
-              ["allowBandwidth", "allow_bandwidth", t(lang, "bandwidthSwitch")],
               ["allowOffers", "allow_offers", t(lang, "offersSwitch")],
+              ["allowTickets", "allow_tickets", t(lang, "ticketsSwitch")],
+              ["allowOnlinePayment", "allow_online_payment", t(lang, "onlinePaymentSwitch")],
+              ["allowInvoices", "allow_invoices", t(lang, "invoicesSwitch")],
+              ["allowPaymentHistory", "allow_payment_history", t(lang, "paymentHistorySwitch")],
+              ["allowAdvancePayment", "allow_advance_payment", t(lang, "advancePaymentSwitch")],
+              ["allowPackagePriceList", "allow_package_price_list", t(lang, "packagePriceListSwitch")],
+              ["allowProfileEdit", "allow_profile_edit", t(lang, "profileEditSwitch")],
+              ["allowSupportPhone", "allow_support_phone", t(lang, "supportPhoneSwitch")],
+              ["allowQuickPay", "allow_quick_pay", t(lang, "quickPaySwitch")],
+              ["allowBandwidth", "allow_bandwidth", t(lang, "bandwidthSwitch")],
               ["allowBulletin", "allow_bulletin", t(lang, "bulletinSwitch")],
               ["allowMovieServer", "allow_movie_server", t(lang, "movieServerSwitch")],
             ].map(([camel, snake, label]) => (
-              <label key={camel} style={{ display: "flex", gap: 10, alignItems: "center" }}>
+              <label key={camel} style={{ display: "flex", gap: 10, alignItems: "center", padding: "6px 10px", border: "1px solid var(--line)", borderRadius: 8 }}>
                 <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={Boolean(settings[snake!])} onChange={(e) => toggle(camel!, e.target.checked)} />
                 <span>{label}</span>
               </label>

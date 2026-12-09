@@ -2,6 +2,12 @@ import { addDays, billDateInMonth, clampBillDay, daysInMonth, fmt, parseDate, ty
 
 export type DueMode = 1 | 2;
 export type BillingSystem = "fixed_date" | "date_to_date";
+export const MAX_PROMISE_DAYS = 5;
+
+export function clampPromiseDays(days: number): number {
+  if (!Number.isFinite(days)) return 0;
+  return Math.max(0, Math.min(MAX_PROMISE_DAYS, Math.trunc(days)));
+}
 
 /**
  * Pro-rata first bill for a client joining mid-month.
@@ -36,9 +42,12 @@ export function computeProRataFirstBill(
 }
 
 /**
- * Fixed-Date renewal rule (Module 8.1):
- * - Late payment (paymentDate >= currentExpiresOn): does NOT move billDay; next disconnect is billDay of next month.
- * - Early payment (paymentDate < currentExpiresOn): adds remaining days + 1 calendar month (real month length).
+ * Fixed-Date renewal rule (Module 8.1 & 2026-12-09 Part 4):
+ * - Cycle Date is the anchor day (e.g. 5th).
+ * - On recharge, new Expire Date is the NEXT cycle date strictly after `currentExpiresOn`
+ *   (or after `paymentDate` if `currentExpiresOn` is absent / further in the past than 1 cycle),
+ *   no matter which day in the current cycle the client pays.
+ * - Example: cycle 5, current expire 30-12-2026 -> next expire is 05-01-2027.
  */
 export function computeFixedDateRenewal(
   billDay: number,
@@ -47,28 +56,53 @@ export function computeFixedDateRenewal(
   monthsToExtend = 1,
 ): DateStr {
   if (monthsToExtend <= 0) return currentExpiresOn ?? paymentDate;
-  const isEarly = currentExpiresOn !== null && paymentDate < currentExpiresOn;
-  let anchor = isEarly ? currentExpiresOn : paymentDate;
 
-  for (let i = 0; i < monthsToExtend; i++) {
-    const { y, m, d } = parseDate(anchor);
+  function nextCycleAfter(ref: DateStr): DateStr {
+    const { y, m } = parseDate(ref);
+    const sameMonthCandidate = billDateInMonth(billDay, y, m);
+    if (sameMonthCandidate > ref) {
+      return sameMonthCandidate;
+    }
     const ny = m === 12 ? y + 1 : y;
     const nm = m === 12 ? 1 : m + 1;
-    if (isEarly) {
-      // Remaining days preserved + 1 calendar month (real length of the anchor month)
-      const len = daysInMonth(y, m);
-      anchor = addDays(anchor, len);
-    } else {
-      // Late or on-time: next disconnect is the fixed billDay of next month (or this month if before billDay)
-      const thisClamped = clampBillDay(billDay, y, m);
-      if (i === 0 && d < thisClamped) {
-        anchor = billDateInMonth(billDay, y, m);
-      } else {
-        anchor = billDateInMonth(billDay, ny, nm);
-      }
-    }
+    return billDateInMonth(billDay, ny, nm);
   }
-  return anchor;
+
+  let anchor: DateStr;
+  if (currentExpiresOn) {
+    const fromCurrent = nextCycleAfter(currentExpiresOn);
+    anchor = fromCurrent >= paymentDate ? currentExpiresOn : paymentDate;
+  } else {
+    anchor = paymentDate;
+  }
+
+  // Jump to first cycle date strictly after anchor
+  let result = nextCycleAfter(anchor);
+  // Advance remaining months
+  for (let i = 1; i < monthsToExtend; i++) {
+    const { y, m } = parseDate(result);
+    const ny = m === 12 ? y + 1 : y;
+    const nm = m === 12 ? 1 : m + 1;
+    result = billDateInMonth(billDay, ny, nm);
+  }
+  return result;
+}
+
+/**
+ * Date-to-Date renewal rule: adds whole calendar months preserving anchor day.
+ */
+export function computeDateToDateRenewal(
+  paymentDate: DateStr,
+  currentExpiresOn: DateStr | null,
+  monthsToExtend = 1,
+): DateStr {
+  if (monthsToExtend <= 0) return currentExpiresOn ?? paymentDate;
+  const base = currentExpiresOn && currentExpiresOn > paymentDate ? currentExpiresOn : paymentDate;
+  const { y, m, d } = parseDate(base);
+  const totalMonths = y * 12 + (m - 1) + monthsToExtend;
+  const ny = Math.floor(totalMonths / 12);
+  const nm = (totalMonths % 12) + 1;
+  return billDateInMonth(d, ny, nm);
 }
 
 /**

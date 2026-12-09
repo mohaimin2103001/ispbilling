@@ -69,7 +69,7 @@ describe("full merchant workflow over HTTP", () => {
     const created = await call("POST", "/v1/merchant/clients", { token: s.token, body: {
       name: "Rahim Uddin", phone: "01711111111", pppoeUsername: "rahim01", pppoePassword: "S3cretPass!", packageId: pkg.json.id, billDay: 10 } });
     expect(created.status).toBe(201);
-    expect(created.json.code).toBe("C-00001");
+    expect(created.json.code).toBe("1001");
     const clientId = created.json.id as string;
 
     const dup = await call("POST", "/v1/merchant/clients", { token: s.token, body: {
@@ -284,8 +284,8 @@ describe("tickets over HTTP", () => {
 
     expect((await call("POST", "/v1/merchant/tickets/topics", { token: s.token, body: { name: "No SLA" } })).status).toBe(400);
     const topics = await call("GET", "/v1/merchant/tickets/topics", { token: s.token });
-    expect(topics.json.items.map((t: Json) => t.name)).toContain("Fiber Down");
-    const fiber = topics.json.items.find((t: Json) => t.name === "Fiber Down");
+    expect(topics.json.items.map((t: Json) => t.name)).toContain("Fiber");
+    const fiber = topics.json.items.find((t: Json) => t.name === "Fiber");
     expect(fiber.slaHours).toBe(4);
 
     const t = await call("POST", "/v1/merchant/tickets", { token: s.token, body: { clientId: c.json.id, topicId: fiber.id, subject: "Link is down", body: "since morning" } });

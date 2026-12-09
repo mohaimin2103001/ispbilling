@@ -425,28 +425,35 @@ billing.post(
   requirePermission("billing.collect"),
   zValidator("json", z.object({
     clientId: z.string().uuid(),
-    days: z.number().int().min(1).max(10),
+    days: z.number().int().min(0).max(5),
   })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
     const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const hardMax = 3;
-      if (isResellerRole(user.role)) {
-        const [u] = await tx<{ max_extend_days: number }[]>`SELECT max_extend_days FROM users WHERE id = ${user.userId}`;
-        const maxDays = Math.min(hardMax, u?.max_extend_days ?? 3);
-        if (b.days > maxDays) throw new HTTPException(403, { message: `extend days exceeds limit (${maxDays})` });
-      } else if (b.days > hardMax) {
-        throw new HTTPException(403, { message: `extend days exceeds limit (${hardMax})` });
-      }
-      const [cl] = await tx<{ status: string; is_blocked: boolean }[]>`
-        SELECT status, is_blocked FROM clients WHERE id = ${b.clientId} AND deleted_at IS NULL FOR UPDATE`;
+      const [cl] = await tx<{ status: string; is_blocked: boolean; reseller_id: string | null; sub_reseller_id: string | null }[]>`
+        SELECT status, is_blocked, reseller_id, sub_reseller_id FROM clients WHERE id = ${b.clientId} AND deleted_at IS NULL FOR UPDATE`;
       if (!cl) throw new HTTPException(404, { message: "client not found" });
       if (cl.is_blocked) throw new HTTPException(409, { message: "cannot extend a blocked client" });
-      const reactivate = cl.status === "expired";
+
+      let maxAllowed = 5;
+      if (user.role === "reseller" || user.role === "sub_reseller" || user.role === "retailer") {
+        const [u] = await tx<{ promise_days: number; max_extend_days: number }[]>`
+          SELECT COALESCE(promise_days, 0) AS promise_days, max_extend_days FROM users WHERE id = ${user.userId}`;
+        maxAllowed = Math.min(5, u?.promise_days ?? u?.max_extend_days ?? 0);
+      } else {
+        const [t] = await tx<{ merchant_promise_days: number; promise_days_cap: number }[]>`
+          SELECT COALESCE(merchant_promise_days, 5) AS merchant_promise_days, COALESCE(promise_days_cap, 5) AS promise_days_cap
+          FROM tenants WHERE id = ${user.tenantId}`;
+        maxAllowed = Math.min(5, t?.promise_days_cap ?? 5, t?.merchant_promise_days || 5);
+      }
+      if (b.days > maxAllowed) {
+        throw new HTTPException(403, { message: `extend days exceeds permitted Promise Days (${maxAllowed})` });
+      }
+      const reactivate = cl.status === "expired" && b.days > 0;
       const [upd] = await tx`
         UPDATE clients
-        SET expires_on = GREATEST(COALESCE(expires_on, (now() AT TIME ZONE 'Asia/Dhaka')::date), (now() AT TIME ZONE 'Asia/Dhaka')::date) + ${b.days},
+        SET expires_on = GREATEST(COALESCE(expires_on, (now() AT TIME ZONE 'Asia/Dhaka')::date), (now() AT TIME ZONE 'Asia/Dhaka')::date) + ${b.days}::int,
             status = ${reactivate ? "active" : cl.status},
             version = version + 1
         WHERE id = ${b.clientId}
@@ -582,20 +589,45 @@ billing.post(
   },
 );
 
+billing.patch(
+  "/coupons/:id",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    active: z.boolean().optional(),
+    discountTaka: z.number().nonnegative().max(100_000).optional(),
+    minBillTaka: z.number().nonnegative().optional(),
+    expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, (tx) => tx`
+      UPDATE coupons
+      SET active = COALESCE(${b.active ?? null}, active),
+          discount_paisa = COALESCE(${b.discountTaka !== undefined ? takaToPaisa(b.discountTaka) : null}, discount_paisa),
+          min_bill_paisa = COALESCE(${b.minBillTaka !== undefined ? takaToPaisa(b.minBillTaka) : null}, min_bill_paisa),
+          expires_at = CASE WHEN ${b.expiresAt !== undefined} THEN ${b.expiresAt ?? null}::date ELSE expires_at END
+      WHERE id = ${c.req.param("id")}`);
+    return c.json({ ok: true });
+  },
+);
+
+billing.delete("/coupons/:id", requirePermission("settings.manage"), async (c) => {
+  await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`DELETE FROM coupons WHERE id = ${c.req.param("id")}`);
+  return c.json({ ok: true });
+});
+
 billing.post(
   "/coupons/validate",
   requirePermission("billing.collect"),
   zValidator("json", z.object({
     code: z.string().trim().min(1).max(32),
-    method: z.enum(["cash", "bkash_personal", "nagad_personal", "gateway", "pay_system"]),
+    method: z.enum(["cash", "bkash_personal", "nagad_personal", "gateway", "pay_system"]).default("cash"),
     billTaka: z.number().nonnegative(),
   })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
-    if (b.method !== "bkash_personal" && b.method !== "nagad_personal") {
-      throw new HTTPException(400, { message: "Coupon is only valid for bKash or Nagad payments" });
-    }
     const [cpn] = await tenantTx(c.get("deps").sql, user, (tx) => tx<{ code: string; discount_paisa: string; min_bill_paisa: string }[]>`
       SELECT code::text AS code, discount_paisa, min_bill_paisa FROM coupons
       WHERE code = ${b.code} AND active = true
@@ -607,6 +639,90 @@ billing.post(
     return c.json({ valid: true, code: cpn.code, discountPaisa, payablePaisa: Math.max(0, billPaisa - discountPaisa) });
   },
 );
+
+/** Part 6.4: Client Report Filter in Billing & Collection */
+billing.get("/client-reports", requirePermission("billing.view"), async (c) => {
+  const user = c.get("user");
+  const q = c.req.query();
+  const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const items = await tx<{
+      id: string;
+      receivedAt: string;
+      clientId: string;
+      clientCode: string;
+      clientName: string;
+      pppoeUsername: string;
+      billingSystem: string;
+      clientType: string;
+      method: string;
+      channel: string;
+      amountPaisa: string;
+      discountPaisa: string;
+      billPaisa: string;
+      duePaisa: string;
+      receivedByName: string | null;
+      popName: string | null;
+      zoneName: string | null;
+      areaName: string | null;
+      boxName: string | null;
+    }[]>`
+      SELECT py.id, py.received_at::text AS "receivedAt", py.client_id AS "clientId",
+             c.code AS "clientCode", c.name AS "clientName", c.pppoe_username::text AS "pppoeUsername",
+             COALESCE(c.billing_system, 'fixed_date') AS "billingSystem",
+             c.client_type AS "clientType",
+             py.method, py.channel, py.amount_paisa AS "amountPaisa",
+             py.discount_paisa AS "discountPaisa",
+             GREATEST(0, pk.price_paisa - c.discount_paisa) AS "billPaisa",
+             c.due_paisa AS "duePaisa",
+             COALESCE(py.received_by_name, u.name, 'System') AS "receivedByName",
+             pop.name AS "popName", z.name AS "zoneName", a.name AS "areaName", sb.name AS "boxName"
+      FROM payments py
+      JOIN clients c ON c.id = py.client_id
+      JOIN packages pk ON pk.id = c.package_id
+      LEFT JOIN pops pop ON pop.id = c.pop_id
+      LEFT JOIN zones z ON z.id = c.zone_id
+      LEFT JOIN areas a ON a.id = c.area_id
+      LEFT JOIN splitter_boxes sb ON sb.id = c.splitter_box_id
+      LEFT JOIN users u ON u.id = py.collector_id
+      WHERE py.tenant_id = ${user.tenantId}
+        AND COALESCE(py.is_reversed, false) = false
+        AND (${q.billFrom || null}::date IS NULL OR (py.received_at AT TIME ZONE 'Asia/Dhaka')::date >= ${q.billFrom || null}::date)
+        AND (${q.billTo || null}::date IS NULL OR (py.received_at AT TIME ZONE 'Asia/Dhaka')::date <= ${q.billTo || null}::date)
+        AND (${q.billingType || null}::text IS NULL OR c.billing_system = ${q.billingType || null})
+        AND (${q.billType || null}::text IS NULL
+             OR (${q.billType || null} = 'paid' AND c.due_paisa = 0)
+             OR (${q.billType || null} = 'due' AND c.due_paisa > 0))
+        AND (${q.method || null}::text IS NULL OR py.method = ${q.method || null})
+        AND (${q.discount || null}::text IS NULL
+             OR (${q.discount || null} = 'yes' AND py.discount_paisa > 0)
+             OR (${q.discount || null} = 'no' AND py.discount_paisa = 0))
+        AND (${q.minAmount ? takaToPaisa(Number(q.minAmount)) : null}::bigint IS NULL OR py.amount_paisa >= ${q.minAmount ? takaToPaisa(Number(q.minAmount)) : 0})
+        AND (${q.maxAmount ? takaToPaisa(Number(q.maxAmount)) : null}::bigint IS NULL OR py.amount_paisa <= ${q.maxAmount ? takaToPaisa(Number(q.maxAmount)) : 0})
+        AND (${q.popId || null}::uuid IS NULL OR c.pop_id = ${q.popId || null}::uuid)
+        AND (${q.zoneId || null}::uuid IS NULL OR c.zone_id = ${q.zoneId || null}::uuid)
+        AND (${q.areaId || null}::uuid IS NULL OR c.area_id = ${q.areaId || null}::uuid)
+        AND (${q.boxId || null}::uuid IS NULL OR c.splitter_box_id = ${q.boxId || null}::uuid)
+        AND (${q.collectedBy || null}::uuid IS NULL OR py.collector_id = ${q.collectedBy || null}::uuid)
+        AND (${q.clientType || null}::text IS NULL OR c.client_type = ${q.clientType || null})
+      ORDER BY py.received_at DESC
+      LIMIT 300`;
+    const totalAmountPaisa = items.reduce((s, r) => s + Number(r.amountPaisa), 0);
+    const totalDiscountPaisa = items.reduce((s, r) => s + Number(r.discountPaisa), 0);
+    return {
+      count: items.length,
+      totalAmountPaisa,
+      totalDiscountPaisa,
+      items: items.map((r) => ({
+        ...r,
+        amountPaisa: Number(r.amountPaisa),
+        discountPaisa: Number(r.discountPaisa),
+        billPaisa: Number(r.billPaisa),
+        duePaisa: Number(r.duePaisa),
+      })),
+    };
+  });
+  return c.json(res);
+});
 
 billing.post(
   "/recharge",

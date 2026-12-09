@@ -5,7 +5,7 @@ import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatNum, formatStatusLabel } from "../../lib/format";
+import { formatDateTime as fmtDt, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 interface LiveSummary {
@@ -69,20 +69,6 @@ interface HistoryRow {
   durationSeconds: number;
   terminateCause: string | null;
   archived: boolean;
-}
-
-function fmtDt(iso: string | null | undefined, lang: Lang): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "—";
-  return d.toLocaleString(lang === "bn" ? "bn-BD" : "en-GB", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
 }
 
 function fmtDur(sec: number, lang: Lang): string {

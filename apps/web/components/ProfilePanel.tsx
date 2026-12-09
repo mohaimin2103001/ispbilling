@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
-import { formatNum } from "../lib/format";
+import { formatDateTime, formatNum } from "../lib/format";
 import { t } from "../lib/i18n";
 import { useAppShell } from "./Shell";
 
@@ -247,7 +247,7 @@ export function ProfilePanel() {
               </div>
               {otpSent && (
                 <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                  <input placeholder="OTP" value={otpCode} onChange={(e) => setOtpCode(e.target.value)} />
+                  <input placeholder={t(lang, "otpInputPlaceholder")} value={otpCode} onChange={(e) => setOtpCode(e.target.value)} />
                   <button type="button" className="sc-btn primary" onClick={verifyOtp}>{t(lang, "save")}</button>
                 </div>
               )}
@@ -314,7 +314,7 @@ export function ProfilePanel() {
               <h3>{t(lang, "loginHistoryTitle")}</h3>
               {history.slice(0, 10).map((h) => (
                 <div key={h.id} style={{ fontSize: 12.5, color: "var(--muted)", borderTop: "1px solid var(--line)", padding: "6px 0" }}>
-                  {new Date(h.at).toLocaleString(lang === "bn" ? "bn-BD" : "en-GB")} · {h.ip} · {h.ok ? t(lang, "okBadge") : t(lang, "failedLabel")}
+                  {formatDateTime(h.at, lang)} · {h.ip} · {h.ok ? t(lang, "okBadge") : t(lang, "failedLabel")}
                 </div>
               ))}
             </div>

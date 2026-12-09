@@ -184,7 +184,10 @@ describe("tickets", () => {
     expect(await run(at(5))).toMatchObject({ escalated: 1 });
     expect(await run(at(6))).toMatchObject({ escalated: 0 });
 
-    await tenantTx(db.sql, ctx(t.tenantId), (tx) => setTicketStatus(tx, t.tenantId, null, tk.id, "resolved"));
+    await expect(
+      tenantTx(db.sql, ctx(t.tenantId), (tx) => setTicketStatus(tx, t.tenantId, null, tk.id, "resolved")),
+    ).rejects.toThrow(/Resolution note/);
+    await tenantTx(db.sql, ctx(t.tenantId), (tx) => setTicketStatus(tx, t.tenantId, null, tk.id, "resolved", "Fixed fiber drop"));
     expect((await run(at(24))).autoClosed).toBe(0);
     expect((await run(at(24 * 3 + 1))).autoClosed).toBe(1);
   });
@@ -219,7 +222,7 @@ describe("bootstrap", () => {
     expect(await verifyPassword("a-long-passphrase", u!.password_hash)).toBe(true);
     expect(await verifyPassword("wrong-passphrase!", u!.password_hash)).toBe(false);
     const topics = await db.admin`SELECT COUNT(*)::int n FROM ticket_topics WHERE tenant_id = ${r.tenantId}`;
-    expect(topics[0]!.n).toBe(4);
+    expect(topics[0]!.n).toBe(5);
     await expect(createTenantWithOwner(db.admin, { slug: "boot-b", name: "x", ownerEmail: "x@y.z", ownerName: "x", ownerPassword: "short" })).rejects.toThrow(/10 characters/);
   });
 

@@ -1,10 +1,14 @@
 import { encrypt } from "@isp/crypto";
 import {
   appendActivity,
+  blacklistRouterUsers,
   bulkPushClientsLive,
   classifyRouterErrorReason,
   createProfileOnRouterLive,
   fetchRouterProfilesLive,
+  fetchRouterSyncPreviewLive,
+  importSelectedRouterUsersLive,
+  listRouterBlacklist,
   normalizeRouterEndpoint,
   pushClientSecretLive,
   removeClientSecretLive,
@@ -15,6 +19,7 @@ import {
   testEditedRouterConnection,
   testLiveRouterConnection,
   testUnsavedRouterConnection,
+  unblacklistRouterUser,
 } from "@isp/db";
 import { takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
@@ -302,16 +307,177 @@ mikrotik.post("/clients/:id/remove-secret", requirePermission("mikrotik.sync"), 
   return c.json(res);
 });
 
-/* ───────── Milestone 2: Bulk Push, One-Click Profile, Map, Auto-Heal Toggle ───────── */
+/* ───────── Part 15: Select Clients & Blacklist + Part 7: Unknown Client Push ───────── */
 
-mikrotik.post("/routers/:id/bulk-push", requirePermission("mikrotik.sync"), async (c) => {
+mikrotik.get("/routers/:id/sync-preview", requirePermission("mikrotik.sync"), async (c) => {
   const user = c.get("user");
   const routerId = c.req.param("id");
   const res = await tenantTx(c.get("deps").sql, user, (tx) =>
-    bulkPushClientsLive(tx, user.tenantId, routerId, user.userId, c.get("deps").kek),
+    fetchRouterSyncPreviewLive(tx, user.tenantId, routerId, c.get("deps").kek),
   ).catch(mapRouterOsHttpError);
   return c.json(res);
 });
+
+mikrotik.post(
+  "/routers/:id/select-clients-import",
+  requirePermission("mikrotik.sync"),
+  zValidator("json", z.object({
+    usernames: z.array(z.string().trim().min(1)).min(1).max(2000),
+    expiresOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const routerId = c.req.param("id");
+    const b = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
+      importSelectedRouterUsersLive(tx, user.tenantId, routerId, user.userId, c.get("deps").kek, b),
+    ).catch((e: Error) => {
+      if (e.message === "sync_packages_first") throw new HTTPException(400, { message: "Sync packages first." });
+      mapRouterOsHttpError(e);
+    });
+    return c.json(res, 201);
+  },
+);
+
+mikrotik.get("/routers/:id/blacklist", requirePermission("mikrotik.view"), async (c) => {
+  const user = c.get("user");
+  const routerId = c.req.param("id");
+  const items = await tenantTx(c.get("deps").sql, user, (tx) =>
+    listRouterBlacklist(tx, user.tenantId, routerId),
+  );
+  return c.json({ items });
+});
+
+mikrotik.post(
+  "/routers/:id/blacklist",
+  requirePermission("mikrotik.sync"),
+  zValidator("json", z.object({ usernames: z.array(z.string().trim().min(1)).min(1).max(2000), reason: z.string().max(200).optional() })),
+  async (c) => {
+    const user = c.get("user");
+    const routerId = c.req.param("id");
+    const b = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
+      blacklistRouterUsers(tx, user.tenantId, routerId, user.userId, b.usernames, b.reason),
+    );
+    return c.json(res, 201);
+  },
+);
+
+mikrotik.delete("/routers/:id/blacklist/:username", requirePermission("mikrotik.sync"), async (c) => {
+  const user = c.get("user");
+  const res = await tenantTx(c.get("deps").sql, user, (tx) =>
+    unblacklistRouterUser(tx, user.tenantId, c.req.param("id"), decodeURIComponent(c.req.param("username"))),
+  );
+  return c.json(res);
+});
+
+mikrotik.get("/unknown-clients", requirePermission("mikrotik.view"), async (c) => {
+  const user = c.get("user");
+  const q = c.req.query("q") || null;
+  const packageId = c.req.query("packageId") || null;
+  const popId = c.req.query("popId") || null;
+  const zoneId = c.req.query("zoneId") || null;
+  const areaId = c.req.query("areaId") || null;
+  const ownerId = c.req.query("ownerId") || null;
+
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const baseWhere = await tx<{
+      id: string;
+      code: string;
+      name: string;
+      phone: string;
+      pppoeUsername: string;
+      packageId: string;
+      packageName: string;
+      mikrotikProfile: string;
+      popId: string | null;
+      popName: string | null;
+      zoneId: string | null;
+      zoneName: string | null;
+      areaId: string | null;
+      areaName: string | null;
+      resellerId: string | null;
+      subResellerId: string | null;
+      ownerId: string | null;
+      ownerName: string;
+      isMacUser: boolean;
+      status: string;
+    }[]>`
+      SELECT c.id, c.code, c.name, c.phone, c.pppoe_username::text AS "pppoeUsername",
+             c.package_id AS "packageId", pk.name AS "packageName", pk.mikrotik_profile AS "mikrotikProfile",
+             c.pop_id AS "popId", pop.name AS "popName",
+             c.zone_id AS "zoneId", z.name AS "zoneName",
+             c.area_id AS "areaId", a.name AS "areaName",
+             c.reseller_id AS "resellerId", c.sub_reseller_id AS "subResellerId",
+             COALESCE(c.sub_reseller_id, c.reseller_id) AS "ownerId",
+             COALESCE(sr.name, rs.name, 'Merchant') AS "ownerName",
+             COALESCE(c.is_mac_user, false) AS "isMacUser",
+             c.status
+      FROM clients c
+      JOIN packages pk ON pk.id = c.package_id
+      LEFT JOIN pops pop ON pop.id = c.pop_id
+      LEFT JOIN zones z ON z.id = c.zone_id
+      LEFT JOIN areas a ON a.id = c.area_id
+      LEFT JOIN users rs ON rs.id = c.reseller_id
+      LEFT JOIN users sr ON sr.id = c.sub_reseller_id
+      WHERE c.tenant_id = ${user.tenantId}
+        AND c.deleted_at IS NULL
+        AND c.router_id IS NULL
+        AND NOT COALESCE(c.is_mac_user, false)
+      ORDER BY c.created_at DESC`;
+
+    const packagesPresentMap = new Map<string, { id: string; name: string; count: number }>();
+    const ownersPresentMap = new Map<string, string>();
+    for (const r of baseWhere) {
+      const pEntry = packagesPresentMap.get(r.packageId) ?? { id: r.packageId, name: r.packageName, count: 0 };
+      pEntry.count++;
+      packagesPresentMap.set(r.packageId, pEntry);
+      if (r.ownerId) ownersPresentMap.set(r.ownerId, r.ownerName);
+    }
+
+    const filtered = baseWhere.filter((r) => {
+      if (packageId && r.packageId !== packageId) return false;
+      if (popId && r.popId !== popId) return false;
+      if (zoneId && r.zoneId !== zoneId) return false;
+      if (areaId && r.areaId !== areaId) return false;
+      if (ownerId && (ownerId === "merchant" ? r.ownerId !== null : r.ownerId !== ownerId)) return false;
+      if (q) {
+        const needle = q.toLowerCase();
+        if (
+          !r.code.toLowerCase().includes(needle) &&
+          !r.pppoeUsername.toLowerCase().includes(needle) &&
+          !r.name.toLowerCase().includes(needle)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    return {
+      totalUnknown: baseWhere.length,
+      items: filtered,
+      packages: [...packagesPresentMap.values()],
+      owners: [...ownersPresentMap.entries()].map(([id, name]) => ({ id, name })),
+    };
+  });
+  return c.json(out);
+});
+
+mikrotik.post(
+  "/routers/:id/bulk-push",
+  requirePermission("mikrotik.sync"),
+  zValidator("json", z.object({ clientIds: z.array(z.string().uuid()).optional() }).optional()),
+  async (c) => {
+    const user = c.get("user");
+    const routerId = c.req.param("id");
+    const body = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
+      bulkPushClientsLive(tx, user.tenantId, routerId, user.userId, c.get("deps").kek, body?.clientIds),
+    ).catch(mapRouterOsHttpError);
+    return c.json(res);
+  },
+);
 
 mikrotik.post(
   "/routers/:id/create-profile",

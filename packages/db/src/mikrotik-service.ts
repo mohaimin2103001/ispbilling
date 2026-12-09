@@ -5,6 +5,7 @@ import {
   raiseOrUpdateNetworkAlert,
   resolveRouterConnectivityAlert,
 } from "./alerts.js";
+import { allocateClientCode, resolveOwnerPromiseDays } from "./client-code.js";
 import { resolveSessionSnapshot } from "./ip-logs.js";
 import { appendActivity } from "./ledger.js";
 import { closeOpenSession, type OpenSessionRow } from "./online-sessions.js";
@@ -295,10 +296,7 @@ export async function syncRouterUsersLive(
           continue;
         }
 
-        const [cnt] = await tx<{ value: string }[]>`
-          INSERT INTO counters (tenant_id, name, value) VALUES (${tenantId}, 'client_code', 1)
-          ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
-        const code = `C-${String(Number(cnt!.value)).padStart(5, "0")}`;
+        const code = await allocateClientCode(tx, tenantId, { pppoeUsername: uname });
         const disabled = s["disabled"] === "true" || s["disabled"] === "yes";
 
         const isOnlineNow = activeNames.has(uname.toLowerCase());
@@ -309,8 +307,8 @@ export async function syncRouterUsersLive(
           )
           VALUES (
             ${tenantId}, ${router.branch_id}, ${router.pop_id}, ${routerId}, ${code},
-            ${s["comment"] || uname}, '+8801700000000', ${uname}, ${pkgId}, 1,
-            ${disabled ? "expired" : "active"}, ${isOnlineNow}, 'pending', true
+            ${s["comment"] || uname}, '', ${uname}, ${pkgId}, 1,
+            ${disabled ? "expired" : "active"}, ${isOnlineNow}, 'approved', false
           )
           ON CONFLICT (tenant_id, pppoe_username) DO NOTHING
           RETURNING id`;
@@ -631,7 +629,8 @@ export async function removeClientSecretLive(tx: Tx, tenantId: string, clientId:
 }
 
 /**
- * Bulk Push (Case B: software first, router later) with Profile Rule enforcement.
+ * Bulk Push (Part 7: Unknown Client Push + existing router push) with strict Profile Rule:
+ * NEVER creates a profile on the router. Missing profile marks that client's push as Failed with reason.
  */
 export async function bulkPushClientsLive(
   tx: Tx,
@@ -639,7 +638,12 @@ export async function bulkPushClientsLive(
   routerId: string,
   actorId: string | null,
   kek: Buffer,
+  clientIds?: string[],
 ) {
+  const [router] = await tx<{ id: string; name: string }[]>`
+    SELECT id, name FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  if (!router) throw new Error("router not found");
+
   const conn = await getRouterOpts(tx, tenantId, routerId, kek);
   const dek = await unwrapDekFromMaster(tx, tenantId, kek);
 
@@ -660,7 +664,12 @@ export async function bulkPushClientsLive(
     FROM clients c
     JOIN packages p ON p.id = c.package_id
     LEFT JOIN client_secrets cs ON cs.client_id = c.id
-    WHERE c.tenant_id = ${tenantId} AND c.deleted_at IS NULL AND (c.router_id IS NULL OR c.router_id = ${routerId})`;
+    WHERE c.tenant_id = ${tenantId}
+      AND c.deleted_at IS NULL
+      AND (
+        (${clientIds && clientIds.length > 0 ? clientIds : null}::uuid[] IS NOT NULL AND c.id = ANY(${clientIds ?? []}::uuid[]))
+        OR (${clientIds && clientIds.length > 0 ? clientIds : null}::uuid[] IS NULL AND (c.router_id IS NULL OR c.router_id = ${routerId}))
+      )`;
 
   let created = 0;
   let updated = 0;
@@ -668,7 +677,8 @@ export async function bulkPushClientsLive(
   let failed = 0;
   const blockedPackages = new Set<string>();
   const skippedRows: { pppoeUsername: string; profile: string; reason: string }[] = [];
-  const failedRows: { pppoeUsername: string; reason: string }[] = [];
+  const failedRows: { clientId: string; pppoeUsername: string; profile: string; status: "pushed" | "failed"; reason: string }[] = [];
+  const pushedRows: { clientId: string; pppoeUsername: string; profile: string; status: "pushed" }[] = [];
   const errors: { pppoeUsername: string; reasonKey: string }[] = [];
 
   await withRouterOs(conn, async (api) => {
@@ -680,14 +690,17 @@ export async function bulkPushClientsLive(
     for (const c of clients) {
       if (!profileSet.has(c.mikrotik_profile)) {
         skipped++;
+        failed++;
         blockedPackages.add(c.mikrotik_profile);
-        skippedRows.push({ pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, reason: "profile_missing_on_router" });
+        const reason = `Profile "${c.mikrotik_profile}" not found on ${router.name}`;
+        skippedRows.push({ pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, reason });
+        failedRows.push({ clientId: c.id, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, status: "failed", reason });
         errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "profile_missing_on_router" });
         continue;
       }
       if (!c.pppoe_password_enc) {
         failed++;
-        failedRows.push({ pppoeUsername: c.pppoe_username, reason: "missing_password" });
+        failedRows.push({ clientId: c.id, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, status: "failed", reason: "Missing PPPoE password" });
         errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "missing_password" });
         continue;
       }
@@ -719,18 +732,19 @@ export async function bulkPushClientsLive(
           await api.command(cmd);
           created++;
         }
-        await tx`UPDATE clients SET router_id = ${routerId} WHERE id = ${c.id} AND router_id IS NULL`;
+        await tx`UPDATE clients SET router_id = ${routerId} WHERE id = ${c.id}`;
+        pushedRows.push({ clientId: c.id, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, status: "pushed" });
       } catch (rowErr) {
         const msg = rowErr instanceof Error ? rowErr.message : String(rowErr);
         failed++;
-        failedRows.push({ pppoeUsername: c.pppoe_username, reason: msg });
+        failedRows.push({ clientId: c.id, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, status: "failed", reason: msg });
         errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "router_push_failed" });
       }
     }
   });
 
   const pushed = created + updated;
-  const blocked = skipped + failed;
+  const blocked = failed;
   await appendActivity(tx, tenantId, {
     actorId,
     action: "router.bulk_push",
@@ -739,7 +753,205 @@ export async function bulkPushClientsLive(
     diff: { created, updated, pushed, skipped, failed, blockedPackages: [...blockedPackages] },
   });
 
-  return { created, updated, pushed, skipped, failed, blocked, blockedPackages: [...blockedPackages], skippedRows, failedRows, errors };
+  return { created, updated, pushed, skipped, failed, blocked, blockedPackages: [...blockedPackages], skippedRows, failedRows, pushedRows, errors };
+}
+
+/**
+ * Part 15: Preview router PPPoE users not yet in software and not in router blacklist.
+ */
+export async function fetchRouterSyncPreviewLive(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  kek: Buffer,
+) {
+  const selectedProfiles = await tx<{
+    profile_name: string;
+    package_id: string | null;
+    package_name: string | null;
+    price_paisa: string | null;
+  }[]>`
+    SELECT rpp.profile_name, rpp.package_id, p.name AS package_name, p.price_paisa
+    FROM router_ppp_profiles rpp
+    LEFT JOIN packages p ON p.id = rpp.package_id
+    WHERE rpp.router_id = ${routerId} AND rpp.selected_for_sync = true AND rpp.package_id IS NOT NULL`;
+
+  const pkgByProfile = new Map(
+    selectedProfiles.map((r) => [
+      r.profile_name,
+      { packageId: r.package_id!, packageName: r.package_name ?? r.profile_name, pricePaisa: Number(r.price_paisa ?? 0) },
+    ]),
+  );
+
+  const existingClients = await tx<{ pppoe_username: string }[]>`
+    SELECT pppoe_username::text FROM clients WHERE tenant_id = ${tenantId}`;
+  const existingSet = new Set(existingClients.map((c) => c.pppoe_username.toLowerCase()));
+
+  const blacklisted = await tx<{ pppoe_username: string }[]>`
+    SELECT pppoe_username::text FROM router_user_blacklist WHERE tenant_id = ${tenantId} AND router_id = ${routerId}`;
+  const blackSet = new Set(blacklisted.map((b) => b.pppoe_username.toLowerCase()));
+
+  const conn = await getRouterOpts(tx, tenantId, routerId, kek);
+  const secrets = await withRouterOs(conn, (api) => api.command(["/ppp/secret/print"]));
+
+  const items = [];
+  for (const s of secrets) {
+    const uname = (s["name"] ?? "").trim();
+    if (!uname) continue;
+    const key = uname.toLowerCase();
+    if (existingSet.has(key) || blackSet.has(key)) continue;
+    const prof = (s["profile"] ?? "").trim();
+    const mapped = pkgByProfile.get(prof) ?? null;
+    items.push({
+      pppoeUsername: uname,
+      comment: s["comment"] ?? "",
+      profile: prof || "(default)",
+      disabled: s["disabled"] === "true" || s["disabled"] === "yes",
+      hasPackage: Boolean(mapped),
+      packageId: mapped?.packageId ?? null,
+      packageName: mapped?.packageName ?? null,
+    });
+  }
+
+  return {
+    hasSyncedPackages: selectedProfiles.length > 0,
+    syncedPackageCount: selectedProfiles.length,
+    totalSecrets: secrets.length,
+    items,
+  };
+}
+
+/**
+ * Part 15: Save ticked Select Clients DIRECTLY into Clients (approval_status='approved', no Pending state).
+ */
+export async function importSelectedRouterUsersLive(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  actorId: string | null,
+  kek: Buffer,
+  input: {
+    usernames: string[];
+    expiresOn: string;
+  },
+) {
+  const [router] = await tx<{ id: string; branch_id: string | null; pop_id: string | null }[]>`
+    SELECT id, branch_id, pop_id FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  if (!router) throw new Error("router not found");
+
+  const selectedProfiles = await tx<{ profile_name: string; package_id: string }[]>`
+    SELECT profile_name, package_id FROM router_ppp_profiles
+    WHERE router_id = ${routerId} AND selected_for_sync = true AND package_id IS NOT NULL`;
+  if (selectedProfiles.length === 0) {
+    throw new Error("sync_packages_first");
+  }
+  const pkgMap = new Map(selectedProfiles.map((r) => [r.profile_name, r.package_id]));
+
+  const conn = await getRouterOpts(tx, tenantId, routerId, kek);
+  const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+  const secrets = await withRouterOs(conn, (api) => api.command(["/ppp/secret/print"]));
+  const wanted = new Set(input.usernames.map((u) => u.trim().toLowerCase()).filter(Boolean));
+
+  const billDay = Math.min(31, Math.max(1, Number(input.expiresOn.slice(8, 10)) || 1));
+  const promiseDays = await resolveOwnerPromiseDays(tx, tenantId, null, null);
+
+  let imported = 0;
+  let skipped = 0;
+  const skippedRows: { pppoeUsername: string; reason: string }[] = [];
+
+  for (const s of secrets) {
+    const uname = (s["name"] ?? "").trim();
+    if (!uname || !wanted.has(uname.toLowerCase())) continue;
+
+    const prof = (s["profile"] ?? "").trim();
+    const pkgId = pkgMap.get(prof);
+    if (!pkgId) {
+      skipped++;
+      skippedRows.push({ pppoeUsername: uname, reason: `No package mapped for profile "${prof}"` });
+      continue;
+    }
+
+    const code = await allocateClientCode(tx, tenantId, { pppoeUsername: uname });
+    const disabled = s["disabled"] === "true" || s["disabled"] === "yes";
+    const [cl] = await tx<{ id: string }[]>`
+      INSERT INTO clients (
+        tenant_id, branch_id, pop_id, router_id, code, name, phone,
+        pppoe_username, package_id, bill_day, expires_on, grace_days,
+        status, approval_status, no_expire
+      )
+      VALUES (
+        ${tenantId}, ${router.branch_id}, ${router.pop_id}, ${routerId}, ${code},
+        ${s["comment"]?.trim() || uname}, '', ${uname}, ${pkgId}, ${billDay},
+        ${input.expiresOn}::date, ${promiseDays},
+        ${disabled ? "inactive" : "active"}, 'approved', false
+      )
+      ON CONFLICT (tenant_id, pppoe_username) DO NOTHING
+      RETURNING id`;
+    if (cl) {
+      const pwEnc = encrypt(s["password"] ?? "changeme", dek);
+      await tx`
+        INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+        VALUES (${cl.id}, ${tenantId}, ${pwEnc})
+        ON CONFLICT (client_id) DO NOTHING`;
+      imported++;
+    } else {
+      skipped++;
+      skippedRows.push({ pppoeUsername: uname, reason: "Already exists in clients" });
+    }
+  }
+
+  await appendActivity(tx, tenantId, {
+    actorId,
+    action: "router.select_clients_imported",
+    entity: "router",
+    entityId: routerId,
+    diff: { imported, skipped, expiresOn: input.expiresOn },
+  });
+
+  return { imported, skipped, skippedRows, expiresOn: input.expiresOn };
+}
+
+export async function listRouterBlacklist(tx: Tx, tenantId: string, routerId: string) {
+  return tx<{ id: string; pppoeUsername: string; reason: string | null; createdAt: string }[]>`
+    SELECT id, pppoe_username::text AS "pppoeUsername", reason, created_at::text AS "createdAt"
+    FROM router_user_blacklist
+    WHERE tenant_id = ${tenantId} AND router_id = ${routerId}
+    ORDER BY created_at DESC`;
+}
+
+export async function blacklistRouterUsers(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  actorId: string | null,
+  usernames: string[],
+  reason?: string,
+) {
+  let count = 0;
+  for (const u of usernames) {
+    const clean = u.trim();
+    if (!clean) continue;
+    const r = await tx`
+      INSERT INTO router_user_blacklist (tenant_id, router_id, pppoe_username, reason, created_by)
+      VALUES (${tenantId}, ${routerId}, ${clean}, ${reason ?? null}, ${actorId})
+      ON CONFLICT (tenant_id, router_id, pppoe_username) DO NOTHING`;
+    count += r.count;
+  }
+  await appendActivity(tx, tenantId, {
+    actorId,
+    action: "router.users_blacklisted",
+    entity: "router",
+    entityId: routerId,
+    diff: { count, usernames },
+  });
+  return { count };
+}
+
+export async function unblacklistRouterUser(tx: Tx, tenantId: string, routerId: string, username: string) {
+  const r = await tx`
+    DELETE FROM router_user_blacklist
+    WHERE tenant_id = ${tenantId} AND router_id = ${routerId} AND pppoe_username = ${username}`;
+  return { removed: r.count > 0 };
 }
 
 /**

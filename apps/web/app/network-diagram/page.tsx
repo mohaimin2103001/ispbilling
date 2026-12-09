@@ -444,7 +444,7 @@ export default function NetworkDiagramPage() {
 
       {/* Edit Connections Modal */}
       {connOpen && activeRouter && (
-        <div className="modal-backdrop" onClick={() => setConnOpen(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 style={{ marginBottom: 12 }}>{t(lang, "editConnectionsBtn")} — {activeRouter.name}</h3>
             <form

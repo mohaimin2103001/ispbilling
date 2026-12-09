@@ -3,7 +3,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatNum } from "../../lib/format";
+import { formatDateTime, formatNum } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 interface AlertSummary {
@@ -64,18 +64,6 @@ function sevPillClass(severity: string): string {
   if (severity === "critical") return "pill red";
   if (severity === "warning") return "pill amber";
   return "pill blue";
-}
-
-function formatDateTime(iso: string, lang: Lang): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "—";
-  return d.toLocaleString(lang === "bn" ? "bn-BD" : "en-GB", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 }
 
 function formatAgo(iso: string, lang: Lang): string {

@@ -1,12 +1,14 @@
 import {
   allocatePaymentWithMode,
   computeCycleChangeGap,
+  computeDateToDateRenewal,
   computeFixedDateRenewal,
   computeProRataFirstBill,
   parseDate,
   type DateStr,
   type DueMode,
 } from "@isp/domain";
+import { isClientMacNoMikrotik, resolveOwnerPromiseDays } from "./client-code.js";
 import { appendActivity, enqueue } from "./ledger.js";
 import type { Tx } from "./tenant.js";
 
@@ -74,6 +76,7 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
     id: string;
     status: string;
     client_type: string;
+    billing_system: string;
     bill_day: number;
     due_paisa: string;
     advance_paisa: string;
@@ -81,10 +84,16 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
     expires_on: string | null;
     price_paisa: string;
     is_blocked: boolean;
+    is_mac_user: boolean;
+    router_id: string | null;
+    reseller_id: string | null;
+    sub_reseller_id: string | null;
   }[]>`
-    SELECT c.id, c.status, c.client_type, c.bill_day, c.due_paisa, c.advance_paisa,
+    SELECT c.id, c.status, c.client_type, COALESCE(c.billing_system, 'fixed_date') AS billing_system,
+           c.bill_day, c.due_paisa, c.advance_paisa,
            c.discount_paisa, to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on,
-           p.price_paisa, c.is_blocked
+           p.price_paisa, c.is_blocked, COALESCE(c.is_mac_user, false) AS is_mac_user,
+           c.router_id, c.reseller_id, c.sub_reseller_id
     FROM clients c
     JOIN packages p ON p.id = c.package_id
     WHERE c.id = ${p.clientId} AND c.tenant_id = ${p.tenantId} AND c.deleted_at IS NULL
@@ -197,9 +206,14 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
     if (p.amountPaisa !== monthlyBillPaisa) {
       throw new Error(`recharge amount must equal payable bill (${monthlyBillPaisa} paisa)`);
     }
-    const newExpiresOn = computeFixedDateRenewal(client.bill_day, p.paymentDate, client.expires_on, 1);
+    const newExpiresOn =
+      client.billing_system === "date_to_date"
+        ? computeDateToDateRenewal(p.paymentDate, client.expires_on, 1)
+        : computeFixedDateRenewal(client.bill_day, p.paymentDate, client.expires_on, 1);
     const reactivated = client.status === "expired" && !client.is_blocked;
     const newStatus = reactivated ? "active" : client.status === "due" ? "active" : client.status;
+    const nextCyclePromiseDays = await resolveOwnerPromiseDays(tx, p.tenantId, client.reseller_id, client.sub_reseller_id);
+    const macNoRouter = await isClientMacNoMikrotik(tx, p.tenantId, client);
 
     if (currentInvoice) {
       await tx`
@@ -235,11 +249,12 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
     await tx`
       UPDATE clients
       SET expires_on = ${newExpiresOn},
+          grace_days = ${nextCyclePromiseDays},
           status = ${newStatus},
           version = version + 1
       WHERE id = ${p.clientId}`;
 
-    if (reactivated) {
+    if (reactivated && !macNoRouter) {
       await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId, reason: "recharge_reactivated" });
       await enqueue(tx, p.tenantId, "notify.sms", { template: "payment_received", clientId: p.clientId, paymentId: pay!.id });
     }
@@ -302,12 +317,17 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
   const monthsExtended = settled.monthsExtendedFromBill + settled.monthsExtendedFromAdvance;
   const newExpiresOn =
     monthsExtended > 0
-      ? computeFixedDateRenewal(client.bill_day, p.paymentDate, client.expires_on, monthsExtended)
+      ? client.billing_system === "date_to_date"
+        ? computeDateToDateRenewal(p.paymentDate, client.expires_on, monthsExtended)
+        : computeFixedDateRenewal(client.bill_day, p.paymentDate, client.expires_on, monthsExtended)
       : client.expires_on;
 
   const remainingDuePaisa = settled.remainingPriorDuePaisa + settled.remainingCurrentBillPaisa;
   const reactivated = client.status === "expired" && !client.is_blocked && (monthsExtended > 0 || remainingDuePaisa === 0);
   const newStatus = reactivated ? "active" : client.status === "due" && remainingDuePaisa === 0 ? "active" : client.status;
+  const nextCyclePromiseDays =
+    monthsExtended > 0 ? await resolveOwnerPromiseDays(tx, p.tenantId, client.reseller_id, client.sub_reseller_id) : null;
+  const macNoRouter = await isClientMacNoMikrotik(tx, p.tenantId, client);
 
   let recvName: string | null = null;
   let recvRole: string | null = null;
@@ -339,9 +359,13 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
     SET due_paisa = ${remainingDuePaisa},
         advance_paisa = ${settled.finalAdvancePaisa},
         expires_on = ${newExpiresOn},
+        grace_days = COALESCE(${nextCyclePromiseDays}, grace_days),
         status = ${newStatus},
         version = version + 1
     WHERE id = ${p.clientId}`;
+
+  // skip line toggle on MAC-without-MikroTik clients
+  void macNoRouter;
 
   if ((p.discountPaisa ?? 0) > 0) {
     await tx`
@@ -474,23 +498,61 @@ export async function createProRataFirstInvoice(
  * - Due-run clients: stay active until due_run_until.
  * - Blocked / Inactive clients: untouched.
  */
+/**
+ * Module 8.3 & Part 3 Promise Days & Part 11 MAC rule:
+ * - Free clients: exempt from everything.
+ * - VIP clients: Due accrues, NEVER auto-disconnected.
+ * - No-Expire / Blocked / Inactive clients: untouched.
+ * - MAC clients without MikroTik: line is NEVER disabled; billing status transitions to 'due' after expires_on.
+ * - Normal PPPoE clients: line goes off at 11:59 AM on expires_on + grace_days (Promise Days 0-5 snapshot).
+ */
 export async function runAutoExpire1159(tx: Tx, tenantId: string, today: DateStr): Promise<number> {
+  // MAC-without-MikroTik: status -> 'due' on expiry pass, NEVER 'expired' and NEVER net.disable
+  await tx`
+    UPDATE clients c
+    SET status = 'due', version = c.version + 1
+    FROM (
+      SELECT c2.id
+      FROM clients c2
+      LEFT JOIN reseller_profiles rp ON rp.user_id = COALESCE(c2.sub_reseller_id, c2.reseller_id) AND rp.tenant_id = c2.tenant_id
+      WHERE c2.tenant_id = ${tenantId}
+        AND c2.deleted_at IS NULL
+        AND c2.approval_status = 'approved'
+        AND c2.client_type = 'regular'
+        AND c2.status = 'active'
+        AND c2.due_paisa > 0
+        AND c2.expires_on IS NOT NULL
+        AND c2.expires_on < ${today}::date
+        AND (
+          (COALESCE(c2.is_mac_user, false) AND c2.router_id IS NULL)
+          OR (COALESCE(rp.is_mac_partner, false) AND NOT COALESCE(rp.has_own_mikrotik, false))
+        )
+    ) m
+    WHERE c.id = m.id`;
+
   const rows = await tx<{ id: string; status: string }[]>`
-    UPDATE clients
-    SET status = 'expired', version = version + 1
-    WHERE tenant_id = ${tenantId}
-      AND deleted_at IS NULL
-      AND is_blocked = false
-      AND is_inactive = false
-      AND no_expire = false
-      AND approval_status = 'approved'
-      AND client_type = 'regular'
-      AND status IN ('active', 'due')
-      AND due_paisa > 0
-      AND expires_on IS NOT NULL
-      AND expires_on <= ${today}
-      AND (due_run_until IS NULL OR due_run_until < ${today})
-    RETURNING id, status`;
+    UPDATE clients c
+    SET status = 'expired', version = c.version + 1
+    WHERE c.tenant_id = ${tenantId}
+      AND c.deleted_at IS NULL
+      AND c.is_blocked = false
+      AND c.is_inactive = false
+      AND c.no_expire = false
+      AND c.approval_status = 'approved'
+      AND c.client_type = 'regular'
+      AND c.status IN ('active', 'due')
+      AND c.due_paisa > 0
+      AND c.expires_on IS NOT NULL
+      AND (c.expires_on + COALESCE(c.grace_days, 0)) <= ${today}::date
+      AND (c.due_run_until IS NULL OR c.due_run_until < ${today}::date)
+      AND NOT (COALESCE(c.is_mac_user, false) AND c.router_id IS NULL)
+      AND NOT EXISTS (
+        SELECT 1 FROM reseller_profiles rp
+        WHERE rp.tenant_id = c.tenant_id
+          AND rp.user_id = COALESCE(c.sub_reseller_id, c.reseller_id)
+          AND rp.is_mac_partner = true AND rp.has_own_mikrotik = false
+      )
+    RETURNING c.id, c.status`;
 
   for (const r of rows) {
     await enqueue(tx, tenantId, "net.disable", { clientId: r.id, reason: "auto_expire_1159" });
@@ -670,16 +732,23 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
   const [cl] = await tx<{
     id: string;
     bill_day: number;
+    billing_system: string;
     status: string;
     client_type: string;
     is_blocked: boolean;
+    is_mac_user: boolean;
+    router_id: string | null;
+    reseller_id: string | null;
+    sub_reseller_id: string | null;
     due_paisa: string;
     advance_paisa: string;
     discount_paisa: string;
     expires_on: DateStr | null;
     price_paisa: string;
   }[]>`
-    SELECT c.id, c.bill_day, c.status, c.client_type, c.is_blocked,
+    SELECT c.id, c.bill_day, COALESCE(c.billing_system, 'fixed_date') AS billing_system,
+           c.status, c.client_type, c.is_blocked, COALESCE(c.is_mac_user, false) AS is_mac_user,
+           c.router_id, c.reseller_id, c.sub_reseller_id,
            c.due_paisa, c.advance_paisa, c.discount_paisa,
            to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on,
            pk.price_paisa
@@ -693,14 +762,10 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
   const partialDueCap = Number(tConf?.partial_due_cap_paisa ?? 20000);
 
   const monthlyBill = Math.max(0, Number(cl.price_paisa) - Number(cl.discount_paisa));
-  const couponAllowed = p.paymentMethodUi === "bkash_personal" || p.paymentMethodUi === "nagad_personal";
 
   let couponDiscount = 0;
   let appliedCoupon: string | null = null;
   if (p.couponCode && p.couponCode.trim()) {
-    if (!couponAllowed) {
-      throw new Error("Coupon discount is only available for bKash/Nagad payments");
-    }
     const [cpn] = await tx<{ code: string; discount_paisa: string; min_bill_paisa: string }[]>`
       SELECT code::text, discount_paisa, min_bill_paisa
       FROM coupons
@@ -728,11 +793,16 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
   const advanceMonths = monthlyBill > 0 ? Math.floor(totalAdvPool / monthlyBill) : 0;
   const finalAdvance = monthlyBill > 0 ? totalAdvPool % monthlyBill : totalAdvPool;
   const totalMonthsExtended = 1 + advanceMonths;
-  const newExpiresOn = computeFixedDateRenewal(cl.bill_day, p.paymentDate, cl.expires_on, totalMonthsExtended);
+  const newExpiresOn =
+    cl.billing_system === "date_to_date"
+      ? computeDateToDateRenewal(p.paymentDate, cl.expires_on, totalMonthsExtended)
+      : computeFixedDateRenewal(cl.bill_day, p.paymentDate, cl.expires_on, totalMonthsExtended);
   const newDue = Math.max(0, Number(cl.due_paisa) - payDuePaisa) + partialDueAdded;
 
   const reactivated = cl.status === "expired" && !cl.is_blocked;
   const newStatus = reactivated ? "active" : cl.status === "due" && newDue === 0 ? "active" : cl.status;
+  const nextCyclePromiseDays = await resolveOwnerPromiseDays(tx, p.tenantId, cl.reseller_id, cl.sub_reseller_id);
+  const macNoRouter = await isClientMacNoMikrotik(tx, p.tenantId, cl);
 
   const dbMethod: PaymentMethodV2 =
     p.paymentMethodUi === "bkash_personal"
@@ -777,6 +847,7 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     SET due_paisa = ${newDue},
         advance_paisa = ${finalAdvance},
         expires_on = ${newExpiresOn},
+        grace_days = ${nextCyclePromiseDays},
         status = ${newStatus},
         version = version + 1
     WHERE id = ${p.clientId}`;
@@ -787,7 +858,7 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
       VALUES (${p.tenantId}, ${p.clientId}, 'this_month', ${discountPaisa}, ${p.collectorId}, ${appliedCoupon ? `coupon:${appliedCoupon}` : 'recharge_discount'})`;
   }
 
-  if (reactivated) {
+  if (reactivated && !macNoRouter) {
     await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId, reason: "recharge_reactivated" });
     await enqueue(tx, p.tenantId, "notify.sms", { template: "payment_received", clientId: p.clientId, paymentId: pay!.id });
   }

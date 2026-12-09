@@ -265,7 +265,7 @@ The approved demo's CSS variables become `packages/ui/tokens.ts` and a Tailwind 
 | **Network** | `routers` (mode api/radius/hybrid, auto_heal, tunnel_ip, ros_version), `vpn_peers`, `nas_clients`, `net_commands`, `sync_runs`, `sync_run_items`, `auto_heal_events` |
 | **Optical** | `olts`, `pon_ports`, `onus` (mac, oui_vendor, vlan, ip, rx_dbm, distance_m, state, down_cause, down_since, last_seen), `onu_events` |
 | **Telemetry (TimescaleDB hypertables)** | `radacct` (sessions/IP log), `bw_samples` (per interface/queue/client), `onu_signal_samples`; continuous aggregates `bw_1h`, `bw_1d`, `usage_daily` |
-| **Resellers** | `resellers` (path ltree, level), `reseller_limits` (free lines 1–5, extend days 1–3), `reseller_rates`, `reseller_invoices`, `reseller_payments` |
+| **Resellers** | `resellers` (path ltree, level), `reseller_limits` (free lines 1–5, promise/extend days 0–5), `reseller_rates`, `reseller_invoices`, `reseller_payments` |
 | **Workforce** | `collector_cash_ledger`, `collector_deposits`; P2: `attendance`, `leaves`, `salaries`, `salary_payments` |
 | **Support** | `ticket_topics` (team, `sla_hours NOT NULL`), `tickets`, `ticket_messages` (reply / internal) |
 | **Messaging** | `sms_templates`, `sms_rules`, `sms_messages` (segments, cost, delivery status), `push_tokens`; P2: `chat_*`, `mail_*` |
@@ -504,7 +504,7 @@ For ISPs that want subscriber logins to keep working **even if their link to our
 3. **Scope (which rows):** `{branchIds, popIds, areaIds, resellerPath}`, applied as SQL predicates (and RLS).
 
 - **List Access:** without `clients.list`, a user can only find a client by searching PPPoE name, address or phone (minimum query length, capped results). The list and count endpoints return 403.
-- **Delegation down the reseller chain:** `effective(child) = granted(child) ∩ effective(parent)`. This is enforced when permissions are granted *and* when they are checked, so a parent's downgrade cascades automatically. Limits (free lines 1–5, extension days 1–3) can never exceed the parent's.
+- **Delegation down the reseller chain:** `effective(child) = granted(child) ∩ effective(parent)`. This is enforced when permissions are granted *and* when they are checked, so a parent's downgrade cascades automatically. Limits (free lines 1–5, promise/extension days 0–5) can never exceed the parent's.
 - **Roles** (Merchant, Manager, Collector, Technician, Support, Reseller, Sub-Reseller, Retailer) are editable **permission presets**.
 - The same catalog drives `<Can perm="…">` in the web panel and mobile apps, so the UI and API always agree.
 

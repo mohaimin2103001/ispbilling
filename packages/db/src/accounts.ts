@@ -36,13 +36,23 @@ export async function addExpense(
 }
 
 /** Month totals restart from zero every month by construction (grouped by month); history is never deleted. */
-export async function expenseMonth(tx: Tx, month: string /* YYYY-MM */) {
+export async function expenseMonth(
+  tx: Tx,
+  month: string /* YYYY-MM */,
+  filters?: { createdBy?: string | null; dateFrom?: string | null; dateTo?: string | null; categoryId?: string | null },
+) {
   const rows = await tx<{ category: string; total: string }[]>`
     SELECT c.name AS category, SUM(e.amount_paisa) AS total
     FROM expenses e JOIN expense_categories c ON c.id = e.category_id
-    WHERE to_char(e.spent_on, 'YYYY-MM') = ${month} GROUP BY c.name ORDER BY c.name`;
+    WHERE (${filters?.dateFrom || null}::date IS NULL AND ${filters?.dateTo || null}::date IS NULL AND to_char(e.spent_on, 'YYYY-MM') = ${month}
+           OR (${filters?.dateFrom || null}::date IS NOT NULL AND e.spent_on >= ${filters?.dateFrom || null}::date AND e.spent_on <= COALESCE(${filters?.dateTo || null}::date, '2999-12-31'::date))
+           OR (${filters?.dateFrom || null}::date IS NULL AND ${filters?.dateTo || null}::date IS NOT NULL AND e.spent_on <= ${filters?.dateTo || null}::date))
+      AND (${filters?.createdBy || null}::uuid IS NULL OR e.created_by = ${filters?.createdBy || null}::uuid)
+      AND (${filters?.categoryId || null}::uuid IS NULL OR e.category_id = ${filters?.categoryId || null}::uuid)
+    GROUP BY c.name ORDER BY c.name`;
   const items = await tx<{
     id: string;
+    categoryId: string;
     category: string;
     amountPaisa: string;
     spentOn: string;
@@ -50,18 +60,26 @@ export async function expenseMonth(tx: Tx, month: string /* YYYY-MM */) {
     branchName: string | null;
     accountType: string;
     bankName: string | null;
+    createdById: string | null;
+    createdByName: string | null;
   }[]>`
-    SELECT e.id, c.name AS category, e.amount_paisa AS "amountPaisa",
+    SELECT e.id, e.category_id AS "categoryId", c.name AS category, e.amount_paisa AS "amountPaisa",
            to_char(e.spent_on, 'YYYY-MM-DD') AS "spentOn", e.note,
            b.name AS "branchName", COALESCE(e.account_type, 'cash') AS "accountType",
-           ba.account_name AS "bankName"
+           ba.account_name AS "bankName",
+           e.created_by AS "createdById", u.name AS "createdByName"
     FROM expenses e
     JOIN expense_categories c ON c.id = e.category_id
     LEFT JOIN branches b ON b.id = e.branch_id
     LEFT JOIN bank_accounts ba ON ba.id = e.bank_account_id
-    WHERE to_char(e.spent_on, 'YYYY-MM') = ${month}
+    LEFT JOIN users u ON u.id = e.created_by
+    WHERE (${filters?.dateFrom || null}::date IS NULL AND ${filters?.dateTo || null}::date IS NULL AND to_char(e.spent_on, 'YYYY-MM') = ${month}
+           OR (${filters?.dateFrom || null}::date IS NOT NULL AND e.spent_on >= ${filters?.dateFrom || null}::date AND e.spent_on <= COALESCE(${filters?.dateTo || null}::date, '2999-12-31'::date))
+           OR (${filters?.dateFrom || null}::date IS NULL AND ${filters?.dateTo || null}::date IS NOT NULL AND e.spent_on <= ${filters?.dateTo || null}::date))
+      AND (${filters?.createdBy || null}::uuid IS NULL OR e.created_by = ${filters?.createdBy || null}::uuid)
+      AND (${filters?.categoryId || null}::uuid IS NULL OR e.category_id = ${filters?.categoryId || null}::uuid)
     ORDER BY e.spent_on DESC, e.created_at DESC
-    LIMIT 200`;
+    LIMIT 300`;
   const byCategory = rows.map((r) => ({ category: r.category, totalPaisa: Number(r.total) }));
   return {
     month,
@@ -71,13 +89,70 @@ export async function expenseMonth(tx: Tx, month: string /* YYYY-MM */) {
   };
 }
 
-/** Income vs expense for a month (collections are payments received that month, Asia/Dhaka). */
+/** Income vs expense for a month (includes payments + bank income transactions minus expenses, Asia/Dhaka). */
 export async function monthSummary(tx: Tx, month: string) {
   const [inc] = await tx<{ t: string }[]>`
     SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM payments
     WHERE to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = ${month}
-      AND COALESCE(is_test, false) = false`;
+      AND COALESCE(is_test, false) = false
+      AND COALESCE(is_reversed, false) = false`;
+  const [bankInc] = await tx<{ t: string }[]>`
+    SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM bank_transactions
+    WHERE kind = 'income' AND to_char(occurred_on, 'YYYY-MM') = ${month}`;
   const exp = await expenseMonth(tx, month);
-  const incomePaisa = Number(inc!.t);
-  return { month, incomePaisa, expensePaisa: exp.totalPaisa, netPaisa: incomePaisa - exp.totalPaisa };
+  const collectionIncomePaisa = Number(inc?.t ?? 0);
+  const otherIncomePaisa = Number(bankInc?.t ?? 0);
+  const incomePaisa = collectionIncomePaisa + otherIncomePaisa;
+  return {
+    month,
+    incomePaisa,
+    expensePaisa: exp.totalPaisa,
+    netPaisa: incomePaisa - exp.totalPaisa,
+  };
+}
+
+/** Part 16.1: Monthly Profit breakdown across the last 12 months (or year). */
+export async function monthlyProfitReport(tx: Tx, monthsCount = 12) {
+  const rows = await tx<{ month: string; collection_income: string; other_income: string; expense: string }[]>`
+    WITH months AS (
+      SELECT to_char((now() AT TIME ZONE 'Asia/Dhaka')::date - (n || ' months')::interval, 'YYYY-MM') AS m
+      FROM generate_series(0, ${Math.max(1, monthsCount - 1)}) n
+    ),
+    pay AS (
+      SELECT to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') AS m, SUM(amount_paisa) AS amt
+      FROM payments
+      WHERE COALESCE(is_test, false) = false AND COALESCE(is_reversed, false) = false
+      GROUP BY 1
+    ),
+    binc AS (
+      SELECT to_char(occurred_on, 'YYYY-MM') AS m, SUM(amount_paisa) AS amt
+      FROM bank_transactions WHERE kind = 'income' GROUP BY 1
+    ),
+    exp AS (
+      SELECT to_char(spent_on, 'YYYY-MM') AS m, SUM(amount_paisa) AS amt
+      FROM expenses GROUP BY 1
+    )
+    SELECT months.m AS month,
+           COALESCE(pay.amt, 0) AS collection_income,
+           COALESCE(binc.amt, 0) AS other_income,
+           COALESCE(exp.amt, 0) AS expense
+    FROM months
+    LEFT JOIN pay ON pay.m = months.m
+    LEFT JOIN binc ON binc.m = months.m
+    LEFT JOIN exp ON exp.m = months.m
+    ORDER BY months.m DESC`;
+  return rows.map((r) => {
+    const collectionIncomePaisa = Number(r.collection_income);
+    const otherIncomePaisa = Number(r.other_income);
+    const totalIncomePaisa = collectionIncomePaisa + otherIncomePaisa;
+    const expensePaisa = Number(r.expense);
+    return {
+      month: r.month,
+      collectionIncomePaisa,
+      otherIncomePaisa,
+      totalIncomePaisa,
+      expensePaisa,
+      profitPaisa: totalIncomePaisa - expensePaisa,
+    };
+  });
 }

@@ -78,7 +78,7 @@ interface UnmatchedTransfer {
 function BillingDueInner() {
   const { lang, me } = useAppShell();
   const searchParams = useSearchParams();
-  const tab = (searchParams.get("tab") ?? "due") as "due" | "free" | "vip" | "advance" | "resellers" | "deposits" | "unmatched";
+  const tab = (searchParams.get("tab") ?? "due") as "due" | "free" | "vip" | "advance" | "resellers" | "deposits" | "unmatched" | "reports";
 
   const [dueData, setDueData] = useState<DuePayload | null>(null);
   const [specialLists, setSpecialLists] = useState<{ free: DueRow[]; vip: DueRow[]; advance: DueRow[] }>({ free: [], vip: [], advance: [] });
@@ -88,6 +88,35 @@ function BillingDueInner() {
   const [unmatchedQ, setUnmatchedQ] = useState("");
   const [unmatchedClients, setUnmatchedClients] = useState<{ id: string; code: string; name: string; pppoeUsername: string }[]>([]);
   const [unmatchedPick, setUnmatchedPick] = useState<Record<string, string>>({});
+
+  // Part 6.5: Deposit filters + history
+  const [depositRows, setDepositRows] = useState<{ id: string; fullName: string; amountPaisa: number; method: string; status: string; createdAt: string }[]>([]);
+  const [depFrom, setDepFrom] = useState("");
+  const [depTo, setDepTo] = useState("");
+  const [depStatus, setDepStatus] = useState("");
+  const [depBy, setDepBy] = useState("");
+
+  // Part 6.4: Client Report Filter
+  const [repBillFrom, setRepBillFrom] = useState("");
+  const [repBillTo, setRepBillTo] = useState("");
+  const [repBillingType, setRepBillingType] = useState("");
+  const [repBillType, setRepBillType] = useState("");
+  const [repMethod, setRepMethod] = useState("");
+  const [repDiscount, setRepDiscount] = useState("");
+  const [repMinAmt, setRepMinAmt] = useState("");
+  const [repMaxAmt, setRepMaxAmt] = useState("");
+  const [repPopId, setRepPopId] = useState("");
+  const [repZoneId, setRepZoneId] = useState("");
+  const [repAreaId, setRepAreaId] = useState("");
+  const [repBoxId, setRepBoxId] = useState("");
+  const [repCollector, setRepCollector] = useState("");
+  const [repClientType, setRepClientType] = useState("");
+  const [repData, setRepData] = useState<{ count: number; totalAmountPaisa: number; totalDiscountPaisa: number; items: { id: string; receivedAt: string; clientCode: string; clientName: string; pppoeUsername: string; method: string; amountPaisa: number; discountPaisa: number; billPaisa: number; duePaisa: number; receivedByName: string; popName: string | null; zoneName: string | null; areaName: string | null }[] } | null>(null);
+  const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
+  const [zones, setZones] = useState<{ id: string; popId: string; name: string }[]>([]);
+  const [areas, setAreas] = useState<{ id: string; zoneId: string; name: string }[]>([]);
+  const [boxes, setBoxes] = useState<{ id: string; name: string }[]>([]);
+  const [staffOpts, setStaffOpts] = useState<{ id: string; name: string }[]>([]);
 
   const [collectDueRow, setCollectDueRow] = useState<DueRow | null>(null);
   const [collectAmt, setCollectAmt] = useState("");
@@ -104,17 +133,56 @@ function BillingDueInner() {
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
+  const loadDeposits = useCallback((f = depFrom, tDate = depTo, st = depStatus, by = depBy) => {
+    const qs = new URLSearchParams();
+    if (f) qs.set("dateFrom", f);
+    if (tDate) qs.set("dateTo", tDate);
+    if (st) qs.set("status", st);
+    if (by) qs.set("depositBy", by);
+    api<{ items: typeof depositRows }>(`/v1/merchant/accounts/deposits?${qs}`).then((r) => setDepositRows(r.items)).catch(() => {});
+  }, [depFrom, depTo, depStatus, depBy]);
+
+  const loadClientReports = useCallback(() => {
+    const qs = new URLSearchParams();
+    if (repBillFrom) qs.set("billFrom", repBillFrom);
+    if (repBillTo) qs.set("billTo", repBillTo);
+    if (repBillingType) qs.set("billingType", repBillingType);
+    if (repBillType) qs.set("billType", repBillType);
+    if (repMethod) qs.set("method", repMethod);
+    if (repDiscount) qs.set("discount", repDiscount);
+    if (repMinAmt) qs.set("minAmount", repMinAmt);
+    if (repMaxAmt) qs.set("maxAmount", repMaxAmt);
+    if (repPopId) qs.set("popId", repPopId);
+    if (repZoneId) qs.set("zoneId", repZoneId);
+    if (repAreaId) qs.set("areaId", repAreaId);
+    if (repBoxId) qs.set("boxId", repBoxId);
+    if (repCollector) qs.set("collectedBy", repCollector);
+    if (repClientType) qs.set("clientType", repClientType);
+    api<typeof repData>(`/v1/merchant/billing/client-reports?${qs}`).then(setRepData).catch(() => {});
+  }, [repBillFrom, repBillTo, repBillingType, repBillType, repMethod, repDiscount, repMinAmt, repMaxAmt, repPopId, repZoneId, repAreaId, repBoxId, repCollector, repClientType]);
+
   const loadAll = useCallback(() => {
     api<DuePayload>("/v1/merchant/billing/due").then(setDueData).catch(() => {});
     api<typeof specialLists>("/v1/merchant/billing/special-lists").then(setSpecialLists).catch(() => {});
     api<{ items: ResellerDueItem[] }>("/v1/merchant/billing/due/resellers").then((r) => setResellerDue(r.items)).catch(() => {});
     api<{ items: CashBalanceRow[] }>("/v1/merchant/accounts/cash-balances").then((r) => setCashRows(r.items)).catch(() => {});
     api<{ items: UnmatchedTransfer[] }>("/v1/merchant/payments/unmatched").then((r) => setUnmatchedRows(r.items)).catch(() => {});
-  }, []);
+    loadDeposits();
+    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy").then((h) => {
+      setPops(h.pops ?? []);
+      setZones(h.zones ?? []);
+      setAreas(h.areas ?? []);
+    }).catch(() => {});
+    api<{ items: typeof boxes }>("/v1/merchant/hierarchy/splitter-boxes").then((r) => setBoxes(r.items ?? [])).catch(() => {});
+    api<{ items: typeof staffOpts }>("/v1/merchant/employees").then((r) => setStaffOpts(r.items ?? [])).catch(() => {});
+  }, [loadDeposits]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+  useEffect(() => {
+    if (tab === "reports") loadClientReports();
+  }, [tab, loadClientReports]);
 
   useEffect(() => {
     if (unmatchedQ.trim().length < 2) {
@@ -157,7 +225,7 @@ function BillingDueInner() {
       } else if (promiseDate) {
         await api(`/v1/merchant/clients/${collectDueRow.id}/promise`, {
           method: "POST",
-          json: { promiseUntil: promiseDate },
+          json: { date: promiseDate },
         });
       }
       setMsg(`${collectDueRow.name}: ✓`);
@@ -295,6 +363,7 @@ function BillingDueInner() {
         <Link className={`sc-btn ${tab === "unmatched" ? "primary" : ""}`} href="/due/?tab=unmatched">
           {t(lang, "unmatchedPaymentsNav")} ({formatNum(unmatchedRows.length, lang)})
         </Link>
+        <Link className={`sc-btn ${tab === "reports" ? "primary" : ""}`} href="/due/?tab=reports">{t(lang, "clientReportFilterTab")}</Link>
       </div>
 
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
@@ -451,50 +520,204 @@ function BillingDueInner() {
         </div>
       )}
 
-      {/* TAB 6: Employee Collection & Deposit */}
+      {/* TAB 6: Employee Collection & Deposit (Part 6.5 Deposit Filter + Ledger + Deposits) */}
       {tab === "deposits" && (
-        <div className="card">
-          <h3>{t(lang, "employeeDepositsNav")}</h3>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>{t(lang, "employeeCol")}</th>
-                  <th>{t(lang, "givenByMerchantCol")}</th>
-                  <th>{t(lang, "collectedRechargeCol")}</th>
-                  <th>{t(lang, "expenseLabel")}</th>
-                  <th>{t(lang, "depositedCol")}</th>
-                  <th>{t(lang, "inHandCol")}</th>
-                  <th>{t(lang, "actionsCol")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {cashRows.map((e) => (
-                  <tr key={e.employeeId}>
-                    <td><strong>{e.fullName}</strong></td>
-                    <td>{formatMoney(e.givenPaisa, lang)}</td>
-                    <td>{formatMoney(e.collectedPaisa, lang)}</td>
-                    <td>{formatMoney(e.expensePaisa, lang)}</td>
-                    <td>{formatMoney(e.depositedPaisa, lang)}</td>
-                    <td style={{ fontWeight: 800, color: e.inHandPaisa > 0 ? "var(--amber)" : "var(--green-600)" }}>
-                      {formatMoney(e.inHandPaisa, lang)}
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="sc-btn"
-                        disabled={e.inHandPaisa <= 0}
-                        onClick={() => notifyEmployee(e)}
-                      >
-                        🔔 {t(lang, "notifyBtn")}
-                      </button>
-                    </td>
+        <div style={{ display: "grid", gap: 16 }}>
+          <div className="card">
+            <h3>{t(lang, "employeeDepositsNav")}</h3>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{t(lang, "employeeCol")}</th>
+                    <th>{t(lang, "givenByMerchantCol")}</th>
+                    <th>{t(lang, "collectedRechargeCol")}</th>
+                    <th>{t(lang, "expenseLabel")}</th>
+                    <th>{t(lang, "depositedCol")}</th>
+                    <th>{t(lang, "inHandCol")}</th>
+                    <th>{t(lang, "actionsCol")}</th>
                   </tr>
-                ))}
-                {cashRows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {cashRows.map((e) => (
+                    <tr key={e.employeeId}>
+                      <td><strong>{e.fullName}</strong></td>
+                      <td>{formatMoney(e.givenPaisa, lang)}</td>
+                      <td>{formatMoney(e.collectedPaisa, lang)}</td>
+                      <td>{formatMoney(e.expensePaisa, lang)}</td>
+                      <td>{formatMoney(e.depositedPaisa, lang)}</td>
+                      <td style={{ fontWeight: 800, color: e.inHandPaisa > 0 ? "var(--amber)" : "var(--green-600)" }}>
+                        {formatMoney(e.inHandPaisa, lang)}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="sc-btn"
+                          disabled={e.inHandPaisa <= 0}
+                          onClick={() => notifyEmployee(e)}
+                        >
+                          🔔 {t(lang, "notifyBtn")}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {cashRows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                </tbody>
+              </table>
+            </div>
           </div>
+
+          <div className="card">
+            <h3>{t(lang, "depositRequestsTitle")}</h3>
+            <div className="toolbar" style={{ marginTop: 10 }}>
+              <div style={{ width: 145 }}><DateInput value={depFrom} onChange={setDepFrom} placeholder="From DD/MM/YYYY" /></div>
+              <div style={{ width: 145 }}><DateInput value={depTo} onChange={setDepTo} placeholder="To DD/MM/YYYY" /></div>
+              <select value={depStatus} onChange={(e) => setDepStatus(e.target.value)}>
+                <option value="">{t(lang, "statusCol")}: {t(lang, "allStatus")}</option>
+                <option value="pending">{t(lang, "pendingStatus")}</option>
+                <option value="approved">{t(lang, "approveBtn")}</option>
+                <option value="rejected">{t(lang, "rejectBtn")}</option>
+              </select>
+              <select value={depBy} onChange={(e) => setDepBy(e.target.value)}>
+                <option value="">{t(lang, "employeeCol")}: {t(lang, "allStatus")}</option>
+                {cashRows.map((c) => <option key={c.employeeId} value={c.employeeId}>{c.fullName}</option>)}
+              </select>
+              <button type="button" className="sc-btn primary" onClick={() => loadDeposits(depFrom, depTo, depStatus, depBy)}>{t(lang, "filterBtn")}</button>
+              <button type="button" className="sc-btn" onClick={() => { setDepFrom(""); setDepTo(""); setDepStatus(""); setDepBy(""); loadDeposits("", "", "", ""); }}>{t(lang, "resetFiltersBtn")}</button>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>{t(lang, "employeeCol")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "methodCol")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "dateCol")}</th></tr></thead>
+                <tbody>
+                  {depositRows.map((d) => (
+                    <tr key={d.id}>
+                      <td><strong>{d.fullName}</strong></td>
+                      <td>{formatMoney(Number(d.amountPaisa), lang)}</td>
+                      <td>{d.method}</td>
+                      <td><span className={`pill ${d.status === "approved" ? "green" : d.status === "rejected" ? "red" : "amber"}`}>{d.status}</span></td>
+                      <td>{formatDisplayDate(d.createdAt, lang)}</td>
+                    </tr>
+                  ))}
+                  {depositRows.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 8: Part 6.4 Client Report Filter */}
+      {tab === "reports" && (
+        <div className="card">
+          <h3>{t(lang, "clientReportFilterTab")}</h3>
+          <div className="wiz-grid" style={{ marginTop: 10, marginBottom: 12 }}>
+            <label>{t(lang, "dateCol")} ({t(lang, "fromPrefix")})<DateInput value={repBillFrom} onChange={setRepBillFrom} /></label>
+            <label>{t(lang, "expireDate")}<DateInput value={repBillTo} onChange={setRepBillTo} /></label>
+            <label>{t(lang, "billingSystemLabel")}
+              <select value={repBillingType} onChange={(e) => setRepBillingType(e.target.value)}>
+                <option value="">{t(lang, "allStatus")}</option>
+                <option value="fixed_date">{t(lang, "monthlyFixedPill")}</option>
+                <option value="date_to_date">{t(lang, "dateToDatePill")}</option>
+              </select>
+            </label>
+            <label>{t(lang, "statusCol")}
+              <select value={repBillType} onChange={(e) => setRepBillType(e.target.value)}>
+                <option value="">{t(lang, "allStatus")}</option>
+                <option value="paid">{t(lang, "paid")}</option>
+                <option value="due">{t(lang, "dueCard")}</option>
+              </select>
+            </label>
+            <label>{t(lang, "methodCol")}
+              <select value={repMethod} onChange={(e) => setRepMethod(e.target.value)}>
+                <option value="">{t(lang, "allStatus")}</option>
+                <option value="cash">{t(lang, "cashMethod")}</option>
+                <option value="bkash">bKash</option>
+                <option value="nagad">Nagad</option>
+                <option value="gateway">Gateway</option>
+              </select>
+            </label>
+            <label>{t(lang, "discountTitle")}
+              <select value={repDiscount} onChange={(e) => setRepDiscount(e.target.value)}>
+                <option value="">{t(lang, "allStatus")}</option>
+                <option value="yes">{t(lang, "yesLabel")}</option>
+                <option value="no">{t(lang, "noLabel")}</option>
+              </select>
+            </label>
+            <label>POP
+              <select value={repPopId} onChange={(e) => { setRepPopId(e.target.value); setRepZoneId(""); setRepAreaId(""); }}>
+                <option value="">{t(lang, "allStatus")}</option>
+                {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </label>
+            <label>{t(lang, "zoneLabel")}
+              <select value={repZoneId} onChange={(e) => { setRepZoneId(e.target.value); setRepAreaId(""); }}>
+                <option value="">{t(lang, "allStatus")}</option>
+                {zones.filter((z) => !repPopId || z.popId === repPopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+              </select>
+            </label>
+            <label>{t(lang, "areaLabel")}
+              <select value={repAreaId} onChange={(e) => setRepAreaId(e.target.value)}>
+                <option value="">{t(lang, "allStatus")}</option>
+                {areas.filter((a) => !repZoneId || a.zoneId === repZoneId).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>
+            </label>
+            <label>Box
+              <select value={repBoxId} onChange={(e) => setRepBoxId(e.target.value)}>
+                <option value="">{t(lang, "allStatus")}</option>
+                {boxes.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+            </label>
+            <label>{t(lang, "collectedByAutoLabel")}
+              <select value={repCollector} onChange={(e) => setRepCollector(e.target.value)}>
+                <option value="">{t(lang, "allStatus")}</option>
+                {staffOpts.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            </label>
+            <label>{t(lang, "clientTypeLabel")}
+              <select value={repClientType} onChange={(e) => setRepClientType(e.target.value)}>
+                <option value="">{t(lang, "allStatus")}</option>
+                <option value="regular">{t(lang, "regularStatus")}</option>
+                <option value="vip">{t(lang, "vipStatus")}</option>
+                <option value="free">{t(lang, "freeStatus")}</option>
+              </select>
+            </label>
+          </div>
+          <div className="toolbar">
+            <input type="number" placeholder="Min Amount (৳)" value={repMinAmt} onChange={(e) => setRepMinAmt(e.target.value)} style={{ maxWidth: 160 }} />
+            <input type="number" placeholder="Max Amount (৳)" value={repMaxAmt} onChange={(e) => setRepMaxAmt(e.target.value)} style={{ maxWidth: 160 }} />
+            <button type="button" className="sc-btn primary" onClick={loadClientReports}>{t(lang, "save")}</button>
+            <button type="button" className="sc-btn" onClick={() => {
+              setRepBillFrom(""); setRepBillTo(""); setRepBillingType(""); setRepBillType(""); setRepMethod("");
+              setRepDiscount(""); setRepMinAmt(""); setRepMaxAmt(""); setRepPopId(""); setRepZoneId("");
+              setRepAreaId(""); setRepBoxId(""); setRepCollector(""); setRepClientType("");
+              setTimeout(loadClientReports, 50);
+            }}>{t(lang, "resetFiltersBtn")}</button>
+          </div>
+          {repData && (
+            <>
+              <div style={{ marginBottom: 10, fontSize: 13 }}>
+                {t(lang, "countCol")}: <strong>{formatNum(repData.count, lang)}</strong> · {t(lang, "totalLabel")}: <strong>{formatMoney(repData.totalAmountPaisa, lang)}</strong> · {t(lang, "discountTitle")}: <strong>{formatMoney(repData.totalDiscountPaisa, lang)}</strong>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "clientNameCol")}</th><th>PPPoE</th><th>{t(lang, "methodCol")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "discountTitle")}</th><th>{t(lang, "receivedByCol")}</th></tr></thead>
+                  <tbody>
+                    {repData.items.map((r) => (
+                      <tr key={r.id}>
+                        <td>{formatDisplayDate(r.receivedAt, lang)}</td>
+                        <td>{r.clientName} ({r.clientCode})</td>
+                        <td>{r.pppoeUsername}</td>
+                        <td>{r.method}</td>
+                        <td><strong>{formatMoney(r.amountPaisa, lang)}</strong></td>
+                        <td>{formatMoney(r.discountPaisa, lang)}</td>
+                        <td>{r.receivedByName}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -532,9 +755,12 @@ function BillingDueInner() {
       )}
 
       {collectDueRow && (
-        <div className="modal-backdrop" onClick={() => setCollectDueRow(null)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "collectDueBtn")}: {collectDueRow.name}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "collectDueBtn")}: {collectDueRow.name}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setCollectDueRow(null)}>×</button>
+            </div>
             <p style={{ fontSize: 13, color: "var(--muted)" }}>
               {t(lang, "currentDueLabel")}: <strong>{formatMoney(collectDueRow.duePaisa, lang)}</strong> · {t(lang, "newDuePreview")}: <strong style={{ color: newDuePreview > 0 ? "var(--amber)" : "var(--green-600)" }}>{formatMoney(newDuePreview, lang)}</strong>
             </p>
@@ -588,9 +814,12 @@ function BillingDueInner() {
       )}
 
       {payReseller && (
-        <div className="modal-backdrop" onClick={() => setPayReseller(null)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "collectPaymentBtn")}: {payReseller.name}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "collectPaymentBtn")}: {payReseller.name}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setPayReseller(null)}>×</button>
+            </div>
             <p style={{ fontSize: 13, color: "var(--muted)" }}>
               {t(lang, "currentDueLabel")}: <strong>{formatMoney(payReseller.duePaisa, lang)}</strong> · {t(lang, "newDuePreview")}: <strong>{formatMoney(resellerNewDue, lang)}</strong>
             </p>

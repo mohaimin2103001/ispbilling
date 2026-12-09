@@ -1,4 +1,4 @@
-import { addExpense, createItemType, expenseMonth, getCashBalancePaisa, markSmsFailed, monthSummary, moveStock, profitByType, queueSms, sendTemplated, stockReport, tenantTx, walletBalance } from "@isp/db";
+import { addExpense, createItemType, expenseMonth, getCashBalancePaisa, markSmsFailed, monthlyProfitReport, monthSummary, moveStock, profitByType, queueSms, sendTemplated, stockReport, tenantTx, walletBalance } from "@isp/db";
 import { takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -86,8 +86,29 @@ accounts.post("/expenses", requirePermission("accounts.manage"), zValidator("jso
   return c.json({ id }, 201);
 });
 
-accounts.get("/expenses", requirePermission("accounts.view"), zValidator("query", z.object({ month })), async (c) =>
-  c.json(await tenantTx(c.get("deps").sql, c.get("user"), (tx) => expenseMonth(tx, c.req.valid("query").month))));
+accounts.get("/expenses", requirePermission("accounts.view"), zValidator("query", z.object({
+  month,
+  createdBy: z.string().uuid().optional(),
+  dateFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  dateTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  categoryId: z.string().uuid().optional(),
+})), async (c) => {
+  const q = c.req.valid("query");
+  return c.json(await tenantTx(c.get("deps").sql, c.get("user"), (tx) =>
+    expenseMonth(tx, q.month, {
+      createdBy: q.createdBy ?? null,
+      dateFrom: q.dateFrom ?? null,
+      dateTo: q.dateTo ?? null,
+      categoryId: q.categoryId ?? null,
+    }),
+  ));
+});
+
+accounts.get("/profit", requirePermission("accounts.view"), async (c) => {
+  const months = Math.min(36, Math.max(1, Number(c.req.query("months") ?? 12)));
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => monthlyProfitReport(tx, months));
+  return c.json({ items });
+});
 
 accounts.get("/summary", requirePermission("accounts.view"), zValidator("query", z.object({ month })), async (c) => {
   const u = c.get("user");

@@ -1,6 +1,7 @@
 "use client";
 import { formatMoney, formatNum } from "../../lib/format";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { CopyIdField } from "../../components/CopyIdBadge";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { t } from "../../lib/i18n";
@@ -34,6 +35,12 @@ interface ResellerItem {
   useOwnGateway?: boolean;
   hasOwnMikrotik?: boolean;
   permMikrotikAdd?: boolean;
+  isMacPartner?: boolean;
+  permCustomClientId?: boolean;
+  clientIdCustomName?: string | null;
+  clientIdStart?: string | null;
+  clientIdPrefix?: string | null;
+  promiseDays?: number;
   allowedRouterId?: string | null;
   allowedPackageIds?: string[];
   allowedOltIds?: string[];
@@ -76,6 +83,11 @@ export default function ResellersPage() {
   const [useOwnGateway, setUseOwnGateway] = useState(false);
   const [hasOwnMikrotik, setHasOwnMikrotik] = useState(false);
   const [permMikrotikAdd, setPermMikrotikAdd] = useState(false);
+  const [isMacPartner, setIsMacPartner] = useState(false);
+  const [permCustomClientId, setPermCustomClientId] = useState(false);
+  const [clientIdCustomName, setClientIdCustomName] = useState("");
+  const [clientIdStart, setClientIdStart] = useState("100");
+  const [promiseDays, setPromiseDays] = useState(0);
   const [allowedRouterId, setAllowedRouterId] = useState("");
   const [allowedPackageIds, setAllowedPackageIds] = useState<string[]>([]);
   const [allowedOltIds, setAllowedOltIds] = useState<string[]>([]);
@@ -108,6 +120,7 @@ export default function ResellersPage() {
     setPermEdit(true); setPermProfile(true); setPermBillingReports(true); setPermClients(true);
     setPermClientTransfer(false); setPermLoginAs(true); setPermCanAddOlt(true);
     setUseOwnGateway(false); setHasOwnMikrotik(false); setPermMikrotikAdd(false);
+    setIsMacPartner(false); setPermCustomClientId(false); setClientIdCustomName(""); setClientIdStart("100"); setPromiseDays(0);
     setAllowedRouterId(""); setAllowedPackageIds([]); setAllowedOltIds([]);
     setErr(null);
     setShowForm(true);
@@ -117,12 +130,15 @@ export default function ResellersPage() {
     setEditingId(r.id);
     setParentId(r.parentUserId ?? null);
     setName(r.name); setEmail(r.email); setPassword(""); setPhone(r.phone ?? ""); setAddress(r.address ?? ""); setNidNumber(r.nidNumber ?? "");
-    setMaxExtendDays(Math.min(3, r.maxExtendDays || 3)); setFreeLineLimit(r.freeLineLimit ?? 5); setMaxDiscountTaka(Math.round((r.maxDiscountPaisa || 0) / 100));
+    setMaxExtendDays(Math.min(5, r.maxExtendDays ?? 3)); setPromiseDays(r.promiseDays ?? 0);
+    setFreeLineLimit(r.freeLineLimit ?? 5); setMaxDiscountTaka(Math.round((r.maxDiscountPaisa || 0) / 100));
     setDocNid(!!r.docNid); setDocTradeLicense(!!r.docTradeLicense); setDocPhoto(!!r.docPhoto);
     setPermEdit(r.permEdit ?? true); setPermProfile(r.permProfile ?? true); setPermBillingReports(r.permBillingReports ?? true);
     setPermClients(r.permClients ?? true); setPermClientTransfer(!!r.permClientTransfer); setPermLoginAs(r.permLoginAs ?? true);
     setPermCanAddOlt(r.permCanAddOlt ?? true); setUseOwnGateway(!!r.useOwnGateway);
     setHasOwnMikrotik(!!r.hasOwnMikrotik); setPermMikrotikAdd(!!r.permMikrotikAdd);
+    setIsMacPartner(!!r.isMacPartner); setPermCustomClientId(!!r.permCustomClientId);
+    setClientIdCustomName(r.clientIdCustomName ?? ""); setClientIdStart(r.clientIdStart ?? "100");
     setAllowedRouterId(r.allowedRouterId ?? "");
     setAllowedPackageIds(r.allowedPackageIds ?? []);
     setAllowedOltIds(r.allowedOltIds ?? []);
@@ -139,26 +155,31 @@ export default function ResellersPage() {
         phone: phone || null,
         address: address || null,
         nidNumber: nidNumber || null,
-        maxExtendDays: Math.min(3, Math.max(1, maxExtendDays)),
+        maxExtendDays: Math.min(5, Math.max(0, maxExtendDays)),
+        promiseDays: Math.min(maxExtendDays, Math.max(0, promiseDays)),
         freeLineLimit: Math.min(5, Math.max(0, freeLineLimit)),
         maxDiscountTaka,
         docNid, docTradeLicense, docPhoto,
         permEdit, permProfile, permBillingReports, permClients,
         permClientTransfer, permLoginAs, permCanAddOlt, useOwnGateway,
-        hasOwnMikrotik, permMikrotikAdd: hasOwnMikrotik ? permMikrotikAdd : false,
+        hasOwnMikrotik, permMikrotikAdd: hasOwnMikrotik ? true : permMikrotikAdd,
+        isMacPartner,
+        permCustomClientId,
+        clientIdCustomName: clientIdCustomName || null,
+        clientIdStart: clientIdStart || null,
         allowedRouterId: allowedRouterId || null,
         allowedPackageIds: hasOwnMikrotik ? [] : allowedPackageIds,
         allowedOltIds,
       };
       if (editingId) {
         await api(`/v1/merchant/resellers/${editingId}`, { method: "PATCH", json: payload });
-        setMsg(`${name}: Updated ✓`);
+        setMsg(`${name}: ${t(lang, "updatedMsg")} ✓`);
       } else {
         await api("/v1/merchant/resellers", {
           method: "POST",
           json: { ...payload, email, password, role: parentId ? "sub_reseller" : "reseller", parentUserId: parentId },
         });
-        setMsg(`${name}: Created ✓`);
+        setMsg(`${name}: ${t(lang, "createdMsg")} ✓`);
       }
       setShowForm(false);
       load();
@@ -199,19 +220,19 @@ export default function ResellersPage() {
                   return n;
                 })}
               >
-                {isExp ? "▾" : "▸"} {subs.length}
+                {isExp ? "▾" : "▸"} {formatNum(subs.length, lang)}
               </button>
             )}
             <strong>{isSub ? `↳ ${r.name}` : r.name}</strong>
           </div>
           <div style={{ fontSize: 11.5, color: "var(--muted)", paddingLeft: isSub ? 22 : 0 }}>{r.email}</div>
         </td>
-        <td><span className="pill gray">{r.role}</span></td>
+        <td><span className="pill gray">{r.role === "sub_reseller" ? t(lang, "subResellerBadge") : t(lang, "resellerBadge")}</span></td>
         <td>{formatNum(r.clientCount, lang)}</td>
         <td>
           <span className={`pill ${docsCount === 3 ? "green" : "amber"}`}>{formatNum(docsCount, lang)}/{formatNum(3, lang)}</span>
         </td>
-        <td>{formatNum(r.maxExtendDays, lang)}d · {formatNum(r.freeLineLimit, lang)}</td>
+        <td>{formatNum(r.maxExtendDays, lang)}{t(lang, "daysShortUnit")} · {formatNum(r.freeLineLimit, lang)}</td>
         <td style={{ fontWeight: 700, color: r.balancePaisa > 0 ? "var(--red)" : "var(--green-600)" }}>
           {formatMoney(r.balancePaisa, lang)}
         </td>
@@ -227,14 +248,14 @@ export default function ResellersPage() {
               load();
             }}
           >
-            {r.panelStatus.toUpperCase()}
+            {r.panelStatus === "on" ? t(lang, "onStatusUpper") : t(lang, "offStatusUpper")}
           </button>
         </td>
         <td>
           <div style={{ display: "flex", gap: 6 }}>
             <button type="button" className="sc-btn" onClick={() => openEdit(r)}>{t(lang, "editBtn")}</button>
             {!isSub && (
-              <button type="button" className="sc-btn" onClick={() => openCreate(r.id)}>+ Sub</button>
+              <button type="button" className="sc-btn" onClick={() => openCreate(r.id)}>{t(lang, "subPrefixBtn")}</button>
             )}
             <button
               type="button"
@@ -267,9 +288,9 @@ export default function ResellersPage() {
               <th>{t(lang, "nameCol")}</th>
               <th>{t(lang, "roleLabel")}</th>
               <th>{t(lang, "clientsCountCol")}</th>
-              <th>Documents</th>
-              <th>Caps (1–3d)</th>
-              <th>Due Balance</th>
+              <th>{t(lang, "documentsCol")}</th>
+              <th>{t(lang, "capsCol")}</th>
+              <th>{t(lang, "dueBalanceCol")}</th>
               <th>{t(lang, "panelCol")}</th>
               <th>{t(lang, "actionsCol")}</th>
             </tr>
@@ -288,9 +309,13 @@ export default function ResellersPage() {
       </div>
 
       {showForm && (
-        <div className="modal-backdrop" onClick={() => setShowForm(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(680px, 96vw)", maxHeight: "92vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ marginBottom: 12 }}>{editingId ? "Edit Reseller" : parentId ? "Add Sub-Reseller" : t(lang, "addResellerTitle")}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>{editingId ? t(lang, "editResellerTitle") : parentId ? t(lang, "addSubResellerTitle") : t(lang, "addResellerTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowForm(false)}>×</button>
+            </div>
+            {editingId && <CopyIdField idValue={editingId} lang={lang} />}
             <form className="form" style={{ maxWidth: "100%" }} onSubmit={submitForm}>
               <div className="wiz-grid">
                 <label>{t(lang, "nameCol")} *<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
@@ -298,63 +323,80 @@ export default function ResellersPage() {
                 {!editingId && <label>{t(lang, "passwordMin10")} *<input required type="password" minLength={10} value={password} onChange={(e) => setPassword(e.target.value)} /></label>}
                 <label>{t(lang, "phone")}<input value={phone} onChange={(e) => setPhone(e.target.value)} /></label>
                 <label>{t(lang, "branchAddressLabel")}<input value={address} onChange={(e) => setAddress(e.target.value)} /></label>
-                <label>NID Number<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} /></label>
-                <label>Max Expire Extension (1–3 days)
+                <label>{t(lang, "nidNumberLabel")}<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} /></label>
+                <label>{t(lang, "promiseCapLabel")}
                   <select value={maxExtendDays} onChange={(e) => setMaxExtendDays(Number(e.target.value))}>
-                    <option value={1}>1 Day</option>
-                    <option value={2}>2 Days</option>
-                    <option value={3}>3 Days</option>
+                    {[0, 1, 2, 3, 4, 5].map((d) => <option key={d} value={d}>{formatNum(d, lang)} {t(lang, "daysShortUnit")}</option>)}
                   </select>
                 </label>
-                <label>Free Line Limit (0–5)<input type="number" min={0} max={5} value={freeLineLimit} onChange={(e) => setFreeLineLimit(Number(e.target.value))} /></label>
-                <label>Max Discount (৳)<input type="number" min={0} value={maxDiscountTaka} onChange={(e) => setMaxDiscountTaka(Number(e.target.value))} /></label>
+                <label>{t(lang, "promiseDaysLabel")}
+                  <input type="number" min={0} max={maxExtendDays} value={promiseDays} onChange={(e) => setPromiseDays(Number(e.target.value))} />
+                </label>
+                <label>{t(lang, "freeLineLimit05Label")}<input type="number" min={0} max={5} value={freeLineLimit} onChange={(e) => setFreeLineLimit(Number(e.target.value))} /></label>
+                <label>{t(lang, "maxDiscountTakaLabel")}<input type="number" min={0} value={maxDiscountTaka} onChange={(e) => setMaxDiscountTaka(Number(e.target.value))} /></label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permCustomClientId} onChange={(e) => setPermCustomClientId(e.target.checked)} />
+                  <span>{t(lang, "customClientIdLabel")} Series</span>
+                </label>
+                {permCustomClientId && (
+                  <>
+                    <label>Prefix / Custom ASCII Name<input value={clientIdCustomName} onChange={(e) => setClientIdCustomName(e.target.value)} placeholder="Himel -> H" /></label>
+                    <label>{t(lang, "clientIdStartLabel")}<input value={clientIdStart} onChange={(e) => setClientIdStart(e.target.value)} placeholder="100" /></label>
+                  </>
+                )}
               </div>
 
               {/* Point 37: Documents Checklist */}
               <div className="card" style={{ padding: 12 }}>
-                <strong>Documents Collected Checklist</strong>
+                <strong>{t(lang, "docsChecklistTitle")}</strong>
                 <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 8 }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docNid} onChange={(e) => setDocNid(e.target.checked)} /> NID Card</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docTradeLicense} onChange={(e) => setDocTradeLicense(e.target.checked)} /> Trade License</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docPhoto} onChange={(e) => setDocPhoto(e.target.checked)} /> Photo</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docNid} onChange={(e) => setDocNid(e.target.checked)} /> {t(lang, "nidCardLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docTradeLicense} onChange={(e) => setDocTradeLicense(e.target.checked)} /> {t(lang, "tradeLicenseLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docPhoto} onChange={(e) => setDocPhoto(e.target.checked)} /> {t(lang, "photoLabel")}</label>
                 </div>
               </div>
 
               {/* Points 38–41: Permission Matrix & MikroTik / Package / OLT Permit */}
               <div className="card" style={{ padding: 12 }}>
-                <strong>Permissions & Gateway</strong>
+                <strong>{t(lang, "permsGatewayTitle")}</strong>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8, fontSize: 13 }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permEdit} onChange={(e) => setPermEdit(e.target.checked)} /> Edit Client / Info</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permProfile} onChange={(e) => setPermProfile(e.target.checked)} /> Profile View</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permBillingReports} onChange={(e) => setPermBillingReports(e.target.checked)} /> Billing & Reports</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permClients} onChange={(e) => setPermClients(e.target.checked)} /> Client List Access</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permClientTransfer} onChange={(e) => setPermClientTransfer(e.target.checked)} /> Client Transfer / Return</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permLoginAs} onChange={(e) => setPermLoginAs(e.target.checked)} /> Login as Reseller</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permCanAddOlt} onChange={(e) => setPermCanAddOlt(e.target.checked)} /> Can Add Own OLT</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={useOwnGateway} onChange={(e) => setUseOwnGateway(e.target.checked)} /> Own Payment Gateway (else Merchant)</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permEdit} onChange={(e) => setPermEdit(e.target.checked)} /> {t(lang, "permEditClientLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permProfile} onChange={(e) => setPermProfile(e.target.checked)} /> {t(lang, "permProfileViewLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permBillingReports} onChange={(e) => setPermBillingReports(e.target.checked)} /> {t(lang, "permBillingReportsLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permClients} onChange={(e) => setPermClients(e.target.checked)} /> {t(lang, "permClientListLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permClientTransfer} onChange={(e) => setPermClientTransfer(e.target.checked)} /> {t(lang, "permTransferReturnLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permLoginAs} onChange={(e) => setPermLoginAs(e.target.checked)} /> {t(lang, "permLoginAsLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permCanAddOlt} onChange={(e) => setPermCanAddOlt(e.target.checked)} /> {t(lang, "permAddOltLabel")}</label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={useOwnGateway} onChange={(e) => setUseOwnGateway(e.target.checked)} /> {t(lang, "permOwnGatewayLabel")}</label>
                 </div>
               </div>
 
               <div className="card" style={{ padding: 12 }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={hasOwnMikrotik} onChange={(e) => setHasOwnMikrotik(e.target.checked)} />
-                  <strong>Reseller has own MikroTik?</strong>
-                </label>
+                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 8 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={isMacPartner} onChange={(e) => setIsMacPartner(e.target.checked)} />
+                    <strong>{t(lang, "macPartnerLabel")}</strong>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={hasOwnMikrotik} onChange={(e) => setHasOwnMikrotik(e.target.checked)} />
+                    <strong>{t(lang, "hasOwnMikrotikLabel")}</strong>
+                  </label>
+                </div>
 
                 {hasOwnMikrotik ? (
                   <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 8 }}>
                     <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permMikrotikAdd} onChange={(e) => setPermMikrotikAdd(e.target.checked)} />
-                    Grant MikroTik Add Permission (Package Permit hidden)
+                    {t(lang, "grantMikrotikAddMsg")}
                   </label>
                 ) : (
                   <div style={{ marginTop: 10 }}>
-                    <label>Step 1: Select Merchant Router for Package Permit
+                    <label>{t(lang, "step1SelectRouterLabel")}
                       <select value={allowedRouterId} onChange={(e) => setAllowedRouterId(e.target.value)}>
-                        <option value="">All Merchant Routers</option>
+                        <option value="">{t(lang, "allMerchantRoutersOpt")}</option>
                         {routers.map((rt) => <option key={rt.id} value={rt.id}>{rt.name}</option>)}
                       </select>
                     </label>
-                    <div style={{ fontSize: 12.5, fontWeight: 700, marginTop: 8 }}>Step 2: Package Permit</div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, marginTop: 8 }}>{t(lang, "step2PackagePermitLabel")}</div>
                     <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
                       {filteredRouterPackages.map((pk) => (
                         <label key={pk.id} style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5 }}>
@@ -368,7 +410,7 @@ export default function ResellersPage() {
 
                 {olts.length > 0 && (
                   <div style={{ marginTop: 10 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 700 }}>OLT Permit</div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700 }}>{t(lang, "oltPermitLabel")}</div>
                     <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
                       {olts.map((o) => (
                         <label key={o.id} style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5 }}>
@@ -391,9 +433,12 @@ export default function ResellersPage() {
       )}
 
       {payRow && (
-        <div className="modal-backdrop" onClick={() => setPayRow(null)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>{t(lang, "collectPaymentBtn")}: {payRow.name}</h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "collectPaymentBtn")}: {payRow.name}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setPayRow(null)}>×</button>
+            </div>
             <p style={{ fontSize: 13, color: "var(--muted)" }}>
               {t(lang, "currentDueLabel")}: <strong>{formatMoney(payRow.balancePaisa, lang)}</strong> · {t(lang, "newDuePreview")}:{" "}
               <strong>{formatMoney(Math.max(0, payRow.balancePaisa - Math.round((Number(payAmt) || 0) * 100)), lang)}</strong>
@@ -423,7 +468,7 @@ export default function ResellersPage() {
                 </select>
               </label>
               <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                {t(lang, "collectedByAutoLabel")}: <strong>{me?.name ?? "Staff"}</strong>
+                {t(lang, "collectedByAutoLabel")}: <strong>{me?.name ?? t(lang, "staffDefaultLabel")}</strong>
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setPayRow(null)}>{t(lang, "cancel")}</button>

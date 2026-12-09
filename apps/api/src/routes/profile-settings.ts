@@ -426,9 +426,10 @@ profileSettings.get("/settings/payment", requirePermission("settings.view"), asy
     const [tAccess] = await tx<{ gateway_access_enabled: boolean; pay_system_access_enabled: boolean }[]>`
       SELECT gateway_access_enabled, pay_system_access_enabled FROM tenants WHERE id = ${user.tenantId}`;
     const rawGateways = await tx<{
-      id: string; provider: string; enabled: boolean; sandbox: boolean; credentials_enc: Buffer | null; updatedAt: string;
+      id: string; provider: string; enabled: boolean; sandbox: boolean; fee_percent: string; fee_borne_by: string; credentials_enc: Buffer | null; updatedAt: string;
     }[]>`
-      SELECT id, provider, enabled, sandbox, credentials_enc, updated_at AS "updatedAt"
+      SELECT id, provider, enabled, sandbox, COALESCE(fee_percent, 0)::text AS fee_percent,
+             COALESCE(fee_borne_by, 'merchant') AS fee_borne_by, credentials_enc, updated_at AS "updatedAt"
       FROM payment_gateways ORDER BY provider`;
 
     const dek = rawGateways.some((g) => g.credentials_enc) ? await tenantDek(tx, user.tenantId, c.get("deps").kek) : null;
@@ -451,6 +452,8 @@ profileSettings.get("/settings/payment", requirePermission("settings.view"), asy
         provider: g.provider,
         enabled: g.enabled,
         sandbox: g.sandbox,
+        feePercent: Number(g.fee_percent ?? 0),
+        feeBorneBy: g.fee_borne_by ?? "merchant",
         hasCredentials: Boolean(g.credentials_enc),
         maskedMerchantId,
         maskedSecret,
@@ -481,6 +484,7 @@ profileSettings.put(
   zValidator("json", z.object({
     enabled: z.boolean(),
     sandbox: z.boolean().default(true),
+    feePercent: z.number().min(0).max(100).default(0),
     credentials: z.record(z.string(), z.string()).optional(),
   })),
   async (c) => {
@@ -505,11 +509,13 @@ profileSettings.put(
         credEnc = encrypt(JSON.stringify(b.credentials), dek);
       }
       await tx`
-        INSERT INTO payment_gateways (tenant_id, provider, enabled, sandbox, credentials_enc)
-        VALUES (${user.tenantId}, ${provider}, ${b.enabled}, ${b.sandbox}, ${credEnc})
+        INSERT INTO payment_gateways (tenant_id, provider, enabled, sandbox, fee_percent, fee_borne_by, credentials_enc)
+        VALUES (${user.tenantId}, ${provider}, ${b.enabled}, ${b.sandbox}, ${b.feePercent}, 'merchant', ${credEnc})
         ON CONFLICT (tenant_id, provider) DO UPDATE SET
           enabled = EXCLUDED.enabled,
           sandbox = EXCLUDED.sandbox,
+          fee_percent = EXCLUDED.fee_percent,
+          fee_borne_by = 'merchant',
           credentials_enc = COALESCE(EXCLUDED.credentials_enc, payment_gateways.credentials_enc),
           updated_at = now()`;
       await appendActivity(tx, user.tenantId, {
@@ -517,7 +523,105 @@ profileSettings.put(
         action: "settings.gateway_updated",
         entity: "payment_gateway",
         entityId: provider,
-        diff: { enabled: b.enabled, sandbox: b.sandbox },
+        diff: { enabled: b.enabled, sandbox: b.sandbox, feePercent: b.feePercent, feeBorneBy: "merchant" },
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+/** Part 2 & Part 3 — Global Client ID Start/Mode & Promise Days (0–5) Settings */
+profileSettings.get("/settings/client-id", requirePermission("settings.view"), async (c) => {
+  const user = c.get("user");
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [t] = await tx<{
+      client_id_start: string;
+      client_id_mode: string;
+      client_id_pppoe_allowed: boolean;
+      promise_days_cap: number;
+      merchant_promise_days: number;
+    }[]>`
+      SELECT client_id_start, client_id_mode, client_id_pppoe_allowed, promise_days_cap, merchant_promise_days
+      FROM tenants WHERE id = ${user.tenantId}`;
+    const [u] = await tx<{ promise_days: number; max_extend_days: number; role: string }[]>`
+      SELECT promise_days, max_extend_days, role FROM users WHERE id = ${user.userId}`;
+    const [rp] = await tx<{
+      perm_custom_client_id: boolean;
+      client_id_custom_name: string | null;
+      client_id_start: string | null;
+      client_id_prefix: string | null;
+    }[]>`
+      SELECT perm_custom_client_id, client_id_custom_name, client_id_start, client_id_prefix
+      FROM reseller_profiles WHERE user_id = ${user.userId}`;
+    return {
+      clientIdStart: t?.client_id_start ?? "100",
+      clientIdMode: (t?.client_id_mode ?? "series") as "series" | "pppoe",
+      clientIdPppoeAllowed: Boolean(t?.client_id_pppoe_allowed),
+      promiseDaysCap: t?.promise_days_cap ?? 5,
+      merchantPromiseDays: t?.merchant_promise_days ?? 0,
+      ownerPromiseDays: u?.role === "reseller" || u?.role === "sub_reseller" ? u.promise_days : (t?.merchant_promise_days ?? 0),
+      ownerPromiseCap: u?.role === "reseller" || u?.role === "sub_reseller" ? u.max_extend_days : (t?.promise_days_cap ?? 5),
+      resellerSeries: rp ? {
+        permitted: rp.perm_custom_client_id,
+        customName: rp.client_id_custom_name ?? "",
+        start: rp.client_id_start ?? "100",
+        prefix: rp.client_id_prefix ?? "",
+      } : null,
+    };
+  });
+  return c.json(out);
+});
+
+profileSettings.patch(
+  "/settings/client-id",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    clientIdStart: z.string().trim().min(1).max(30).optional(),
+    clientIdMode: z.enum(["series", "pppoe"]).optional(),
+    clientIdPppoeAllowed: z.boolean().optional(),
+    promiseDaysCap: z.number().int().min(0).max(5).optional(),
+    merchantPromiseDays: z.number().int().min(0).max(5).optional(),
+    ownerPromiseDays: z.number().int().min(0).max(5).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      if (user.role === "merchant") {
+        const [cur] = await tx<{ client_id_pppoe_allowed: boolean; promise_days_cap: number }[]>`
+          SELECT client_id_pppoe_allowed, promise_days_cap FROM tenants WHERE id = ${user.tenantId}`;
+        const nextAllowed = b.clientIdPppoeAllowed ?? Boolean(cur?.client_id_pppoe_allowed);
+        if (b.clientIdMode === "pppoe" && !nextAllowed) {
+          throw new HTTPException(403, { message: "PPPoE-as-Client-ID mode requires Super Admin permission" });
+        }
+        const nextCap = b.promiseDaysCap ?? cur?.promise_days_cap ?? 5;
+        const nextPromise = b.merchantPromiseDays ?? b.ownerPromiseDays;
+        if (nextPromise !== undefined && nextPromise > nextCap) {
+          throw new HTTPException(403, { message: `Promise Days cannot exceed cap (${nextCap})` });
+        }
+        await tx`
+          UPDATE tenants
+          SET client_id_start = COALESCE(${b.clientIdStart ?? null}, client_id_start),
+              client_id_mode = COALESCE(${b.clientIdMode ?? null}, client_id_mode),
+              client_id_pppoe_allowed = COALESCE(${b.clientIdPppoeAllowed ?? null}, client_id_pppoe_allowed),
+              promise_days_cap = COALESCE(${b.promiseDaysCap ?? null}, promise_days_cap),
+              merchant_promise_days = COALESCE(${nextPromise ?? null}, merchant_promise_days)
+          WHERE id = ${user.tenantId}`;
+      } else if (user.role === "reseller" || user.role === "sub_reseller") {
+        const val = b.ownerPromiseDays;
+        if (val !== undefined) {
+          const [u] = await tx<{ max_extend_days: number }[]>`SELECT max_extend_days FROM users WHERE id = ${user.userId}`;
+          const cap = u?.max_extend_days ?? 0;
+          if (val > cap) throw new HTTPException(403, { message: `Promise Days cannot exceed cap (${cap})` });
+          await tx`UPDATE users SET promise_days = ${val} WHERE id = ${user.userId}`;
+        }
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "settings.client_id_promise_updated",
+        entity: "tenant",
+        entityId: user.tenantId,
+        diff: b,
       });
     });
     return c.json({ ok: true });

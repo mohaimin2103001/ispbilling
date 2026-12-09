@@ -3,6 +3,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { BrandMark } from "../../components/BrandMark";
 import { api } from "../../lib/api";
+import { formatNum } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 export default function LoginPage() {
@@ -42,6 +43,7 @@ export default function LoginPage() {
         method: "POST",
         json: { email: f.get("email"), password: f.get("password"), rememberMe },
       });
+      await api("/v1/auth/preferences", { method: "PATCH", json: { lang } }).catch(() => {});
       router.replace("/");
     } catch (ex) {
       setErr((ex as Error).message);
@@ -75,7 +77,7 @@ export default function LoginPage() {
             {branding.companyName}
           </div>
           <div className="login-brand-sub" style={{ fontSize: 13, fontWeight: 600 }}>
-            ISP Billing & Network Management
+            {t(lang, "appTagline")}
           </div>
         </div>
       </div>
@@ -104,7 +106,7 @@ export default function LoginPage() {
 
       {/* Footer: Copyright + Business Name + Privacy Policy */}
       <footer className="login-footer" style={{ marginTop: 22, textAlign: "center", fontSize: 12.5 }}>
-        <span>© {new Date().getFullYear()} {branding.companyName} · All Rights Reserved · </span>
+        <span>© {formatNum(new Date().getFullYear(), lang)} {branding.companyName} · {t(lang, "allRightsReserved")} · </span>
         <button
           type="button"
           onClick={() => setShowPrivacy(true)}
@@ -115,14 +117,14 @@ export default function LoginPage() {
       </footer>
 
       {showPrivacy && (
-        <div className="modal-backdrop" onClick={() => setShowPrivacy(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 style={{ marginBottom: 8 }}>{t(lang, "privacyPolicy")}</h3>
             <p style={{ fontSize: 13.5, color: "var(--muted)" }}>
-              {branding.companyName} securely processes subscriber billing, connection logs, and payment audit trails exclusively for authorized ISP staff. Session cookies and access tokens remain encrypted and tenant-isolated.
+              {branding.companyName}: {t(lang, "privacyPolicyBody")}
             </p>
             <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
-              <button type="button" className="sc-btn primary" onClick={() => setShowPrivacy(false)}>OK</button>
+              <button type="button" className="sc-btn primary" onClick={() => setShowPrivacy(false)}>{t(lang, "okBtn")}</button>
             </div>
           </div>
         </div>

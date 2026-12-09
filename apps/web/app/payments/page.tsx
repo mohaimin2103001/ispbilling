@@ -1,8 +1,8 @@
 "use client";
-import { formatBDT } from "@isp/domain";
 import { useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { formatMoney, formatNum } from "../../lib/format";
 import { t } from "../../lib/i18n";
 import { useApi } from "../../lib/useApi";
 
@@ -41,8 +41,8 @@ export default function UnmatchedPage() {
           <tbody>
             {(data?.items ?? []).map((tItem) => (
               <tr key={tItem.id}>
-                <td>{tItem.provider}</td><td>{tItem.trxId}</td><td>{tItem.senderMsisdn ?? "—"}</td><td>{tItem.reference ?? "—"}</td>
-                <td>{formatBDT(Number(tItem.amountPaisa))}</td>
+                <td>{tItem.provider}</td><td>{tItem.trxId}</td><td>{tItem.senderMsisdn ? formatNum(tItem.senderMsisdn, lang) : "—"}</td><td>{tItem.reference ?? "—"}</td>
+                <td>{formatMoney(Number(tItem.amountPaisa), lang)}</td>
                 <td>
                   <select value={pick[tItem.id] ?? ""} onChange={(e) => setPick({ ...pick, [tItem.id]: e.target.value })}>
                     <option value="">{t(lang, "selectShort")}</option>

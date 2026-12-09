@@ -50,17 +50,8 @@ export function RechargeModal({
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // Coupon is enabled ONLY on bKash or Nagad (disabled on Cash)
-  const couponEnabled = method === "bkash_personal" || method === "nagad_personal";
-
-  useEffect(() => {
-    if (!couponEnabled && (discountPaisa > 0 || couponCode)) {
-      setDiscountPaisa(0);
-      setCouponCode("");
-      setCouponMsg(null);
-      setPaidTaka(String(Math.round(client.monthlyBillPaisa / 100)));
-    }
-  }, [method, couponEnabled, client.monthlyBillPaisa, discountPaisa, couponCode]);
+  // Part 10.1: Coupon allowed on ALL payment methods inside software
+  const couponEnabled = true;
 
   const applyCoupon = async () => {
     if (!couponEnabled || !couponCode.trim()) return;
@@ -124,7 +115,7 @@ export function RechargeModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop">
       <div className="modal-card" style={{ width: "min(560px, 96vw)", maxHeight: "92vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
           <h3 style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -176,17 +167,16 @@ export function RechargeModal({
             <div style={{ display: "flex", gap: 8 }}>
               <input
                 style={{ flex: 1 }}
-                disabled={!couponEnabled}
-                placeholder={couponEnabled ? t(lang, "couponCodeLabel") : t(lang, "couponOnlyMobile")}
+                placeholder={t(lang, "couponCodeLabel")}
                 value={couponCode}
                 onChange={(e) => setCouponCode(e.target.value)}
               />
-              <button type="button" className="sc-btn" disabled={!couponEnabled || !couponCode.trim()} onClick={applyCoupon}>
+              <button type="button" className="sc-btn" disabled={!couponCode.trim()} onClick={applyCoupon}>
                 {t(lang, "applyCouponBtn")}
               </button>
             </div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
-              {!couponEnabled ? t(lang, "couponOnlyMobile") : couponMsg ?? `${formatMoney(discountPaisa, lang)} · ${formatMoney(payablePaisa, lang)}`}
+              {couponMsg ?? `${formatMoney(discountPaisa, lang)} · ${formatMoney(payablePaisa, lang)}`}
             </div>
           </div>
 
@@ -227,8 +217,8 @@ export function RechargeModal({
           )}
 
           {method !== "cash" && (
-            <label>TrxID
-              <input value={trxId} onChange={(e) => setTrxId(e.target.value)} placeholder="TrxID..." />
+            <label>{t(lang, "trxIdLabel")}
+              <input value={trxId} onChange={(e) => setTrxId(e.target.value)} placeholder={t(lang, "trxIdLabel")} />
             </label>
           )}
 

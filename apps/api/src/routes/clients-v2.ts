@@ -1,12 +1,15 @@
 import { isResellerRole } from "@isp/authz";
-import { encrypt } from "@isp/crypto";
+import { decrypt, encrypt } from "@isp/crypto";
 import {
+  allocateClientCode,
   appendActivity,
   collectPaymentV2,
   createProRataFirstInvoice,
   enqueue,
   pushClientSecretLive,
   resolveHierarchyPath,
+  resolveOwnerPromiseDays,
+  syncClientFiberInventory,
   tenantTx,
 } from "@isp/db";
 import { computeFixedDateRenewal, dhakaToday, takaToPaisa } from "@isp/domain";
@@ -15,6 +18,15 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import {
+  BULK_CSV_HEADERS,
+  BULK_CSV_REJECTED_HEADERS,
+  isUuidLike,
+  normalizeBulkMobile,
+  parseBulkDate,
+  parseCsvMatrix,
+  serializeCsvDocument,
+} from "../lib/csv.js";
 import { getBranchScope, requirePermission, sanitizeForReseller } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
@@ -76,12 +88,16 @@ clientsV2.post(
     connectionType: z.enum(["pppoe", "mac"]).default("pppoe"),
     macAddress: z.string().max(32).nullable().optional(),
     routerId: z.string().uuid().nullable().optional(),
+    customClientId: z.string().trim().max(40).nullable().optional(),
     // Step 2 (all optional)
     popId: z.string().uuid().nullable().optional(),
     zoneId: z.string().uuid().nullable().optional(),
     areaId: z.string().uuid().nullable().optional(),
     subArea: z.string().max(120).nullable().optional(),
     address: z.string().max(300).nullable().optional(),
+    division: z.string().max(80).nullable().optional(),
+    district: z.string().max(80).nullable().optional(),
+    thana: z.string().max(80).nullable().optional(),
     nidNumber: z.string().max(24).nullable().optional(),
     photoDataUrl: z.string().max(2_000_000).nullable().optional(),
     nidDocBase64: z.string().max(4_000_000).nullable().optional(),
@@ -90,11 +106,17 @@ clientsV2.post(
     googleMapsLink: z.string().max(300).nullable().optional(),
     // Step 3 (all optional)
     billDay: z.number().int().min(1).max(31).optional(),
+    billingSystem: z.enum(["fixed_date", "date_to_date"]).default("fixed_date"),
     permanentDiscountTaka: z.number().nonnegative().default(0),
+    connectionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    connectionFeeTaka: z.number().nonnegative().default(0),
     clientType: z.enum(["regular", "vip", "free"]).default("regular"),
     resellerId: z.string().uuid().nullable().optional(),
+    subResellerId: z.string().uuid().nullable().optional(),
     onuVendor: z.string().max(64).nullable().optional(),
     onuMac: z.string().max(32).nullable().optional(),
+    homeRouterVendor: z.string().max(80).nullable().optional(),
+    homeRouterRemoteIp: z.string().max(64).nullable().optional(),
     fiberMetersUsed: z.number().int().nonnegative().nullable().optional(),
     notes: z.string().max(500).nullable().optional(),
   })),
@@ -102,7 +124,8 @@ clientsV2.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const branchId = getBranchScope(user);
-    const resellerId = isResellerRole(user.role) ? user.userId : (b.resellerId ?? null);
+    const resellerId = user.role === "reseller" ? user.userId : (isResellerRole(user.role) ? null : (b.resellerId ?? null));
+    const subResellerId = user.role === "sub_reseller" ? user.userId : (b.subResellerId ?? null);
     const billDay = b.billDay ?? Number(b.expireDate.slice(8, 10));
 
     let lat: number | null = null;
@@ -132,10 +155,15 @@ clientsV2.post(
         SELECT id, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
       if (!pkg) throw new HTTPException(400, { message: "package not found" });
 
-      const [cnt] = await tx<{ value: string }[]>`
-        INSERT INTO counters (tenant_id, name, value) VALUES (${user.tenantId}, 'client_code', 1)
-        ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
-      const code = `C-${String(Number(cnt!.value)).padStart(5, "0")}`;
+      const code = await allocateClientCode(tx, user.tenantId, {
+        pppoeUsername: b.pppoeUsername,
+        explicitCode: b.customClientId ?? null,
+        resellerId,
+        subResellerId,
+      }).catch((err: Error) => {
+        throw new HTTPException(409, { message: err.message });
+      });
+      const promiseDays = await resolveOwnerPromiseDays(tx, user.tenantId, resellerId, subResellerId);
 
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       const nidEnc = b.nidNumber ? encrypt(b.nidNumber, dek) : null;
@@ -152,21 +180,28 @@ clientsV2.post(
 
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
-          tenant_id, branch_id, reseller_id, router_id, pop_id, zone_id, area_id, sub_area,
-          code, name, phone, alt_phone, email, address, pppoe_username,
-          package_id, bill_day, expires_on, client_type, billing_system, creation_mode,
-          is_mac_user, mac_address, discount_paisa, latitude, longitude,
-          nid_enc, nid_last4, photo_data_url, nid_doc_enc, onu_vendor, onu_mac, fiber_meters_used, notes
+          tenant_id, branch_id, reseller_id, sub_reseller_id, router_id, pop_id, zone_id, area_id, sub_area,
+          code, name, phone, alt_phone, email, address, division, district, thana, pppoe_username,
+          package_id, bill_day, expires_on, grace_days, client_type, billing_system, creation_mode,
+          is_mac_user, mac_address, discount_paisa, connection_date, connection_fee_paisa,
+          latitude, longitude, google_maps_link,
+          nid_enc, nid_last4, photo_data_url, nid_doc_enc, onu_vendor, onu_mac,
+          home_router_vendor, home_router_remote_ip, fiber_meters_used, notes
         )
         VALUES (
-          ${user.tenantId}, ${resolved.branchId ?? branchId}, ${resellerId}, ${b.routerId ?? null}, ${resolved.popId},
-          ${resolved.zoneId}, ${resolved.areaId}, ${b.subArea ?? null},
+          ${user.tenantId}, ${resolved.branchId ?? branchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null},
+          ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${b.subArea ?? null},
           ${code}, ${b.name}, ${b.phone}, ${b.altPhone ?? null}, ${b.email ?? null}, ${b.address ?? null},
-          ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate},
-          ${b.clientType}, 'fixed_date', 'full',
+          ${b.division ?? null}, ${b.district ?? null}, ${b.thana ?? null},
+          ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate}, ${promiseDays},
+          ${b.clientType}, ${b.billingSystem}, 'full',
           ${b.connectionType === "mac"}, ${b.macAddress ?? null}, ${takaToPaisa(b.permanentDiscountTaka)},
-          ${lat}, ${lng}, ${nidEnc}, ${nidLast4}, ${b.photoDataUrl ?? null}, ${nidDocEnc},
-          ${b.onuVendor ?? null}, ${b.onuMac ?? null}, ${b.fiberMetersUsed ?? null}, ${b.notes ?? null}
+          ${b.connectionDate ?? null}::date, ${takaToPaisa(b.connectionFeeTaka)},
+          ${lat}, ${lng}, ${b.googleMapsLink ?? null},
+          ${nidEnc}, ${nidLast4}, ${b.photoDataUrl ?? null}, ${nidDocEnc},
+          ${b.onuVendor ?? null}, ${b.onuMac ?? null},
+          ${b.homeRouterVendor ?? null}, ${b.homeRouterRemoteIp ?? null},
+          ${b.fiberMetersUsed ?? null}, ${b.notes ?? null}
         )
         RETURNING id`;
 
@@ -175,22 +210,17 @@ clientsV2.post(
         INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
         VALUES (${cl!.id}, ${user.tenantId}, ${enc})`;
 
-      // Optional fiber deduction from Inventory if a Fiber item type exists
       if (b.fiberMetersUsed && b.fiberMetersUsed > 0) {
-        const [fiberType] = await tx<{ id: string }[]>`
-          SELECT id FROM item_types WHERE name ILIKE '%fiber%' LIMIT 1`;
-        if (fiberType) {
-          await tx`
-            INSERT INTO stock_ledger (tenant_id, item_type_id, delta, reason, client_id, actor_id)
-            VALUES (${user.tenantId}, ${fiberType.id}, ${-b.fiberMetersUsed}, 'client_install', ${cl!.id}, ${user.userId})`;
-        }
+        await syncClientFiberInventory(tx, user.tenantId, user.userId, cl!.id, 0, b.fiberMetersUsed);
       }
 
-      await enqueue(tx, user.tenantId, "net.provision_secret", {
-        clientId: cl!.id,
-        pppoeUsername: b.pppoeUsername,
-        profile: pkg.mikrotik_profile,
-      });
+      if (b.routerId) {
+        await enqueue(tx, user.tenantId, "net.provision_secret", {
+          clientId: cl!.id,
+          pppoeUsername: b.pppoeUsername,
+          profile: pkg.mikrotik_profile,
+        });
+      }
 
       let livePushed = false;
       if (b.routerId) {
@@ -237,7 +267,8 @@ clientsV2.post(
     phone: z.string().trim().min(10).max(20),
     packageId: z.string().uuid(),
     expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-    routerId: z.string().uuid().optional(),
+    routerId: z.string().uuid().nullable().optional(),
+    customClientId: z.string().trim().max(40).nullable().optional(),
     staticIp: z.string().optional(),
     clientType: z.enum(["regular", "free", "vip"]).default("regular"),
     billingSystem: z.enum(["fixed_date", "date_to_date"]).default("fixed_date"),
@@ -247,7 +278,8 @@ clientsV2.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const branchId = getBranchScope(user);
-    const resellerId = isResellerRole(user.role) ? user.userId : null;
+    const resellerId = user.role === "reseller" ? user.userId : null;
+    const subResellerId = user.role === "sub_reseller" ? user.userId : null;
     const billDay = Number(b.expireDate.slice(8, 10));
 
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
@@ -261,19 +293,24 @@ clientsV2.post(
         SELECT id, price_paisa, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
       if (!pkg) throw new HTTPException(400, { message: "package not found" });
 
-      const [cnt] = await tx<{ value: string }[]>`
-        INSERT INTO counters (tenant_id, name, value) VALUES (${user.tenantId}, 'client_code', 1)
-        ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
-      const code = `C-${String(Number(cnt!.value)).padStart(5, "0")}`;
+      const code = await allocateClientCode(tx, user.tenantId, {
+        pppoeUsername: b.pppoeUsername,
+        explicitCode: b.customClientId ?? null,
+        resellerId,
+        subResellerId,
+      }).catch((err: Error) => {
+        throw new HTTPException(409, { message: err.message });
+      });
+      const promiseDays = await resolveOwnerPromiseDays(tx, user.tenantId, resellerId, subResellerId);
 
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
-          tenant_id, branch_id, reseller_id, router_id, static_ip, code, name, phone, pppoe_username,
-          package_id, bill_day, expires_on, client_type, billing_system, creation_mode
+          tenant_id, branch_id, reseller_id, sub_reseller_id, router_id, static_ip, code, name, phone, pppoe_username,
+          package_id, bill_day, expires_on, grace_days, client_type, billing_system, creation_mode
         )
         VALUES (
-          ${user.tenantId}, ${branchId}, ${resellerId}, ${b.routerId ?? null}, ${b.staticIp ?? null}::inet,
-          ${code}, ${b.name}, ${b.phone}, ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate},
+          ${user.tenantId}, ${branchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null}, ${b.staticIp ?? null}::inet,
+          ${code}, ${b.name}, ${b.phone}, ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate}, ${promiseDays},
           ${b.clientType}, ${b.billingSystem}, 'less_info'
         )
         RETURNING id`;
@@ -288,11 +325,13 @@ clientsV2.post(
         await createProRataFirstInvoice(tx, user.tenantId, cl!.id, Number(pkg.price_paisa), dhakaToday(), billDay);
       }
 
-      await enqueue(tx, user.tenantId, "net.provision_secret", {
-        clientId: cl!.id,
-        pppoeUsername: b.pppoeUsername,
-        profile: pkg.mikrotik_profile,
-      });
+      if (b.routerId) {
+        await enqueue(tx, user.tenantId, "net.provision_secret", {
+          clientId: cl!.id,
+          pppoeUsername: b.pppoeUsername,
+          profile: pkg.mikrotik_profile,
+        });
+      }
 
       let livePushed = false;
       if (b.routerId) {
@@ -345,27 +384,41 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       : [];
     const specificUid = empScope?.specific_clients_only ? user.userId : null;
     const [cl] = await tx<Record<string, unknown>[]>`
-      SELECT c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "pppoeUsername",
+      SELECT c.id, c.code, c.name, c.phone, c.alt_phone AS "altPhone", c.email, c.address,
+             c.division, c.district, c.thana, c.sub_area AS "subArea", c.pppoe_username AS "pppoeUsername",
              c.branch_id AS "branchId", br.name AS "branchName",
              c.pop_id AS "popId", pop.name AS "popName",
              c.zone_id AS "zoneId", z.name AS "zoneName",
              c.area_id AS "areaId", a.name AS "areaName",
-             c.splitter_box_id AS "splitterBoxId",
+             c.splitter_box_id AS "splitterBoxId", sb.name AS "splitterBoxName",
+             c.reseller_id AS "resellerId", rs.name AS "resellerName",
+             c.sub_reseller_id AS "subResellerId", sr.name AS "subResellerName",
+             COALESCE(sr.name, rs.name, 'Merchant') AS "ownerName",
+             CASE WHEN c.sub_reseller_id IS NOT NULL THEN 'sub_reseller' WHEN c.reseller_id IS NOT NULL THEN 'reseller' ELSE 'merchant' END AS "ownerType",
              c.status, c.client_type AS "clientType", c.billing_system AS "billingSystem",
              c.creation_mode AS "creationMode", c.bill_day AS "billDay",
              c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
-             c.discount_paisa AS "discountPaisa", c.no_expire AS "noExpire",
+             c.discount_paisa AS "discountPaisa", c.grace_days AS "graceDays", c.no_expire AS "noExpire",
              c.is_blocked AS "isBlocked", c.is_inactive AS "isInactive",
              c.is_mac_user AS "isMacUser", c.mac_address AS "macAddress",
+             (COALESCE(c.is_mac_user, false) AND c.router_id IS NULL) AS "isMacNoRouter",
              c.is_online AS "isOnline", c.last_logout_at AS "lastLogoutAt",
              c.last_terminate_cause AS "lastTerminateCause",
              c.photo_data_url AS "photoDataUrl",
              (c.nid_doc_enc IS NOT NULL) AS "hasNidDoc",
+             c.nid_doc_enc AS "_nidDocEnc",
+             c.nid_last4 AS "nidLast4",
              c.trade_license_doc_base64 AS "tradeLicenseDocBase64",
              c.router_id AS "routerId",
              r.name AS "routerName",
-             c.latitude, c.longitude,
+             c.onu_vendor AS "onuVendor", c.onu_mac AS "onuMac",
+             c.home_router_vendor AS "homeRouterVendor", c.home_router_remote_ip AS "homeRouterRemoteIp",
+             c.fiber_meters_used AS "fiberMetersUsed", c.notes,
+             to_char(c.connection_date, 'YYYY-MM-DD') AS "connectionDate",
+             c.connection_fee_paisa AS "connectionFeePaisa",
+             c.latitude, c.longitude, c.google_maps_link AS "googleMapsLink",
              to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
+             ((c.expires_on - (now() AT TIME ZONE 'Asia/Dhaka')::date)::int) AS "dayLeft",
              to_char(c.due_run_until, 'YYYY-MM-DD') AS "dueRunUntil",
              p.id AS "packageId", p.name AS "packageName", p.price_paisa AS "packagePricePaisa",
              p.real_speed_mbps AS "realSpeedMbps", p.display_speed_mbps AS "displaySpeedMbps"
@@ -375,12 +428,35 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       LEFT JOIN pops pop ON pop.id = c.pop_id
       LEFT JOIN zones z ON z.id = c.zone_id
       LEFT JOIN areas a ON a.id = c.area_id
+      LEFT JOIN splitter_boxes sb ON sb.id = c.splitter_box_id
+      LEFT JOIN users rs ON rs.id = c.reseller_id
+      LEFT JOIN users sr ON sr.id = c.sub_reseller_id
       LEFT JOIN routers r ON r.id = c.router_id
       WHERE c.id = ${id} AND c.deleted_at IS NULL
         AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})
+        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope} OR c.sub_reseller_id = ${resellerScope})
         AND (${specificUid}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = ${specificUid} AND ec.client_id = c.id))`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
+
+    let nidDocDataUrl: string | null = null;
+    if (cl["_nidDocEnc"]) {
+      try {
+        const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+        nidDocDataUrl = decrypt(cl["_nidDocEnc"] as Buffer, dek).toString("utf8");
+      } catch {}
+    }
+    delete cl["_nidDocEnc"];
+    cl["nidDocDataUrl"] = nidDocDataUrl;
+
+    const ticketHistory = await tx`
+      SELECT t.id, t.ticket_no AS "ticketNo", tp.name AS topic, t.subject, t.status,
+             t.fiber_meters AS "fiberMeters", t.install_map_link AS "installMapLink",
+             t.onu_mac AS "onuMac", t.home_router_vendor AS "homeRouterVendor",
+             t.resolution_note AS "resolutionNote", t.created_at::text AS "createdAt"
+      FROM tickets t
+      JOIN ticket_topics tp ON tp.id = t.topic_id
+      WHERE t.client_id = ${id} AND t.deleted_at IS NULL
+      ORDER BY t.created_at DESC LIMIT 20`;
 
     const [onu] = await tx<{
       id: string;
@@ -538,6 +614,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       clientNotes,
       billPaisa: Number(curInv?.due_paisa ?? 0),
       activities,
+      tickets: ticketHistory,
       nav: { prevId: nav?.prev_id ?? null, nextId: nav?.next_id ?? null },
     };
   });
@@ -552,7 +629,9 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
 
   const lat = data.cl["latitude"] as number | null;
   const lng = data.cl["longitude"] as number | null;
-  const googleMapsUrl = lat != null && lng != null ? `https://www.google.com/maps?q=${lat},${lng}` : null;
+  const googleMapsUrl =
+    (data.cl["googleMapsLink"] as string | null) ??
+    (lat != null && lng != null ? `https://www.google.com/maps?q=${lat},${lng}` : null);
 
   const isOnline = Boolean(data.cl["isOnline"]);
   const terminateCause = (data.cl["lastTerminateCause"] as string | null) ?? null;
@@ -598,6 +677,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     onu: data.onu,
     opticalHistory: data.opticalHistory,
     payments: data.payments,
+    tickets: data.tickets,
     activities: data.activities,
     navigation: data.nav,
   });
@@ -828,10 +908,10 @@ clientsV2.post(
       let imported = 0;
       let skipped = 0;
       for (const item of items) {
-        const [cnt] = await tx<{ value: string }[]>`
-          INSERT INTO counters (tenant_id, name, value) VALUES (${user.tenantId}, 'client_code', 1)
-          ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1 RETURNING value`;
-        const code = `C-${String(Number(cnt!.value)).padStart(5, "0")}`;
+        const code = await allocateClientCode(tx, user.tenantId, {
+          pppoeUsername: item.pppoeUsername,
+          resellerId,
+        });
         const ins = await tx<{ id: string }[]>`
           INSERT INTO clients (
             tenant_id, branch_id, reseller_id, code, name, phone, pppoe_username,
@@ -1295,6 +1375,7 @@ clientsV2.post(
   requirePermission("clients.edit"),
   zValidator("json", z.object({
     resellerId: z.string().uuid().nullable().optional(),
+    subResellerId: z.string().uuid().nullable().optional(),
     popId: z.string().uuid().nullable().optional(),
     zoneId: z.string().uuid().nullable().optional(),
     areaId: z.string().uuid().nullable().optional(),
@@ -1304,15 +1385,22 @@ clientsV2.post(
     const user = c.get("user");
     const id = c.req.param("id");
     const b = c.req.valid("json");
-    if (b.resellerId === undefined && b.popId === undefined && b.zoneId === undefined && b.areaId === undefined) {
-      throw new HTTPException(400, { message: "resellerId, popId, zoneId, or areaId is required" });
+    if (b.resellerId === undefined && b.subResellerId === undefined && b.popId === undefined && b.zoneId === undefined && b.areaId === undefined) {
+      throw new HTTPException(400, { message: "Owner or hierarchy field is required" });
     }
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [prev] = await tx<{ reseller_id: string | null; pop_id: string | null; zone_id: string | null; area_id: string | null; branch_id: string | null }[]>`
-        SELECT reseller_id, pop_id, zone_id, area_id, branch_id FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      const [prev] = await tx<{ reseller_id: string | null; sub_reseller_id: string | null; pop_id: string | null; zone_id: string | null; area_id: string | null; branch_id: string | null; due_paisa: string }[]>`
+        SELECT reseller_id, sub_reseller_id, pop_id, zone_id, area_id, branch_id, due_paisa FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
       if (!prev) throw new HTTPException(404, { message: "client not found" });
 
-      const nextReseller = b.resellerId !== undefined ? b.resellerId : prev.reseller_id;
+      let nextReseller = b.resellerId !== undefined ? b.resellerId : prev.reseller_id;
+      let nextSubReseller = b.subResellerId !== undefined ? b.subResellerId : prev.sub_reseller_id;
+      if (b.subResellerId) {
+        const [sr] = await tx<{ parent_user_id: string | null }[]>`SELECT parent_user_id FROM users WHERE id = ${b.subResellerId}`;
+        if (sr?.parent_user_id) nextReseller = sr.parent_user_id;
+      } else if (b.resellerId === null) {
+        nextSubReseller = null;
+      }
       const hierarchyTouched = b.popId !== undefined || b.zoneId !== undefined || b.areaId !== undefined;
       const resolved = hierarchyTouched
         ? await resolveHierarchyPath(tx, user.tenantId, {
@@ -1324,9 +1412,11 @@ clientsV2.post(
           })
         : { branchId: prev.branch_id, popId: prev.pop_id, zoneId: prev.zone_id, areaId: prev.area_id };
 
+      // Part 5.1: Due travels with the client untouched
       await tx`
         UPDATE clients
         SET reseller_id = ${nextReseller},
+            sub_reseller_id = ${nextSubReseller},
             branch_id = COALESCE(${resolved.branchId}, branch_id),
             pop_id = ${resolved.popId},
             zone_id = ${resolved.zoneId},
@@ -1342,16 +1432,13 @@ clientsV2.post(
         diff: {
           fromResellerId: prev.reseller_id,
           toResellerId: nextReseller,
-          fromPopId: prev.pop_id,
-          toPopId: resolved.popId,
-          fromZoneId: prev.zone_id,
-          toZoneId: resolved.zoneId,
-          fromAreaId: prev.area_id,
-          toAreaId: resolved.areaId,
+          fromSubResellerId: prev.sub_reseller_id,
+          toSubResellerId: nextSubReseller,
+          dueCarriedPaisa: Number(prev.due_paisa),
           reason: b.reason ?? null,
         },
       });
-      return { ok: true, resellerId: nextReseller, popId: resolved.popId, zoneId: resolved.zoneId, areaId: resolved.areaId };
+      return { ok: true, resellerId: nextReseller, subResellerId: nextSubReseller, popId: resolved.popId, zoneId: resolved.zoneId, areaId: resolved.areaId };
     });
     return c.json(out);
   },
@@ -1426,17 +1513,32 @@ clientsV2.patch(
     name: z.string().trim().min(1).max(120).optional(),
     phone: z.string().trim().min(6).max(30).optional(),
     address: z.string().max(300).nullable().optional(),
+    division: z.string().max(80).nullable().optional(),
+    district: z.string().max(80).nullable().optional(),
+    thana: z.string().max(80).nullable().optional(),
     latitude: z.number().min(-90).max(90).nullable().optional(),
     longitude: z.number().min(-180).max(180).nullable().optional(),
+    googleMapsLink: z.string().max(300).nullable().optional(),
     popId: z.string().uuid().nullable().optional(),
     zoneId: z.string().uuid().nullable().optional(),
     areaId: z.string().uuid().nullable().optional(),
+    splitterBoxId: z.string().uuid().nullable().optional(),
+    onuVendor: z.string().max(64).nullable().optional(),
+    onuMac: z.string().max(32).nullable().optional(),
+    homeRouterVendor: z.string().max(80).nullable().optional(),
+    homeRouterRemoteIp: z.string().max(64).nullable().optional(),
+    fiberMetersUsed: z.number().min(0).max(100000).nullable().optional(),
+    notes: z.string().max(500).nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [prev] = await tx<{ fiber_meters_used: number | null }[]>`
+        SELECT fiber_meters_used FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      if (!prev) throw new HTTPException(404, { message: "client not found" });
+
       const hierarchyTouched = b.popId !== undefined || b.zoneId !== undefined || b.areaId !== undefined;
       let resolved: { branchId: string | null; popId: string | null; zoneId: string | null; areaId: string | null } | null = null;
       if (hierarchyTouched) {
@@ -1453,14 +1555,38 @@ clientsV2.patch(
         SET name = COALESCE(${b.name ?? null}, name),
             phone = COALESCE(${b.phone ?? null}, phone),
             address = COALESCE(${b.address ?? null}, address),
+            division = CASE WHEN ${b.division !== undefined} THEN ${b.division ?? null} ELSE division END,
+            district = CASE WHEN ${b.district !== undefined} THEN ${b.district ?? null} ELSE district END,
+            thana = CASE WHEN ${b.thana !== undefined} THEN ${b.thana ?? null} ELSE thana END,
             latitude = COALESCE(${b.latitude ?? null}, latitude),
             longitude = COALESCE(${b.longitude ?? null}, longitude),
+            google_maps_link = CASE WHEN ${b.googleMapsLink !== undefined} THEN ${b.googleMapsLink ?? null} ELSE google_maps_link END,
+            splitter_box_id = CASE WHEN ${b.splitterBoxId !== undefined} THEN ${b.splitterBoxId ?? null}::uuid ELSE splitter_box_id END,
+            onu_vendor = CASE WHEN ${b.onuVendor !== undefined} THEN ${b.onuVendor ?? null} ELSE onu_vendor END,
+            onu_mac = CASE WHEN ${b.onuMac !== undefined} THEN ${b.onuMac ?? null} ELSE onu_mac END,
+            home_router_vendor = CASE WHEN ${b.homeRouterVendor !== undefined} THEN ${b.homeRouterVendor ?? null} ELSE home_router_vendor END,
+            home_router_remote_ip = CASE WHEN ${b.homeRouterRemoteIp !== undefined} THEN ${b.homeRouterRemoteIp ?? null} ELSE home_router_remote_ip END,
+            fiber_meters_used = CASE WHEN ${b.fiberMetersUsed !== undefined} THEN ${b.fiberMetersUsed != null ? Math.round(b.fiberMetersUsed) : null} ELSE fiber_meters_used END,
+            notes = CASE WHEN ${b.notes !== undefined} THEN ${b.notes ?? null} ELSE notes END,
             branch_id = CASE WHEN ${hierarchyTouched}::boolean THEN COALESCE(${resolved?.branchId ?? null}::uuid, branch_id) ELSE branch_id END,
             pop_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.popId ?? null}::uuid ELSE pop_id END,
             zone_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.zoneId ?? null}::uuid ELSE zone_id END,
             area_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.areaId ?? null}::uuid ELSE area_id END,
             version = version + 1
         WHERE id = ${id} AND deleted_at IS NULL`;
+
+      // Part 8.3 & 14: Setting profile fiber meter drives Inventory deduction & 0 restores full meters
+      if (b.fiberMetersUsed !== undefined) {
+        await syncClientFiberInventory(
+          tx,
+          user.tenantId,
+          user.userId,
+          id,
+          Number(prev.fiber_meters_used ?? 0),
+          Number(b.fiberMetersUsed ?? 0),
+        );
+      }
+
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "client.edited",
@@ -1470,6 +1596,445 @@ clientsV2.patch(
       });
     });
     return c.json({ ok: true });
+  },
+);
+
+/* ───────── Part 1: Full 26-Column CSV Bulk Download & Upload (New + Edit) ───────── */
+
+clientsV2.get("/bulk-csv/template", requirePermission("clients.view"), async (c) => {
+  const csv = serializeCsvDocument(BULK_CSV_HEADERS, []);
+  c.header("Content-Type", "text/csv; charset=utf-8");
+  c.header("Content-Disposition", 'attachment; filename="clients_26col_template.csv"');
+  return c.body(csv);
+});
+
+clientsV2.get("/bulk-csv/export", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  const status = c.req.query("status") || null;
+  const rows = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+    const items = await tx<{
+      code: string;
+      pppoe_username: string;
+      pppoe_password_enc: Buffer | null;
+      package_id: string;
+      expires_on: string | null;
+      bill_day: number;
+      pop_id: string | null;
+      zone_id: string | null;
+      area_id: string | null;
+      splitter_box_id: string | null;
+      reseller_id: string | null;
+      sub_reseller_id: string | null;
+      name: string;
+      phone: string;
+      address: string | null;
+      nid_enc: Buffer | null;
+      division: string | null;
+      district: string | null;
+      thana: string | null;
+      latitude: number | null;
+      longitude: number | null;
+      is_mac_user: boolean;
+      connection_date: string | null;
+      connection_fee_paisa: string | null;
+      billing_system: string;
+      client_type: string;
+    }[]>`
+      SELECT c.code, c.pppoe_username::text, cs.pppoe_password_enc, c.package_id,
+             to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on, c.bill_day,
+             c.pop_id, c.zone_id, c.area_id, c.splitter_box_id,
+             c.reseller_id, c.sub_reseller_id, c.name, c.phone, c.address, c.nid_enc,
+             c.division, c.district, c.thana, c.latitude, c.longitude,
+             c.is_mac_user, to_char(c.connection_date, 'YYYY-MM-DD') AS connection_date,
+             c.connection_fee_paisa::text, c.billing_system, c.client_type
+      FROM clients c
+      LEFT JOIN client_secrets cs ON cs.client_id = c.id
+      WHERE c.tenant_id = ${user.tenantId}
+        AND c.deleted_at IS NULL
+        AND (${status}::text IS NULL OR c.status = ${status})
+      ORDER BY c.created_at DESC`;
+
+    return items.map((r) => {
+      let pw = "";
+      if (r.pppoe_password_enc) {
+        try { pw = decrypt(r.pppoe_password_enc, dek).toString("utf8"); } catch {}
+      }
+      let nid = "";
+      if (r.nid_enc) {
+        try { nid = decrypt(r.nid_enc, dek).toString("utf8"); } catch {}
+      }
+      return [
+        r.code,
+        r.pppoe_username,
+        pw,
+        r.package_id,
+        r.expires_on ?? "",
+        r.bill_day,
+        r.pop_id ?? "",
+        r.zone_id ?? "",
+        r.area_id ?? "",
+        r.splitter_box_id ?? "",
+        r.reseller_id ?? "",
+        r.sub_reseller_id ?? "",
+        r.name,
+        r.phone,
+        r.address ?? "",
+        nid,
+        r.division ?? "",
+        r.district ?? "",
+        r.thana ?? "",
+        r.latitude ?? "",
+        r.longitude ?? "",
+        r.is_mac_user ? "mac" : "pppoe",
+        r.connection_date ?? "",
+        r.connection_fee_paisa ? Math.round(Number(r.connection_fee_paisa) / 100) : 0,
+        r.billing_system,
+        r.client_type,
+      ];
+    });
+  });
+
+  const csv = serializeCsvDocument(BULK_CSV_HEADERS, rows);
+  c.header("Content-Type", "text/csv; charset=utf-8");
+  c.header("Content-Disposition", 'attachment; filename="clients_26col_export.csv"');
+  return c.body(csv);
+});
+
+clientsV2.post(
+  "/bulk-csv/upload",
+  requirePermission("clients.create"),
+  zValidator("json", z.object({
+    mode: z.enum(["new", "edit"]),
+    csvText: z.string().min(1).max(10_000_000),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const { mode, csvText } = c.req.valid("json");
+    const branchScope = getBranchScope(user);
+
+    const matrix = parseCsvMatrix(csvText);
+    if (matrix.length === 0) {
+      throw new HTTPException(400, { message: "CSV file is empty" });
+    }
+    const firstLower = matrix[0]!.map((h) => h.toLowerCase());
+    const hasHeader = firstLower.some((h) => h.includes("pppoe username") || h.includes("client id"));
+    const dataRows = hasHeader ? matrix.slice(1) : matrix;
+
+    const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+      const pkgRows = await tx<{ id: string }[]>`SELECT id FROM packages WHERE tenant_id = ${user.tenantId}`;
+      const popRows = await tx<{ id: string; branch_id: string | null }[]>`SELECT id, branch_id FROM pops WHERE tenant_id = ${user.tenantId}`;
+      const zoneRows = await tx<{ id: string; pop_id: string }[]>`SELECT id, pop_id FROM zones WHERE tenant_id = ${user.tenantId}`;
+      const areaRows = await tx<{ id: string; zone_id: string }[]>`SELECT id, zone_id FROM areas WHERE tenant_id = ${user.tenantId}`;
+      const boxRows = await tx<{ id: string; name: string }[]>`SELECT id, name FROM splitter_boxes WHERE tenant_id = ${user.tenantId}`;
+      const resRows = await tx<{ id: string; role: string; parent_user_id: string | null }[]>`
+        SELECT id, role, parent_user_id FROM users WHERE tenant_id = ${user.tenantId} AND role IN ('reseller', 'sub_reseller', 'retailer')`;
+
+      const validPkgs = new Set(pkgRows.map((x) => x.id));
+      const popMap = new Map(popRows.map((x) => [x.id, x]));
+      const validZones = new Set(zoneRows.map((x) => x.id));
+      const validAreas = new Set(areaRows.map((x) => x.id));
+      const validBoxes = new Set(boxRows.map((x) => x.id));
+      const boxByName = new Map(boxRows.map((x) => [x.name.toLowerCase(), x.id]));
+      const resMap = new Map(resRows.map((x) => [x.id, x]));
+
+      const existingClients = await tx<{ id: string; code: string; pppoe_username: string }[]>`
+        SELECT id, code, pppoe_username::text FROM clients WHERE tenant_id = ${user.tenantId}`;
+      const seenCodes = new Set(existingClients.map((cl) => cl.code));
+      const existingByPppoe = new Map(existingClients.map((cl) => [cl.pppoe_username.toLowerCase(), cl]));
+      const batchSeenPppoe = new Set<string>();
+
+      const approvedRows: string[][] = [];
+      const rejectedRows: { row: string[]; reason: string }[] = [];
+
+      for (const rawCells of dataRows) {
+        const row = Array.from({ length: 26 }, (_, idx) => (rawCells[idx] ?? "").trim());
+        const clientIdCell = row[0] ?? "";
+        const pppoeUser = row[1] ?? "";
+        const pppoePass = row[2] ?? "";
+        const pkgIdCell = row[3] ?? "";
+        const expireCell = row[4] ?? "";
+        const billDayCell = row[5] ?? "";
+        const popIdCell = row[6] ?? "";
+        const zoneIdCell = row[7] ?? "";
+        const areaIdCell = row[8] ?? "";
+        const boxCell = row[9] ?? "";
+        const resellerIdCell = row[10] ?? "";
+        const subResellerIdCell = row[11] ?? "";
+        const clientName = row[12] ?? "";
+        const mobileCell = row[13] ?? "";
+        const addressCell = row[14] ?? "";
+        const nidCell = row[15] ?? "";
+        const divisionCell = row[16] ?? "";
+        const districtCell = row[17] ?? "";
+        const thanaCell = row[18] ?? "";
+        const latCell = row[19] ?? "";
+        const lngCell = row[20] ?? "";
+        const connTypeCell = row[21] ?? "";
+        const connDateCell = row[22] ?? "";
+        const connFeeCell = row[23] ?? "";
+        const billTypeCell = row[24] ?? "";
+        const clientTypeCell = row[25] ?? "";
+
+        const failRow = (reason: string) => {
+          rejectedRows.push({ row, reason });
+        };
+
+        if (!pppoeUser) {
+          failRow("PPPoE Username* is mandatory");
+          continue;
+        }
+        const unameKey = pppoeUser.toLowerCase();
+
+        // Date, Mobile & Reference validation helpers
+        let parsedExpire: string | null = null;
+        if (expireCell) {
+          parsedExpire = parseBulkDate(expireCell);
+          if (!parsedExpire) {
+            failRow(`Invalid Expire Date "${expireCell}" (expected YYYY-MM-DD / DD-MM-YYYY / DD/MM/YYYY)`);
+            continue;
+          }
+        }
+        let parsedConnDate: string | null = null;
+        if (connDateCell) {
+          parsedConnDate = parseBulkDate(connDateCell);
+          if (!parsedConnDate) {
+            failRow(`Invalid Connection Date "${connDateCell}"`);
+            continue;
+          }
+        }
+        let parsedBillDay: number | null = null;
+        if (billDayCell) {
+          const n = Number(billDayCell);
+          if (!Number.isInteger(n) || n < 1 || n > 31) {
+            failRow(`Invalid Billing Cycle Date "${billDayCell}" (must be 1–31)`);
+            continue;
+          }
+          parsedBillDay = n;
+        }
+
+        let normMobile = "";
+        if (mobileCell) {
+          const m = normalizeBulkMobile(mobileCell);
+          if (m === null) {
+            failRow(`Invalid Mobile "${mobileCell}" (must be 11 digits starting 01)`);
+            continue;
+          }
+          normMobile = m;
+        }
+
+        if (pkgIdCell && (!isUuidLike(pkgIdCell) || !validPkgs.has(pkgIdCell))) {
+          failRow(`Package ID "${pkgIdCell}" not found`);
+          continue;
+        }
+        if (popIdCell && (!isUuidLike(popIdCell) || !popMap.has(popIdCell))) {
+          failRow(`POP ID "${popIdCell}" not found`);
+          continue;
+        }
+        if (zoneIdCell && (!isUuidLike(zoneIdCell) || !validZones.has(zoneIdCell))) {
+          failRow(`Zone ID "${zoneIdCell}" not found`);
+          continue;
+        }
+        if (areaIdCell && (!isUuidLike(areaIdCell) || !validAreas.has(areaIdCell))) {
+          failRow(`Area ID "${areaIdCell}" not found`);
+          continue;
+        }
+        let resolvedBoxId: string | null = null;
+        if (boxCell) {
+          if (isUuidLike(boxCell)) {
+            if (!validBoxes.has(boxCell)) { failRow(`Box ID "${boxCell}" not found`); continue; }
+            resolvedBoxId = boxCell;
+          } else {
+            const matchedBox = boxByName.get(boxCell.toLowerCase());
+            if (!matchedBox) { failRow(`Box "${boxCell}" not found`); continue; }
+            resolvedBoxId = matchedBox;
+          }
+        }
+        if (resellerIdCell && (!isUuidLike(resellerIdCell) || !resMap.has(resellerIdCell))) {
+          failRow(`Reseller ID "${resellerIdCell}" not found`);
+          continue;
+        }
+        if (subResellerIdCell) {
+          if (!isUuidLike(subResellerIdCell) || !resMap.has(subResellerIdCell)) {
+            failRow(`Sub-Reseller ID "${subResellerIdCell}" not found`);
+            continue;
+          }
+          if (!resellerIdCell) {
+            failRow("Reseller ID + Sub-Reseller ID are both mandatory when assigning a Sub-Reseller");
+            continue;
+          }
+        }
+
+        if (mode === "new") {
+          if (batchSeenPppoe.has(unameKey)) {
+            failRow(`Duplicate PPPoE Username "${pppoeUser}" in upload`);
+            continue;
+          }
+          if (existingByPppoe.has(unameKey)) {
+            failRow(`PPPoE Username "${pppoeUser}" already exists in software`);
+            continue;
+          }
+          if (!pppoePass) { failRow("PPPoE Password* is mandatory"); continue; }
+          if (!pkgIdCell) { failRow("Package ID* is mandatory"); continue; }
+          if (!parsedExpire) { failRow("Expire Date* is mandatory"); continue; }
+          if (!parsedBillDay) { failRow("Billing Cycle Date* is mandatory"); continue; }
+          if (!popIdCell) { failRow("POP ID* is mandatory"); continue; }
+          if ((user.role === "reseller" || user.role === "sub_reseller") && !resellerIdCell) {
+            failRow("Reseller ID is mandatory for reseller clients");
+            continue;
+          }
+          if (user.role === "sub_reseller" && !subResellerIdCell) {
+            failRow("Sub-Reseller ID is mandatory for sub-reseller clients");
+            continue;
+          }
+          if (clientIdCell && seenCodes.has(clientIdCell)) {
+            failRow(`Duplicate Client ID "${clientIdCell}"`);
+            continue;
+          }
+
+          try {
+            const effResellerId = resellerIdCell || (user.role === "reseller" ? user.userId : null);
+            const effSubId = subResellerIdCell || (user.role === "sub_reseller" ? user.userId : null);
+            const code = await allocateClientCode(tx, user.tenantId, {
+              pppoeUsername: pppoeUser,
+              explicitCode: clientIdCell || null,
+              resellerId: effResellerId,
+              subResellerId: effSubId,
+            });
+            const promiseDays = await resolveOwnerPromiseDays(tx, user.tenantId, effResellerId, effSubId);
+            const resolvedPop = popMap.get(popIdCell);
+            const latNum = latCell && !Number.isNaN(Number(latCell)) ? Number(latCell) : null;
+            const lngNum = lngCell && !Number.isNaN(Number(lngCell)) ? Number(lngCell) : null;
+            const isMac = connTypeCell.toLowerCase() === "mac";
+            const cType = ["regular", "free", "vip"].includes(clientTypeCell.toLowerCase()) ? clientTypeCell.toLowerCase() : "regular";
+            const bSys = billTypeCell.toLowerCase() === "date_to_date" ? "date_to_date" : "fixed_date";
+            const connFeePaisa = connFeeCell && Number(connFeeCell) > 0 ? takaToPaisa(Number(connFeeCell)) : 0;
+
+            const [cl] = await tx<{ id: string }[]>`
+              INSERT INTO clients (
+                tenant_id, branch_id, pop_id, zone_id, area_id, splitter_box_id,
+                reseller_id, sub_reseller_id, router_id,
+                code, name, phone, address, division, district, thana,
+                latitude, longitude, pppoe_username, package_id,
+                bill_day, expires_on, grace_days, is_mac_user, connection_date,
+                connection_fee_paisa, billing_system, client_type,
+                nid_enc, nid_last4, approval_status
+              )
+              VALUES (
+                ${user.tenantId}, ${resolvedPop?.branch_id ?? branchScope}, ${popIdCell},
+                ${zoneIdCell || null}, ${areaIdCell || null}, ${resolvedBoxId},
+                ${effResellerId}, ${effSubId}, NULL,
+                ${code}, ${clientName || ""}, ${normMobile}, ${addressCell || null},
+                ${divisionCell || null}, ${districtCell || null}, ${thanaCell || null},
+                ${latNum}, ${lngNum}, ${pppoeUser}, ${pkgIdCell},
+                ${parsedBillDay}, ${parsedExpire}::date, ${promiseDays}, ${isMac},
+                ${parsedConnDate}::date, ${connFeePaisa}, ${bSys}, ${cType},
+                ${nidCell ? encrypt(nidCell, dek) : null}, ${nidCell ? nidCell.slice(-4) : null}, 'approved'
+              )
+              RETURNING id`;
+            await tx`
+              INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+              VALUES (${cl!.id}, ${user.tenantId}, ${encrypt(pppoePass, dek)})`;
+
+            batchSeenPppoe.add(unameKey);
+            seenCodes.add(code);
+            existingByPppoe.set(unameKey, { id: cl!.id, code, pppoe_username: pppoeUser });
+            const outRow = [...row];
+            outRow[0] = code;
+            outRow[13] = normMobile;
+            approvedRows.push(outRow);
+          } catch (ex) {
+            failRow(ex instanceof Error ? ex.message : "Insert failed");
+          }
+        } else {
+          // mode === 'edit'
+          const target = existingByPppoe.get(unameKey);
+          if (!target) {
+            failRow("client not found");
+            continue;
+          }
+          if (clientIdCell && clientIdCell !== target.code && seenCodes.has(clientIdCell)) {
+            failRow(`Duplicate Client ID "${clientIdCell}"`);
+            continue;
+          }
+          try {
+            const latNum = latCell && !Number.isNaN(Number(latCell)) ? Number(latCell) : null;
+            const lngNum = lngCell && !Number.isNaN(Number(lngCell)) ? Number(lngCell) : null;
+            const connFeePaisa = connFeeCell ? takaToPaisa(Math.max(0, Number(connFeeCell) || 0)) : null;
+            const nextConnMac = connTypeCell ? connTypeCell.toLowerCase() === "mac" : null;
+            const nextBillSys = billTypeCell ? (billTypeCell.toLowerCase() === "date_to_date" ? "date_to_date" : "fixed_date") : null;
+            const nextClientType = clientTypeCell && ["regular", "free", "vip"].includes(clientTypeCell.toLowerCase()) ? clientTypeCell.toLowerCase() : null;
+
+            await tx`
+              UPDATE clients
+              SET code = COALESCE(NULLIF(${clientIdCell}, ''), code),
+                  package_id = COALESCE(${pkgIdCell || null}::uuid, package_id),
+                  expires_on = COALESCE(${parsedExpire}::date, expires_on),
+                  bill_day = COALESCE(${parsedBillDay}, bill_day),
+                  pop_id = COALESCE(${popIdCell || null}::uuid, pop_id),
+                  zone_id = COALESCE(${zoneIdCell || null}::uuid, zone_id),
+                  area_id = COALESCE(${areaIdCell || null}::uuid, area_id),
+                  splitter_box_id = COALESCE(${resolvedBoxId}::uuid, splitter_box_id),
+                  reseller_id = COALESCE(${resellerIdCell || null}::uuid, reseller_id),
+                  sub_reseller_id = COALESCE(${subResellerIdCell || null}::uuid, sub_reseller_id),
+                  name = COALESCE(NULLIF(${clientName}, ''), name),
+                  phone = COALESCE(NULLIF(${normMobile}, ''), phone),
+                  address = COALESCE(NULLIF(${addressCell}, ''), address),
+                  division = COALESCE(NULLIF(${divisionCell}, ''), division),
+                  district = COALESCE(NULLIF(${districtCell}, ''), district),
+                  thana = COALESCE(NULLIF(${thanaCell}, ''), thana),
+                  latitude = COALESCE(${latNum}, latitude),
+                  longitude = COALESCE(${lngNum}, longitude),
+                  is_mac_user = COALESCE(${nextConnMac}, is_mac_user),
+                  connection_date = COALESCE(${parsedConnDate}::date, connection_date),
+                  connection_fee_paisa = COALESCE(${connFeePaisa}, connection_fee_paisa),
+                  billing_system = COALESCE(${nextBillSys}, billing_system),
+                  client_type = COALESCE(${nextClientType}, client_type),
+                  nid_enc = COALESCE(${nidCell ? encrypt(nidCell, dek) : null}, nid_enc),
+                  nid_last4 = COALESCE(${nidCell ? nidCell.slice(-4) : null}, nid_last4),
+                  version = version + 1
+              WHERE id = ${target.id}`;
+            if (pppoePass) {
+              await tx`
+                INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+                VALUES (${target.id}, ${user.tenantId}, ${encrypt(pppoePass, dek)})
+                ON CONFLICT (client_id) DO UPDATE SET pppoe_password_enc = EXCLUDED.pppoe_password_enc`;
+            }
+            if (clientIdCell && clientIdCell !== target.code) {
+              seenCodes.delete(target.code);
+              seenCodes.add(clientIdCell);
+              target.code = clientIdCell;
+            }
+            const outRow = [...row];
+            outRow[0] = target.code;
+            approvedRows.push(outRow);
+          } catch (ex) {
+            failRow(ex instanceof Error ? ex.message : "Update failed");
+          }
+        }
+      }
+
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: `clients.bulk_csv_${mode}`,
+        entity: "client",
+        diff: { approvedCount: approvedRows.length, rejectedCount: rejectedRows.length },
+      });
+
+      return {
+        mode,
+        totalRows: dataRows.length,
+        approvedCount: approvedRows.length,
+        rejectedCount: rejectedRows.length,
+        approvedRows,
+        rejectedRows,
+        approvedCsv: serializeCsvDocument(BULK_CSV_HEADERS, approvedRows),
+        rejectedCsv: serializeCsvDocument(BULK_CSV_REJECTED_HEADERS, rejectedRows.map((x) => [...x.row, x.reason])),
+      };
+    });
+
+    return c.json(result);
   },
 );
 

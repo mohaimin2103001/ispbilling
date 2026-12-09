@@ -1,12 +1,11 @@
 "use client";
-import { formatBDT } from "@isp/domain";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { DateInput } from "../components/DateInput";
 import { Shell, useAppShell } from "../components/Shell";
 import { api } from "../lib/api";
-import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../lib/format";
+import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatPercent, formatPriorityLabel, formatStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 
 interface RouterSummary {
@@ -220,30 +219,30 @@ export default function DashboardPage() {
           <div className="stats">
             <Link className="stat clickable" href="/collect/">
               <div className="label">{t(lang, "todayCollection")}</div>
-              <div className="num">{formatBDT(d.todayCollectionPaisa)}</div>
+              <div className="num">{formatMoney(d.todayCollectionPaisa, lang)}</div>
             </Link>
             <Link className="stat clickable" href="/clients/">
               <div className="label">{t(lang, "totalClients")}</div>
-              <div className="num">{d.totalClients}</div>
-              <div className="sub">{t(lang, "billingClientsSub")}: {d.billingClients}</div>
+              <div className="num">{formatNum(d.totalClients, lang)}</div>
+              <div className="sub">{t(lang, "billingClientsSub")}: {formatNum(d.billingClients, lang)}</div>
             </Link>
             <Link className="stat clickable" href="/clients/?status=active">
               <div className="label">{t(lang, "active")}</div>
-              <div className="num">{d.activeClients}</div>
+              <div className="num">{formatNum(d.activeClients, lang)}</div>
             </Link>
             <Link className="stat clickable" href="/clients/?status=online">
               <div className="label">{t(lang, "onlineOffline")}</div>
-              <div className="num">{d.onlineClients} / {d.offlineClients}</div>
+              <div className="num">{formatNum(d.onlineClients, lang)} / {formatNum(d.offlineClients, lang)}</div>
             </Link>
             <Link className="stat clickable" href="/clients/?status=expired">
               <div className="label">{t(lang, "expiredCard")}</div>
-              <div className="num" style={{ color: "var(--red)" }}>{d.expiredClients}</div>
+              <div className="num" style={{ color: "var(--red)" }}>{formatNum(d.expiredClients, lang)}</div>
               <div className="sub">{t(lang, "expiredHint")}</div>
             </Link>
             <Link className="stat clickable" href="/clients/?status=due">
               <div className="label">{t(lang, "dueCard")}</div>
-              <div className="num" style={{ color: "var(--amber)" }}>{d.dueClients}</div>
-              <div className="sub">{t(lang, "dueHint")} · {t(lang, "totalDue")}: {formatBDT(d.totalDuePaisa)}</div>
+              <div className="num" style={{ color: "var(--amber)" }}>{formatNum(d.dueClients, lang)}</div>
+              <div className="sub">{t(lang, "dueHint")} · {t(lang, "totalDue")}: {formatMoney(d.totalDuePaisa, lang)}</div>
             </Link>
           </div>
 
@@ -252,7 +251,7 @@ export default function DashboardPage() {
             <div className="card" style={{ marginBottom: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
                 <div>
-                  <h3 style={{ margin: 0 }}>{t(lang, "targetVsAchievement")} ({lang === "bn" ? formatNum(d.targetVsAchievement.month, lang) : d.targetVsAchievement.month})</h3>
+                  <h3 style={{ margin: 0 }}>{t(lang, "targetVsAchievement")} ({formatNum(d.targetVsAchievement.month, lang)})</h3>
                   <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
                     {t(lang, "billableUsersLabel")}: <strong>{formatNum(d.targetVsAchievement.billableClients, lang)}</strong>
                   </div>
@@ -261,7 +260,7 @@ export default function DashboardPage() {
                   <span>{t(lang, "targetLabel")}: <strong>{formatMoney(d.targetVsAchievement.targetPaisa, lang)}</strong></span>
                   <span style={{ color: "var(--green-600)" }}>{t(lang, "achievedLabel")}: <strong>{formatMoney(d.targetVsAchievement.achievedPaisa, lang)}</strong></span>
                   <span style={{ color: "var(--amber)" }}>{t(lang, "remainingLabel")}: <strong>{formatMoney(d.targetVsAchievement.remainingPaisa, lang)}</strong></span>
-                  <span className="pill green">{formatNum(d.targetVsAchievement.percent, lang)}%</span>
+                  <span className="pill green">{formatPercent(d.targetVsAchievement.percent, lang)}</span>
                 </div>
               </div>
               <div className="progress-track">
@@ -274,12 +273,12 @@ export default function DashboardPage() {
           <div className="banner">
             <div>
               <strong>{t(lang, "expiringToday")}:</strong>{" "}
-              <span className="pill green">{t(lang, "paid")}: {d.actionCounters.expiringTodayPaid}</span>{" "}
-              <span className="pill amber">{t(lang, "unpaid")}: {d.actionCounters.expiringTodayUnpaid}</span>
+              <span className="pill green">{t(lang, "paid")}: {formatNum(d.actionCounters.expiringTodayPaid, lang)}</span>{" "}
+              <span className="pill amber">{t(lang, "unpaid")}: {formatNum(d.actionCounters.expiringTodayUnpaid, lang)}</span>
             </div>
             {d.actionCounters.unmatchedPaymentsWaiting > 0 && (
               <Link className="pill red" style={{ textDecoration: "none" }} href="/payments/">
-                {t(lang, "unmatchedAlert")}: {d.actionCounters.unmatchedPaymentsWaiting} · {t(lang, "viewUnmatched")}
+                {t(lang, "unmatchedAlert")}: {formatNum(d.actionCounters.unmatchedPaymentsWaiting, lang)} · {t(lang, "viewUnmatched")}
               </Link>
             )}
           </div>
@@ -289,8 +288,8 @@ export default function DashboardPage() {
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <strong>{t(lang, "activeNetworkAlertsLabel")}:</strong>
                 <Link className="pill red" style={{ textDecoration: "none" }} href="/alerts/">
-                  {lang === "bn" ? String(d.networkAlertsSummary.activeAlerts).replace(/\d/g, (x) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(x)]!) : d.networkAlertsSummary.activeAlerts} {t(lang, "alertStateActive")}
-                  {d.networkAlertsSummary.critical > 0 ? ` · ${lang === "bn" ? String(d.networkAlertsSummary.critical).replace(/\d/g, (x) => ["০","১","২","৩","৪","৫","৬","৭","৮","৯"][Number(x)]!) : d.networkAlertsSummary.critical} ${t(lang, "criticalAlertsLabel")}` : ""}
+                  {formatNum(d.networkAlertsSummary.activeAlerts, lang)} {t(lang, "alertStateActive")}
+                  {d.networkAlertsSummary.critical > 0 ? ` · ${formatNum(d.networkAlertsSummary.critical, lang)} ${t(lang, "criticalAlertsLabel")}` : ""}
                 </Link>
                 {(d.activeNetworkAlerts ?? []).slice(0, 3).map((a) => (
                   <Link key={a.id} href="/alerts/" className={`pill ${a.severity === "critical" ? "red" : a.severity === "warning" ? "amber" : "blue"}`} style={{ textDecoration: "none" }}>
@@ -309,7 +308,7 @@ export default function DashboardPage() {
                 <div>
                   <h3>{t(lang, "collectionChart")}</h3>
                   <div style={{ fontSize: 13, color: "var(--muted)" }}>
-                    {t(lang, "rangeTotal")}: <strong>{formatBDT(d.rangeCollectionPaisa)}</strong>
+                    {t(lang, "rangeTotal")}: <strong>{formatMoney(d.rangeCollectionPaisa, lang)}</strong>
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -326,8 +325,8 @@ export default function DashboardPage() {
               <div className="bars">
                 {series.map((x) => (
                   <div key={x.day} style={{ flex: 1 }}>
-                    <div className="bar" style={{ height: `${(x.totalPaisa / max) * 130}px` }} title={`${x.day}: ${formatBDT(x.totalPaisa)}`} />
-                    <div className="bar-label">{x.day.slice(5)}</div>
+                    <div className="bar" style={{ height: `${(x.totalPaisa / max) * 130}px` }} title={`${formatDisplayDate(x.day, lang)}: ${formatMoney(x.totalPaisa, lang)}`} />
+                    <div className="bar-label">{formatNum(x.day.slice(5), lang)}</div>
                   </div>
                 ))}
               </div>
@@ -359,7 +358,7 @@ export default function DashboardPage() {
                 </div>
               ) : activeRouter && activeRouter.lastSyncAt === null ? (
                 <div style={{ color: "var(--muted)" }}>
-                  <div><strong>{activeRouter.name}</strong> · <span className="pill gray">{activeRouter.status}</span></div>
+                  <div><strong>{activeRouter.name}</strong> · <span className="pill gray">{formatStatusLabel(activeRouter.status, lang)}</span></div>
                   <p style={{ marginTop: 10 }}>{t(lang, "neverSynced")}</p>
                 </div>
               ) : activeRouter ? (
@@ -367,16 +366,16 @@ export default function DashboardPage() {
                   <div>
                     <strong>{activeRouter.name}</strong> ·{" "}
                     <span className={`pill ${activeRouter.lastSyncStatus === "done" ? "green" : "amber"}`}>
-                      {t(lang, "syncStatus")}: {activeRouter.lastSyncStatus}
+                      {t(lang, "syncStatus")}: {formatStatusLabel(activeRouter.lastSyncStatus, lang)}
                     </span>
                   </div>
                   <div style={{ fontSize: 13, color: "var(--muted)" }}>
-                    {t(lang, "lastSync")}: {activeRouter.lastSyncAt ? new Date(activeRouter.lastSyncAt).toLocaleString() : "—"}
+                    {t(lang, "lastSync")}: {activeRouter.lastSyncAt ? formatDateTime(activeRouter.lastSyncAt, lang) : "—"}
                   </div>
                   <div style={{ display: "flex", gap: 14, marginTop: 6, flexWrap: "wrap" }}>
-                    <div><span style={{ color: "var(--muted)", fontSize: 12.5 }}>{t(lang, "totalUsers")}</span><div style={{ fontSize: 20, fontWeight: 800 }}>{activeRouter.totalUsers}</div></div>
-                    <div><span style={{ color: "var(--muted)", fontSize: 12.5 }}>{t(lang, "online")}</span><div style={{ fontSize: 20, fontWeight: 800, color: "var(--green-600)" }}>{activeRouter.onlineUsers}</div></div>
-                    <div><span style={{ color: "var(--muted)", fontSize: 12.5 }}>{t(lang, "offline")}</span><div style={{ fontSize: 20, fontWeight: 800, color: "var(--red)" }}>{activeRouter.offlineUsers}</div></div>
+                    <div><span style={{ color: "var(--muted)", fontSize: 12.5 }}>{t(lang, "totalUsers")}</span><div style={{ fontSize: 20, fontWeight: 800 }}>{formatNum(activeRouter.totalUsers ?? 0, lang)}</div></div>
+                    <div><span style={{ color: "var(--muted)", fontSize: 12.5 }}>{t(lang, "online")}</span><div style={{ fontSize: 20, fontWeight: 800, color: "var(--green-600)" }}>{formatNum(activeRouter.onlineUsers ?? 0, lang)}</div></div>
+                    <div><span style={{ color: "var(--muted)", fontSize: 12.5 }}>{t(lang, "offline")}</span><div style={{ fontSize: 20, fontWeight: 800, color: "var(--red)" }}>{formatNum(activeRouter.offlineUsers ?? 0, lang)}</div></div>
                   </div>
                 </div>
               ) : null}
@@ -395,8 +394,8 @@ export default function DashboardPage() {
                   {d.expiryForecast.map((f) => (
                     <tr key={f.date}>
                       <td>{formatDisplayDate(f.date, lang)}</td>
-                      <td>{f.count}</td>
-                      <td>{formatBDT(f.totalBillPaisa)}</td>
+                      <td>{formatNum(f.count, lang)}</td>
+                      <td>{formatMoney(f.totalBillPaisa, lang)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -428,7 +427,7 @@ export default function DashboardPage() {
                   <thead><tr><th>{t(lang, "subjectCol")}</th><th>{t(lang, "priorityCol")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
                   <tbody>
                     {openTickets.map((tk) => (
-                      <tr key={tk.id}><td>{tk.subject}</td><td>{tk.priority}</td><td><span className="pill amber">{formatStatusLabel(tk.status, lang)}</span></td></tr>
+                      <tr key={tk.id}><td>{tk.subject}</td><td>{formatPriorityLabel(tk.priority, lang)}</td><td><span className="pill amber">{formatStatusLabel(tk.status, lang)}</span></td></tr>
                     ))}
                     {openTickets.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
@@ -441,7 +440,7 @@ export default function DashboardPage() {
 
       {/* Less Info Quick-Add Modal */}
       {showAddUser && (
-        <div className="modal-backdrop" onClick={() => setShowAddUser(false)}>
+        <div className="modal-backdrop">
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 style={{ marginBottom: 12 }}>{t(lang, "lessInfoTitle")}</h3>
             {formErr && <div className="error" style={{ marginBottom: 10 }}>{formErr}</div>}
@@ -452,7 +451,7 @@ export default function DashboardPage() {
               <label>{t(lang, "phone")}<input required value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+88017..." /></label>
               <label>{t(lang, "packageLabel")}
                 <select required value={packageId} onChange={(e) => setPackageId(e.target.value)}>
-                  {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatBDT(p.pricePaisa)})</option>)}
+                  {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatMoney(p.pricePaisa, lang)})</option>)}
                 </select>
               </label>
               <label>{t(lang, "expireDate")}<DateInput required value={expireDate} onChange={setExpireDate} /></label>

@@ -18,12 +18,17 @@ export default function NewClientPage() {
   const [popId, setPopId] = useState("");
   const [zoneId, setZoneId] = useState("");
   const [areaId, setAreaId] = useState("");
+  const [routers, setRouters] = useState<{ id: string; name: string }[]>([]);
+  const [routerId, setRouterId] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy/options")
       .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); })
+      .catch(() => {});
+    api<{ items: typeof routers }>("/v1/merchant/routers")
+      .then((r) => setRouters(r.items ?? []))
       .catch(() => {});
   }, []);
 
@@ -46,6 +51,7 @@ export default function NewClientPage() {
           pppoePassword: f.get("pppoePassword"),
           packageId: f.get("packageId"),
           billDay: Number(f.get("billDay")),
+          routerId: routerId || null,
           popId: popId || undefined,
           zoneId: zoneId || undefined,
           areaId: areaId || undefined,
@@ -91,6 +97,12 @@ export default function NewClientPage() {
           </select>
         </label>
         <label>{t(lang, "billDayMonthly")}<input name="billDay" type="number" min={1} max={31} defaultValue={10} required /></label>
+        <label>{t(lang, "mikrotikRouter")}
+          <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
+            <option value="">{t(lang, "noMikrotikOption")}</option>
+            {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select>
+        </label>
         {err && <div className="error">{err}</div>}
         <button className="sc-btn primary" disabled={busy} type="submit">{busy ? t(lang, "saving") : t(lang, "save")}</button>
       </form>
