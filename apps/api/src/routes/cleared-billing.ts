@@ -311,24 +311,49 @@ clearedBilling.get("/due", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const popId = c.req.query("popId")?.trim() || null;
+  const zoneId = c.req.query("zoneId")?.trim() || null;
+  const areaId = c.req.query("areaId")?.trim() || null;
 
-  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
-    SELECT cl.id, cl.code, cl.name, cl.phone, cl.pppoe_username AS "pppoeUsername",
-           cl.is_online AS "isOnline",
-           cl.client_type AS "clientType", cl.status, cl.due_paisa AS "duePaisa",
-           cl.advance_paisa AS "advancePaisa",
-           pk.name AS "packageName", pk.price_paisa AS "packagePricePaisa",
-           GREATEST(0, pk.price_paisa - cl.discount_paisa) AS "monthlyBillPaisa",
-           to_char(cl.expires_on, 'YYYY-MM-DD') AS "expiresOn",
-           to_char(cl.promise_until, 'YYYY-MM-DD') AS "promiseUntil",
-           GREATEST(0, (now() AT TIME ZONE 'Asia/Dhaka')::date - COALESCE(cl.expires_on, (now() AT TIME ZONE 'Asia/Dhaka')::date)) AS "overdueDays"
-    FROM clients cl
-    JOIN packages pk ON pk.id = cl.package_id
-    WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.due_paisa > 0 AND cl.is_inactive = false
-      AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-      AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
-    ORDER BY "overdueDays" DESC, cl.due_paisa DESC
-    LIMIT 300`);
+  const { rows, areasWithDue } = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const dueAreas = await tx<{ id: string; name: string; dueCount: number }[]>`
+      SELECT a.id, a.name, COUNT(*)::int AS "dueCount"
+      FROM clients cl
+      JOIN areas a ON a.id = cl.area_id
+      WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.due_paisa > 0 AND cl.is_inactive = false
+        AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
+      GROUP BY a.id, a.name
+      ORDER BY a.name ASC`;
+
+    const dueRows = await tx<Record<string, unknown>[]>`
+      SELECT cl.id, cl.code, cl.name, cl.phone, cl.pppoe_username AS "pppoeUsername",
+             cl.is_online AS "isOnline",
+             cl.pop_id AS "popId", pop.name AS "popName",
+             cl.zone_id AS "zoneId", z.name AS "zoneName",
+             cl.area_id AS "areaId", a.name AS "areaName",
+             cl.client_type AS "clientType", cl.status, cl.due_paisa AS "duePaisa",
+             cl.advance_paisa AS "advancePaisa",
+             pk.name AS "packageName", pk.price_paisa AS "packagePricePaisa",
+             GREATEST(0, pk.price_paisa - cl.discount_paisa) AS "monthlyBillPaisa",
+             to_char(cl.expires_on, 'YYYY-MM-DD') AS "expiresOn",
+             to_char(cl.promise_until, 'YYYY-MM-DD') AS "promiseUntil",
+             GREATEST(0, (now() AT TIME ZONE 'Asia/Dhaka')::date - COALESCE(cl.expires_on, (now() AT TIME ZONE 'Asia/Dhaka')::date)) AS "overdueDays"
+      FROM clients cl
+      JOIN packages pk ON pk.id = cl.package_id
+      LEFT JOIN pops pop ON pop.id = cl.pop_id
+      LEFT JOIN zones z ON z.id = cl.zone_id
+      LEFT JOIN areas a ON a.id = cl.area_id
+      WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.due_paisa > 0 AND cl.is_inactive = false
+        AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
+        AND (${popId}::uuid IS NULL OR cl.pop_id = ${popId})
+        AND (${zoneId}::uuid IS NULL OR cl.zone_id = ${zoneId})
+        AND (${areaId}::uuid IS NULL OR cl.area_id = ${areaId})
+      ORDER BY "overdueDays" DESC, cl.due_paisa DESC
+      LIMIT 300`;
+    return { rows: dueRows, areasWithDue: dueAreas };
+  });
 
   const items = rows.map((r) => {
     const d = Number(r["overdueDays"] ?? 0);
@@ -351,6 +376,7 @@ clearedBilling.get("/due", requirePermission("billing.view"), async (c) => {
     items,
     normalDue,
     vipDue,
+    areasWithDue,
     summary: {
       normalCount: normalDue.length,
       normalTotalPaisa,

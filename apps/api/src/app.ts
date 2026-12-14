@@ -10,6 +10,7 @@ import { clearedBilling } from "./routes/cleared-billing.js";
 import { clients } from "./routes/clients.js";
 import { clientsV2 } from "./routes/clients-v2.js";
 import { cti } from "./routes/cti.js";
+import { dec14Modules } from "./routes/dec14-modules.js";
 import { hooks } from "./routes/hooks.js";
 import { mikrotik } from "./routes/mikrotik.js";
 import { network } from "./routes/network.js";
@@ -77,8 +78,28 @@ export function createApp(deps: Deps) {
   merchant.route("/reports", reports);
   merchant.route("/resellers", resellers);
   merchant.route("/cti", cti);
+  merchant.route("/", dec14Modules);
   merchant.route("/", platformOps);
   app.route("/v1/merchant", merchant);
+
+  // §17 Hosted Expire Page public subscriber lookup (scoped by PPPoE username + tenant slug; read-only safe info)
+  app.get("/v1/public/expire-lookup", async (c) => {
+    const pppoe = (c.req.query("pppoe") ?? "").trim();
+    const slug = (c.req.query("slug") ?? "").trim();
+    if (!pppoe) throw new HTTPException(400, { message: "pppoe username required" });
+    const rows = await deps.sql<{
+      clientName: string;
+      status: string;
+      duePaisa: string;
+      monthlyBillPaisa: string;
+      expiresOn: string | null;
+      companyName: string | null;
+      supportPhone: string | null;
+      brandColor: string | null;
+    }[]>`SELECT * FROM public_expire_lookup(${pppoe}, ${slug || null})`;
+    if (!rows[0]) throw new HTTPException(404, { message: "Subscriber not found" });
+    return c.json(rows[0]);
+  });
 
   // Machine-to-machine, authenticated by HMAC signature instead of a session.
   app.route("/v1/hooks", hooks);

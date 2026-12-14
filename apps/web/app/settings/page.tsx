@@ -7,7 +7,7 @@ import { api } from "../../lib/api";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type DictKey } from "../../lib/i18n";
 
-type SettingsTab = "profile" | "package" | "user_limit" | "invoice" | "payment" | "currency" | "language_country" | "extra";
+type SettingsTab = "profile" | "package" | "user_limit" | "invoice" | "payment" | "currency" | "language_country" | "telegram" | "white_label" | "extra";
 
 interface AccountPlanPayload {
   planName: string;
@@ -58,7 +58,24 @@ function SettingsInner() {
   const [showAddress, setShowAddress] = useState(true);
   const [showMobile, setShowMobile] = useState(true);
   const [footerNote, setFooterNote] = useState("");
+  const [vatEnabled, setVatEnabled] = useState(false);
   const [vatPercent, setVatPercent] = useState(0);
+
+  // Telegram Bot Alert Settings
+  const [tgHasToken, setTgHasToken] = useState(false);
+  const [tgMaskedToken, setTgMaskedToken] = useState<string | null>(null);
+  const [tgBotToken, setTgBotToken] = useState("");
+  const [tgRecipientsText, setTgRecipientsText] = useState("");
+  const [tgNotifyIncident, setTgNotifyIncident] = useState(true);
+  const [tgNotifyUpdate, setTgNotifyUpdate] = useState(true);
+  const [tgNotifyRecovery, setTgNotifyRecovery] = useState(true);
+  const [tgNotifyAbnormalBw, setTgNotifyAbnormalBw] = useState(true);
+
+  // White-Label Branding Settings
+  const [wlActive, setWlActive] = useState(false);
+  const [wlBrandColor, setWlBrandColor] = useState("#0f9d58");
+  const [wlCustomDomain, setWlCustomDomain] = useState("");
+  const [wlSubdomainSlug, setWlSubdomainSlug] = useState("");
 
   // Payment Gateways + Send Money
   const [gatewayAccess, setGatewayAccess] = useState(true);
@@ -94,10 +111,34 @@ function SettingsInner() {
   const loadAll = useCallback(() => {
     if (me?.role === "merchant") {
       api<AccountPlanPayload>("/v1/merchant/settings/account-plan").then(setPlan).catch(() => {});
-      api<{ showLogo: boolean; showAddress: boolean; showMobile: boolean; footerNote: string; vatPercent: number }>("/v1/merchant/settings/invoice")
-        .then((r) => { setShowLogo(r.showLogo); setShowAddress(r.showAddress); setShowMobile(r.showMobile); setFooterNote(r.footerNote ?? ""); setVatPercent(r.vatPercent ?? 0); })
+      api<{ showLogo: boolean; showAddress: boolean; showMobile: boolean; footerNote: string; vatEnabled?: boolean; vatPercent: number }>("/v1/merchant/settings/invoice")
+        .then((r) => { setShowLogo(r.showLogo); setShowAddress(r.showAddress); setShowMobile(r.showMobile); setFooterNote(r.footerNote ?? ""); setVatEnabled(Boolean(r.vatEnabled)); setVatPercent(r.vatPercent ?? 0); })
         .catch(() => {});
       api<{ items: typeof extras }>("/v1/merchant/settings/extra-services").then((r) => setExtras(r.items)).catch(() => {});
+      api<{
+        hasBotToken: boolean;
+        maskedBotToken: string | null;
+        recipients: { chatId: string; label?: string }[];
+        notifyIncident: boolean;
+        notifyUpdate: boolean;
+        notifyRecovery: boolean;
+        notifyAbnormalBw: boolean;
+      }>("/v1/merchant/settings/telegram").then((tg) => {
+        setTgHasToken(tg.hasBotToken);
+        setTgMaskedToken(tg.maskedBotToken);
+        setTgRecipientsText((tg.recipients ?? []).map((x) => x.chatId).join("\n"));
+        setTgNotifyIncident(tg.notifyIncident);
+        setTgNotifyUpdate(tg.notifyUpdate);
+        setTgNotifyRecovery(tg.notifyRecovery);
+        setTgNotifyAbnormalBw(tg.notifyAbnormalBw);
+      }).catch(() => {});
+      api<{ active?: boolean; brandColor: string; customDomain: string | null; subdomainSlug: string | null }>("/v1/merchant/settings/white-label")
+        .then((wl) => {
+          setWlActive(Boolean(wl.active));
+          if (wl.brandColor) setWlBrandColor(wl.brandColor);
+          setWlCustomDomain(wl.customDomain ?? "");
+          setWlSubdomainSlug(wl.subdomainSlug ?? "");
+        }).catch(() => {});
     }
     api<{ gatewayAccessEnabled: boolean; gateways: GatewayRow[]; sendMoneyNumbers: SendMoneyRow[] }>("/v1/merchant/settings/payment")
       .then((r) => { setGatewayAccess(r.gatewayAccessEnabled); setGateways(r.gateways); setSendNumbers(r.sendMoneyNumbers); })
@@ -140,6 +181,8 @@ function SettingsInner() {
       payment: "payment",
       currency: "currency",
       language_country: "language_country",
+      telegram: "telegram",
+      white_label: "white_label",
       extra: "extra",
     };
     const next = mapped[qTab];
@@ -159,6 +202,8 @@ function SettingsInner() {
     { key: "payment", labelKey: "tabPayment" },
     { key: "currency", labelKey: "tabCurrency" },
     { key: "language_country", labelKey: "tabLanguageCountry" },
+    { key: "telegram", labelKey: "telegramSettingsTitle", merchantOnly: true },
+    { key: "white_label", labelKey: "whiteLabelTitle", merchantOnly: true },
     { key: "extra", labelKey: "tabExtra" },
   ];
   const visibleSections = sections.filter((s) => !s.merchantOnly || isMerchant);
@@ -325,13 +370,17 @@ function SettingsInner() {
                 <h3>{t(lang, "invoiceSettingsTitle")}</h3>
                 <form className="form" style={{ marginTop: 10 }} onSubmit={async (e) => {
                   e.preventDefault();
-                  await api("/v1/merchant/settings/invoice", { method: "PATCH", json: { showLogo, showAddress, showMobile, footerNote, vatPercent: Number(vatPercent) } });
+                  await api("/v1/merchant/settings/invoice", { method: "PATCH", json: { showLogo, showAddress, showMobile, footerNote, vatEnabled, vatPercent: Number(vatPercent) } });
                   setMsg(t(lang, "invoiceSavedMsg"));
                 }}>
                   <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={showLogo} onChange={(e) => setShowLogo(e.target.checked)} /> {t(lang, "showLogoReceipt")}</label>
                   <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={showAddress} onChange={(e) => setShowAddress(e.target.checked)} /> {t(lang, "showAddrReceipt")}</label>
                   <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={showMobile} onChange={(e) => setShowMobile(e.target.checked)} /> {t(lang, "showMobileReceipt")}</label>
                   <label>{t(lang, "footerNoteLabel")}<input value={footerNote} onChange={(e) => setFooterNote(e.target.value)} /></label>
+                  <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={vatEnabled} onChange={(e) => setVatEnabled(e.target.checked)} />
+                    {t(lang, "vatEnabledLabel")}
+                  </label>
                   <label>{t(lang, "vatPercentLabel")}<input type="number" step="0.01" min="0" max="100" value={vatPercent} onChange={(e) => setVatPercent(Number(e.target.value))} /></label>
                   <button type="submit" className="sc-btn primary">{t(lang, "saveInvoiceBtn")}</button>
                 </form>
@@ -517,6 +566,110 @@ function SettingsInner() {
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
               </form>
             </div>
+          )}
+
+          {/* 7.5 Telegram Alert Settings */}
+          {tab === "telegram" && (
+            <form
+              className="card form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setErr(null);
+                try {
+                  const recipients = tgRecipientsText
+                    .split(/\r?\n/)
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                    .map((chatId, idx) => ({ chatId, label: `Chat ${idx + 1}`, role: "merchant", enabled: true }));
+                  await api("/v1/merchant/settings/telegram", {
+                    method: "PATCH",
+                    json: {
+                      ...(tgBotToken.trim() ? { botToken: tgBotToken.trim() } : {}),
+                      recipients,
+                      notifyIncident: tgNotifyIncident,
+                      notifyUpdate: tgNotifyUpdate,
+                      notifyRecovery: tgNotifyRecovery,
+                      notifyAbnormalBw: tgNotifyAbnormalBw,
+                    },
+                  });
+                  setTgBotToken("");
+                  setMsg(`${t(lang, "telegramSettingsTitle")} ✓`);
+                  loadAll();
+                } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              }}
+            >
+              <h3>{t(lang, "telegramSettingsTitle")}</h3>
+              {tgHasToken && (
+                <div style={{ fontSize: 12.5, color: "var(--muted)" }}>Saved Token: <code>{tgMaskedToken ?? "••••••"}</code></div>
+              )}
+              <label>{t(lang, "botTokenLabel")}
+                <input type="password" value={tgBotToken} onChange={(e) => setTgBotToken(e.target.value)} placeholder={tgHasToken ? "••••••" : "123456:ABC-DEF..."} />
+              </label>
+              <label>{t(lang, "recipientsLabel")}
+                <textarea rows={3} value={tgRecipientsText} onChange={(e) => setTgRecipientsText(e.target.value)} placeholder="-1001234567890" />
+              </label>
+              <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyIncident} onChange={(e) => setTgNotifyIncident(e.target.checked)} /> Incident Alerts</label>
+              <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyUpdate} onChange={(e) => setTgNotifyUpdate(e.target.checked)} /> Status Updates</label>
+              <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyRecovery} onChange={(e) => setTgNotifyRecovery(e.target.checked)} /> Recovery Alerts</label>
+              <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyAbnormalBw} onChange={(e) => setTgNotifyAbnormalBw(e.target.checked)} /> {t(lang, "abnormalBwTitle")}</label>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+                <button
+                  type="button"
+                  className="sc-btn"
+                  onClick={async () => {
+                    setErr(null);
+                    try {
+                      await api("/v1/merchant/settings/telegram/test", { method: "POST", json: {} });
+                      setMsg(`${t(lang, "testMsgBtn")} ✓`);
+                    } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                  }}
+                >
+                  {t(lang, "testMsgBtn")}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* 7.6 White-Label Branding */}
+          {tab === "white_label" && (
+            <form
+              className="card form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setErr(null);
+                try {
+                  await api("/v1/merchant/settings/white-label", {
+                    method: "PATCH",
+                    json: {
+                      brandColor: wlBrandColor,
+                      customDomain: wlCustomDomain.trim() || null,
+                      subdomainSlug: wlSubdomainSlug.trim() || null,
+                    },
+                  });
+                  if (typeof document !== "undefined") {
+                    document.documentElement.style.setProperty("--green-600", wlBrandColor);
+                  }
+                  setMsg(`${t(lang, "whiteLabelTitle")} ✓`);
+                  loadAll();
+                } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              }}
+            >
+              <h3>{t(lang, "whiteLabelTitle")} {wlActive ? <span className="pill green">{t(lang, "activeBadge")}</span> : <span className="pill gray">Extra Service</span>}</h3>
+              <label>{t(lang, "brandColorLabel")}
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <input type="color" value={wlBrandColor} onChange={(e) => setWlBrandColor(e.target.value)} style={{ width: 54, padding: 2 }} />
+                  <input value={wlBrandColor} onChange={(e) => setWlBrandColor(e.target.value)} style={{ maxWidth: 130 }} />
+                </div>
+              </label>
+              <label>{t(lang, "customDomainLabel")}
+                <input value={wlCustomDomain} onChange={(e) => setWlCustomDomain(e.target.value)} placeholder="billing.myisp.com" />
+              </label>
+              <label>{t(lang, "subdomainLabel")}
+                <input value={wlSubdomainSlug} onChange={(e) => setWlSubdomainSlug(e.target.value)} placeholder="myisp" />
+              </label>
+              <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+            </form>
           )}
 
           {/* 8. Extra Services */}

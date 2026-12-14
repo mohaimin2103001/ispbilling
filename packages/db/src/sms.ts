@@ -67,16 +67,32 @@ export async function markSmsSent(tx: Tx, messageId: string) {
 }
 
 export const DEFAULT_SMS_TEMPLATES: Record<string, string> = {
-  bill_reminder: "প্রিয় {name}, আপনার ইন্টারনেট বিল {due} টাকা। মেয়াদ {expiry}। ধন্যবাদ।",
-  expire_notice: "প্রিয় {name}, আপনার লাইনের মেয়াদ শেষ হয়েছে। বিল পরিশোধ করে সংযোগ চালু করুন।",
-  payment_confirmation: "প্রিয় {name}, {amount} টাকা পেয়েছি। ধন্যবাদ।",
+  bill_reminder: "প্রিয় {name}, আপনার মাসিক বিল {monthly_bill} টাকা এবং বকেয়া {due_amount} টাকা। মেয়াদ {expiry}। ধন্যবাদ।",
+  expire_notice: "প্রিয় {name}, আপনার লাইনের মেয়াদ শেষ হয়েছে। বকেয়া {due_amount} টাকা পরিশোধ করে সংযোগ চালু করুন।",
+  payment_confirmation: "প্রিয় {name}, পরিশোধিত {paid_amount} টাকা পেয়েছি। বর্তমান বকেয়া {due_amount} টাকা। ধন্যবাদ।",
 };
+
+export const SMS_TEMPLATE_VARIABLES = [
+  { key: "name", sample: "রহিম উদ্দিন", bnDesc: "ক্লায়েন্টের নাম" },
+  { key: "paid_amount", sample: "৮০০", bnDesc: "ক্লায়েন্ট প্রকৃতপক্ষে যে টাকা পরিশোধ করেছেন (Paid Amount)" },
+  { key: "monthly_bill", sample: "৮০০", bnDesc: "প্যাকেজের মাসিক বিল (Monthly Bill)" },
+  { key: "due_amount", sample: "২০০", bnDesc: "বর্তমান বকেয়া পরিমাণ (Due Amount)" },
+  { key: "expiry", sample: "১০ জানু ২০২৭", bnDesc: "মেয়াদ শেষের তারিখ (Expire Date)" },
+] as const;
 
 export async function sendTemplated(tx: Tx, tenantId: string, key: string, clientId: string, vars: Record<string, string | number>) {
   const [t] = await tx<{ body: string }[]>`SELECT body FROM sms_templates WHERE key = ${key}`;
-  const [c] = await tx<{ phone: string; name: string }[]>`SELECT phone, name FROM clients WHERE id = ${clientId}`;
+  const [c] = await tx<{ phone: string; name: string; due_paisa: string }[]>`
+    SELECT phone, name, due_paisa FROM clients WHERE id = ${clientId}`;
   if (!c) throw new Error("client not found");
-  const body = renderTemplate(t?.body ?? DEFAULT_SMS_TEMPLATES[key] ?? key, { name: c.name, ...vars });
+  const normalizedVars: Record<string, string | number> = {
+    name: c.name,
+    due_amount: vars["due_amount"] ?? vars["due"] ?? Math.round(Number(c.due_paisa ?? 0) / 100),
+    paid_amount: vars["paid_amount"] ?? vars["amount"] ?? "",
+    monthly_bill: vars["monthly_bill"] ?? "",
+    ...vars,
+  };
+  const body = renderTemplate(t?.body ?? DEFAULT_SMS_TEMPLATES[key] ?? key, normalizedVars);
   const r = await queueSms(tx, tenantId, { to: c.phone, body, clientId });
   await appendActivity(tx, tenantId, { action: "sms.queued", entity: "client", entityId: clientId, diff: { key, segments: r.segments } });
   return r;

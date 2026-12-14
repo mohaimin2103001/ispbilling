@@ -28,9 +28,13 @@ const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "
   CASE WHEN c.sub_reseller_id IS NOT NULL THEN 'sub_reseller' WHEN c.reseller_id IS NOT NULL THEN 'reseller' ELSE 'merchant' END AS "ownerType",
   c.router_id AS "routerId", r.name AS "routerName",
   c.is_mac_user AS "isMacUser", c.mac_address AS "macAddress",
+  c.last_caller_id_mac AS "lastCallerIdMac", c.router_mac_vendor AS "routerMacVendor",
+  c.mac_bound AS "macBound", c.mac_bind_mode AS "macBindMode",
   (COALESCE(c.is_mac_user, false) AND c.router_id IS NULL) AS "isMacNoRouter",
   c.client_type AS "clientType", c.billing_system AS "billingSystem",
-  c.bill_day AS "billDay", c.status, c.is_online AS "isOnline", c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
+  c.bill_day AS "billDay", c.status, c.is_online AS "isOnline",
+  c.last_seen_at AS "lastSeenAt", c.last_logout_at AS "lastLogoutAt", c.created_at AS "createdAt",
+  c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
   to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
   (c.expires_on - (now() AT TIME ZONE 'Asia/Dhaka')::date)::int AS "dayLeft",
   c.version`;
@@ -57,13 +61,14 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
   packageId: z.string().uuid().optional(),
   resellerId: z.string().uuid().optional(),
   routerId: z.string().uuid().optional(),
+  oltId: z.string().uuid().optional(),
   billDay: z.coerce.number().int().min(1).max(31).optional(),
   online: z.enum(["online", "offline"]).optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(200).optional(),
 })), async (c) => {
   const user = c.get("user");
-  const { q, status, due, popId, zoneId, areaId, boxId, packageId, resellerId, routerId, billDay, online, page, pageSize } = c.req.valid("query");
+  const { q, status, due, popId, zoneId, areaId, boxId, packageId, resellerId, routerId, oltId, billDay, online, page, pageSize } = c.req.valid("query");
   const policy = clientQueryPolicy({ granted: user.permissions, entitlements: new Set() }, q);
   if (!policy.allowed) throw new HTTPException(403, { message: policy.reason });
   const branchScope = getBranchScope(user);
@@ -76,7 +81,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       : [];
     const specificScopeUserId = empScope?.specific_clients_only ? user.userId : null;
 
-    const scopeWhere = (pEmp: number, pBox: number, pRouter: number, pBillDay: number, pOnline: number) => `
+    const scopeWhere = (pEmp: number, pBox: number, pRouter: number, pBillDay: number, pOnline: number, pOlt: number) => `
        WHERE c.deleted_at IS NULL
          AND c.approval_status = 'approved'
          AND ($1::uuid IS NULL OR c.branch_id = $1)
@@ -89,7 +94,8 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
          AND ($${pBox}::uuid IS NULL OR c.splitter_box_id = $${pBox})
          AND ($${pRouter}::uuid IS NULL OR c.router_id = $${pRouter})
          AND ($${pBillDay}::int IS NULL OR c.bill_day = $${pBillDay})
-         AND ($${pOnline}::text IS NULL OR ($${pOnline} = 'online' AND c.is_online = true) OR ($${pOnline} = 'offline' AND c.is_online = false))`;
+         AND ($${pOnline}::text IS NULL OR ($${pOnline} = 'online' AND c.is_online = true) OR ($${pOnline} = 'offline' AND c.is_online = false))
+         AND ($${pOlt}::uuid IS NULL OR EXISTS (SELECT 1 FROM olt_onus o WHERE o.client_id = c.id AND o.olt_id = $${pOlt}))`;
     const scopeParams = [branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null, popId ?? null, areaId ?? null];
     const [sum] = await tx.unsafe<Record<string, string>[]>(
       `SELECT COUNT(*) AS all_cnt,
@@ -111,12 +117,12 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               COALESCE(SUM(CASE WHEN c.client_type = 'free' THEN 0 ELSE c.due_paisa END), 0) AS total_due_paisa
        FROM clients c
        JOIN packages p ON p.id = c.package_id
-       ${scopeWhere(7, 8, 9, 10, 11)}`,
-      [...scopeParams, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null],
+       ${scopeWhere(7, 8, 9, 10, 11, 12)}`,
+      [...scopeParams, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null, oltId ?? null],
     );
 
     const whereSql = `
-       ${scopeWhere(10, 11, 12, 13, 14)}
+       ${scopeWhere(10, 11, 12, 13, 14, 15)}
          AND ($7::text IS NULL OR c.name ILIKE '%'||$7||'%' OR c.pppoe_username::text ILIKE '%'||$7||'%' OR c.phone LIKE '%'||$7||'%' OR c.address ILIKE '%'||$7||'%' OR c.code ILIKE '%'||$7||'%')
          AND ($8::text IS NULL
               OR ($8 = 'paid' AND c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
@@ -133,7 +139,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               ))
               OR ($8 NOT IN ('paid', 'unpaid', 'due', 'free', 'online', 'offline', 'others') AND c.status = $8))
          AND (NOT $9::boolean OR c.due_paisa > 0)`;
-    const params = [...scopeParams, q ?? null, status ?? null, due ?? false, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null];
+    const params = [...scopeParams, q ?? null, status ?? null, due ?? false, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null, oltId ?? null];
     const [cnt] = await tx.unsafe<{ total: string }[]>(
       `SELECT COUNT(*) AS total FROM clients c ${whereSql}`,
       params,
@@ -142,7 +148,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       `SELECT ${COLUMNS}
        ${CLIENT_FROM}
        ${whereSql}
-       ORDER BY c.created_at DESC LIMIT $15 OFFSET $16`,
+       ORDER BY c.created_at DESC LIMIT $16 OFFSET $17`,
       [...params, limit, offset],
     );
     return { rows: items, total: Number(cnt?.total ?? 0), summary: sum ?? {} };

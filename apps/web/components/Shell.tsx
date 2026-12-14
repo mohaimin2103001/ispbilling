@@ -5,6 +5,7 @@ import { createContext, Suspense, useContext, useEffect, useState, type FormEven
 import { api, ApiError } from "../lib/api";
 import { formatMoney, formatNum } from "../lib/format";
 import { t, type DictKey, type Lang } from "../lib/i18n";
+import { AiAssistantWidget } from "./AiAssistantWidget";
 import { BrandMark } from "./BrandMark";
 import { ClientStatusDot } from "./ClientStatusDot";
 import { DateInput } from "./DateInput";
@@ -159,6 +160,9 @@ const NAV_GROUPS: NavGroup[] = [
       { key: "resellerDueNav", href: "/due/?tab=resellers" },
       { key: "employeeDepositsNav", href: "/due/?tab=deposits" },
       { key: "unmatchedPaymentsNav", href: "/payments/" },
+      { key: "vatReportTab", href: "/due/?tab=vat" },
+      { key: "refundsTab", href: "/due/?tab=refunds" },
+      { key: "vouchersNav", href: "/vouchers/" },
     ],
   },
   { id: "clients", icon: "👥", key: "clients", href: "/clients/" },
@@ -170,8 +174,9 @@ const NAV_GROUPS: NavGroup[] = [
       { key: "mikrotikNav", href: "/mikrotik/" },
       { key: "packagesNav", href: "/packages/" },
       { key: "oltNav", href: "/olt/" },
-      { key: "onuNav", href: "/olt/?tab=onus" },
+      { key: "oltUsersNav", href: "/olt/?tab=users" },
       { key: "networkDiagramNav", href: "/network-diagram/" },
+      { key: "gisMapNav", href: "/gis-map/" },
       { key: "onlineOfflineNav", href: "/online/" },
       { key: "popZoneArea", href: "/hierarchy/" },
       { key: "bandwidthNav", href: "/bandwidth/" },
@@ -180,6 +185,7 @@ const NAV_GROUPS: NavGroup[] = [
     ],
   },
   { id: "tickets", icon: "🎫", key: "supportTicketsNav", href: "/tickets/" },
+  { id: "schedule", icon: "🗓️", key: "fieldScheduleNav", href: "/field-schedule/" },
   { id: "expiry", icon: "📅", key: "expiryCalendar", href: "/expiry-calendar/" },
   {
     id: "resellers",
@@ -189,6 +195,7 @@ const NAV_GROUPS: NavGroup[] = [
   },
   { id: "employees", icon: "🪪", key: "employeeNav", href: "/employees/" },
   { id: "accounts", icon: "🏦", key: "accountsNav", href: "/accounts/" },
+  { id: "assets", icon: "🧰", key: "assetsNav", href: "/assets/" },
   { id: "call_center", icon: "📞", key: "callCenterNav", href: "/call-center/" },
   { id: "portal", icon: "📱", key: "customerApp", href: "/customer-app/" },
   { id: "sms", icon: "✉️", key: "smsNav", href: "/sms/" },
@@ -319,12 +326,15 @@ function ShellInner({ children }: { children: ReactNode }) {
       })
       .catch(() => {});
 
-    api<{ profile: { companyName: string; logoDataUrl: string | null; planName: string }; usedClients: number; effectiveClientLimit: number }>("/v1/merchant/profile")
+    api<{ profile: { companyName: string; logoDataUrl: string | null; planName: string; brandColor?: string | null }; usedClients: number; effectiveClientLimit: number }>("/v1/merchant/profile")
       .then((p) => {
         if (p.profile.companyName) setBizName(p.profile.companyName);
         if (p.profile.logoDataUrl) {
           setLogoUrl(p.profile.logoDataUrl);
           setLogoBroken(false);
+        }
+        if (p.profile.brandColor && typeof document !== "undefined") {
+          document.documentElement.style.setProperty("--green-600", p.profile.brandColor);
         }
         setPlanInfo({
           planName: p.profile.planName,
@@ -811,6 +821,11 @@ function ShellInner({ children }: { children: ReactNode }) {
           <main className="content">{children}</main>
         </div>
       </div>
+
+      <AiAssistantWidget
+        lang={lang}
+        allowed={Boolean(me && (me.role === "merchant" || me.permissions?.includes("ai_assistant.use")))}
+      />
 
       {/* Point 15 & Part 2 & Part 5.3: Short Add modal includes optional MikroTik Router & Custom Client ID, closes ONLY by × / Cancel */}
       {showAddUser && (

@@ -217,9 +217,23 @@ platformOps.post(
       }
       if (pay.client_id === b.targetClientId) throw new HTTPException(400, { message: "source and target client are identical" });
 
-      // Mark source payment reversed & restore source client due
+      // Mark source payment reversed & restore source client due + rolled-back validity cleanly
       await tx`UPDATE payments SET is_reversed = true, replace_reason = ${b.reason} WHERE id = ${paymentId}`;
-      await tx`UPDATE clients SET due_paisa = due_paisa + ${pay.amount_paisa}, version = version + 1 WHERE id = ${pay.client_id}`;
+      const [srcCl] = await tx<{ expires_on: string | null; status: string; is_blocked: boolean }[]>`
+        SELECT to_char(expires_on, 'YYYY-MM-DD') AS expires_on, status, is_blocked FROM clients WHERE id = ${pay.client_id}`;
+      let rolledExpires = srcCl?.expires_on ?? null;
+      if (rolledExpires) {
+        const m = rolledExpires.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (m) rolledExpires = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 2, Number(m[3]))).toISOString().slice(0, 10);
+      }
+      const nextSrcStatus = rolledExpires && rolledExpires < dhakaToday() && !srcCl?.is_blocked ? "expired" : (srcCl?.status ?? "active");
+      await tx`
+        UPDATE clients
+        SET due_paisa = due_paisa + ${pay.amount_paisa},
+            expires_on = COALESCE(${rolledExpires}::date, expires_on),
+            status = ${nextSrcStatus},
+            version = version + 1
+        WHERE id = ${pay.client_id}`;
 
       const settled = await collectPaymentV2(tx, {
         tenantId: user.tenantId,

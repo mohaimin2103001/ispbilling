@@ -101,9 +101,21 @@ export default function ResellersPage() {
 
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [csvPending, setCsvPending] = useState<{
+    id: string;
+    code: string;
+    name: string;
+    pppoeUsername: string;
+    phone: string;
+    approvalStatus: string;
+    rejectionReason: string | null;
+    packageName: string;
+    ownerName: string | null;
+  }[]>([]);
 
   const load = useCallback(() => {
     api<{ items: ResellerItem[] }>("/v1/merchant/resellers").then((r) => setItems(r.items)).catch(() => {});
+    api<{ items: typeof csvPending }>("/v1/merchant/reseller-csv-pending").then((r) => setCsvPending(r.items ?? [])).catch(() => {});
     api<{ routers: typeof routers; packages: typeof packages; olts: typeof olts }>("/v1/merchant/resellers/eligible-packages")
       .then((d) => { setRouters(d.routers); setPackages(d.packages); setOlts(d.olts); })
       .catch(() => {});
@@ -254,6 +266,18 @@ export default function ResellersPage() {
         <td>
           <div style={{ display: "flex", gap: 6 }}>
             <button type="button" className="sc-btn" onClick={() => openEdit(r)}>{t(lang, "editBtn")}</button>
+            <button
+              type="button"
+              className="sc-btn"
+              onClick={async () => {
+                const cid = window.prompt(`${r.name} — Telegram Chat ID`);
+                if (cid === null) return;
+                await api(`/v1/merchant/resellers/${r.id}/telegram`, { method: "PATCH", json: { chatId: cid.trim() || null } });
+                setMsg(`${r.name} Telegram ✓`);
+              }}
+            >
+              TG
+            </button>
             {!isSub && (
               <button type="button" className="sc-btn" onClick={() => openCreate(r.id)}>{t(lang, "subPrefixBtn")}</button>
             )}
@@ -307,6 +331,79 @@ export default function ResellersPage() {
           </tbody>
         </table>
       </div>
+
+      {csvPending.length > 0 && (
+        <div className="card" style={{ marginTop: 16 }}>
+          <h3>{t(lang, "resellerCsvPendingTitle")} ({formatNum(csvPending.length, lang)})</h3>
+          <div className="table-wrap" style={{ marginTop: 10 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>{t(lang, "clientIdCol")}</th>
+                  <th>{t(lang, "nameCol")}</th>
+                  <th>PPPoE</th>
+                  <th>{t(lang, "packageCol")}</th>
+                  <th>{t(lang, "ownerLabel")}</th>
+                  <th>{t(lang, "statusCol")}</th>
+                  <th>{t(lang, "actionsCol")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {csvPending.map((c) => (
+                  <tr key={c.id}>
+                    <td><code>{c.code}</code></td>
+                    <td>{c.name}</td>
+                    <td><code>{c.pppoeUsername}</code></td>
+                    <td>{c.packageName}</td>
+                    <td>{c.ownerName ?? "—"}</td>
+                    <td>
+                      <span className={`pill ${c.approvalStatus === "rejected" ? "red" : "amber"}`}>{c.approvalStatus}</span>
+                      {c.rejectionReason && <div style={{ fontSize: 11.5, color: "var(--red)" }}>{c.rejectionReason}</div>}
+                    </td>
+                    <td>
+                      {c.approvalStatus === "pending" && (!me || me.role === "merchant" || me.permissions.includes("resellers.manage")) && (
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="sc-btn primary"
+                            onClick={async () => {
+                              await api("/v1/merchant/reseller-csv-pending/resolve", {
+                                method: "POST",
+                                json: { clientIds: [c.id], decision: "approved" },
+                              });
+                              setMsg(`${c.pppoeUsername}: ✓`);
+                              load();
+                            }}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="sc-btn"
+                            style={{ color: "var(--red)" }}
+                            onClick={async () => {
+                              const reason = window.prompt(t(lang, "rejectReasonPrompt"));
+                              if (!reason || !reason.trim()) return;
+                              await api("/v1/merchant/reseller-csv-pending/resolve", {
+                                method: "POST",
+                                json: { clientIds: [c.id], decision: "rejected", reason: reason.trim() },
+                              });
+                              setMsg(`${c.pppoeUsername}: Rejected`);
+                              load();
+                            }}
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {showForm && (
         <div className="modal-backdrop">

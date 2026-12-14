@@ -110,9 +110,6 @@ export default function ClientsPage() {
   const [counts, setCounts] = useState({ all: 0, paid: 0, unpaid: 0, due: 0, expired: 0, blocked: 0, inactive: 0, free: 0, others: 0 });
   const [filterOpen, setFilterOpen] = useState(false);
   const [revealedMap, setRevealedMap] = useState<Record<string, string>>({});
-  const [importsOpen, setImportsOpen] = useState(false);
-  const [pendingImports, setPendingImports] = useState<{ id: string; code: string; name: string; pppoeUsername: string; phone: string; packageName: string }[]>([]);
-  const [selectedImportIds, setSelectedImportIds] = useState<string[]>([]);
   const [csvOpen, setCsvOpen] = useState(false);
   const [csvMode, setCsvMode] = useState<"new" | "edit">("new");
   const [csvText, setCsvText] = useState("");
@@ -228,6 +225,7 @@ export default function ClientsPage() {
     if (billDayFilter) params.set("billDay", billDayFilter);
     if (onlineFilter) params.set("online", onlineFilter);
     if (routerFilter) params.set("routerId", routerFilter);
+    if (oltFilter) params.set("oltId", oltFilter);
     params.set("page", String(page));
     params.set("pageSize", "25");
     api<ClientsSummaryResp>(`/v1/merchant/clients?${params}`)
@@ -239,7 +237,7 @@ export default function ClientsPage() {
         setErr(null);
       })
       .catch((e: Error) => setErr(e.message === "query_too_short" ? t(lang, "searchMin3Err") : e.message));
-  }, [q, status, popFilter, zoneFilter, areaFilter, pkgFilter, resellerFilter, billDayFilter, onlineFilter, routerFilter, page, lang]);
+  }, [q, status, popFilter, zoneFilter, areaFilter, pkgFilter, resellerFilter, billDayFilter, onlineFilter, routerFilter, oltFilter, page, lang]);
 
   const reloadRef = useRef(() => {});
   reloadRef.current = reloadClients;
@@ -309,6 +307,15 @@ export default function ClientsPage() {
     try {
       const csv = await apiText("/v1/merchant/clients/bulk-csv/template");
       triggerDownloadCsv("clients_26col_template.csv", csv);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
+
+  const downloadBtrcCsv = async () => {
+    try {
+      const csv = await apiText("/v1/merchant/clients/btrc-export");
+      triggerDownloadCsv(`btrc-subscribers-${new Date().toISOString().slice(0, 10)}.csv`, csv);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
     }
@@ -627,16 +634,7 @@ export default function ClientsPage() {
     }
   };
 
-  const openPendingImports = async () => {
-    try {
-      const r = await api<{ items: typeof pendingImports }>("/v1/merchant/clients/pending-imports");
-      setPendingImports(r.items);
-      setSelectedImportIds([]);
-      setImportsOpen(true);
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  };
+  const canEditZone = me?.role === "merchant" || (me?.permissions ?? []).includes("clients.edit.zone");
 
   const statusTabs: { key: string; label: string; count: number }[] = [
     { key: "", label: t(lang, "allClientsTab"), count: counts.all },
@@ -660,7 +658,6 @@ export default function ClientsPage() {
         </div>
         {me?.role === "merchant" && (
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button type="button" className="sc-btn" onClick={openPendingImports}>{t(lang, "pendingImportsBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => { setCsvResult(null); setCsvOpen(true); }}>{t(lang, "bulkDataImportBtn")}</button>
           </div>
         )}
@@ -771,6 +768,9 @@ export default function ClientsPage() {
           );
         })}
         <div style={{ display: "flex", gap: 6, marginLeft: "auto", flexWrap: "wrap" }}>
+          <button type="button" className="sc-btn" onClick={downloadBtrcCsv}>
+            ⬇ {t(lang, "btrcExportBtn")}
+          </button>
           <button type="button" className="sc-btn" onClick={downloadExportCsv}>
             ⬇ {t(lang, "bulkCsvDownloadBtn")}
           </button>
@@ -1139,9 +1139,11 @@ export default function ClientsPage() {
                   json: {
                     name: editName,
                     phone: editPhone,
-                    popId: editPopId || null,
-                    zoneId: editZoneId || null,
-                    areaId: editAreaId || null,
+                    ...(canEditZone ? {
+                      popId: editPopId || null,
+                      zoneId: editZoneId || null,
+                      areaId: editAreaId || null,
+                    } : {}),
                   },
                 });
                 setActionNotice(`${editName}: ✓`);
@@ -1152,79 +1154,29 @@ export default function ClientsPage() {
               <label>{t(lang, "fullName")}<input required value={editName} onChange={(e) => setEditName(e.target.value)} /></label>
               <label>{t(lang, "phone")}<input required value={editPhone} onChange={(e) => setEditPhone(e.target.value)} /></label>
               <label>{t(lang, "popLabel")}
-                <select value={editPopId} onChange={(e) => { setEditPopId(e.target.value); setEditZoneId(""); setEditAreaId(""); }}>
+                <select value={editPopId} disabled={!canEditZone} onChange={(e) => { setEditPopId(e.target.value); setEditZoneId(""); setEditAreaId(""); }}>
                   <option value="">—</option>
                   {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
               </label>
               <label>{t(lang, "zoneLabel")}
-                <select value={editZoneId} disabled={!editPopId} onChange={(e) => { setEditZoneId(e.target.value); setEditAreaId(""); }}>
+                <select value={editZoneId} disabled={!canEditZone || !editPopId} onChange={(e) => { setEditZoneId(e.target.value); setEditAreaId(""); }}>
                   <option value="">—</option>
                   {editModalZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
                 </select>
               </label>
               <label>{t(lang, "areaLabel")}
-                <select value={editAreaId} disabled={!editZoneId} onChange={(e) => setEditAreaId(e.target.value)}>
+                <select value={editAreaId} disabled={!canEditZone || !editZoneId} onChange={(e) => setEditAreaId(e.target.value)}>
                   <option value="">—</option>
                   {editModalAreas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
                 </select>
               </label>
+              {!canEditZone && <div style={{ fontSize: 12, color: "var(--muted)" }}>{t(lang, "noPermDisabledMsg")}</div>}
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setEditClient(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* Pending Imports Approval Modal */}
-      {importsOpen && (
-        <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(640px, 96vw)" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "pendingImportsBtn")} ({formatNum(pendingImports.length, lang)})</h3>
-              <button type="button" className="sc-btn" onClick={() => setImportsOpen(false)} aria-label={t(lang, "cancel")}>×</button>
-            </div>
-            <div className="table-wrap" style={{ marginTop: 10, maxHeight: 300, overflow: "auto" }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th><input type="checkbox" checked={pendingImports.length > 0 && selectedImportIds.length === pendingImports.length} onChange={() => setSelectedImportIds(selectedImportIds.length === pendingImports.length ? [] : pendingImports.map((x) => x.id))} /></th>
-                    <th>{t(lang, "codeCol")}</th>
-                    <th>{t(lang, "nameCol")}</th>
-                    <th>PPPoE</th>
-                    <th>{t(lang, "clientPkgCol")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {pendingImports.map((p) => (
-                    <tr key={p.id}>
-                      <td><input type="checkbox" checked={selectedImportIds.includes(p.id)} onChange={() => setSelectedImportIds((prev) => prev.includes(p.id) ? prev.filter((x) => x !== p.id) : [...prev, p.id])} /></td>
-                      <td>{p.code}</td>
-                      <td>{p.name}</td>
-                      <td><code>{p.pppoeUsername}</code></td>
-                      <td>{p.packageName}</td>
-                    </tr>
-                  ))}
-                  {pendingImports.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-                </tbody>
-              </table>
-            </div>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
-              <button type="button" className="sc-btn" onClick={() => setImportsOpen(false)}>{t(lang, "closeBtn")}</button>
-              <button type="button" className="sc-btn primary" disabled={selectedImportIds.length === 0} onClick={async () => {
-                try {
-                  const res = await api<{ approvedCount: number }>("/v1/merchant/clients/approve-imports", {
-                    method: "POST",
-                    json: { clientIds: selectedImportIds },
-                  });
-                  setActionNotice(`${t(lang, "approveSelectedBtn")}: ${formatNum(res.approvedCount, lang)} ✓`);
-                  setImportsOpen(false);
-                  reloadClients();
-                } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-              }}>{t(lang, "approveSelectedBtn")}</button>
-            </div>
           </div>
         </div>
       )}

@@ -4,6 +4,7 @@ import {
   computeDateToDateRenewal,
   computeFixedDateRenewal,
   computeProRataFirstBill,
+  dhakaToday,
   parseDate,
   type DateStr,
   type DueMode,
@@ -11,6 +12,7 @@ import {
 import { isClientMacNoMikrotik, resolveOwnerPromiseDays } from "./client-code.js";
 import { appendActivity, enqueue } from "./ledger.js";
 import type { Tx } from "./tenant.js";
+import { checkAndCreditReferralBonus, redeemOfferVoucher } from "./vouchers.js";
 
 export type PaymentMethodV2 =
   | "cash"
@@ -253,6 +255,8 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
           status = ${newStatus},
           version = version + 1
       WHERE id = ${p.clientId}`;
+
+    await checkAndCreditReferralBonus(tx, p.tenantId, p.clientId, p.collectorId ?? null).catch(() => {});
 
     if (reactivated && !macNoRouter) {
       await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId, reason: "recharge_reactivated" });
@@ -715,6 +719,8 @@ export interface RechargeClientInput {
   advanceExtraPaisa?: number;
   payDuePaisa?: number;
   couponCode?: string | null;
+  voucherCode?: string | null;
+  voucherDoor?: "client_app" | "portal" | "website" | "office";
   manualDiscountPaisa?: number;
   trxId?: string | null;
   receivingNumber?: string | null;
@@ -765,6 +771,7 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
 
   let couponDiscount = 0;
   let appliedCoupon: string | null = null;
+  let appliedVoucherId: string | null = null;
   if (p.couponCode && p.couponCode.trim()) {
     const [cpn] = await tx<{ code: string; discount_paisa: string; min_bill_paisa: string }[]>`
       SELECT code::text, discount_paisa, min_bill_paisa
@@ -776,11 +783,30 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     if (monthlyBill < Number(cpn.min_bill_paisa)) throw new Error("Bill does not meet coupon minimum");
     couponDiscount = Math.min(monthlyBill, Number(cpn.discount_paisa));
     appliedCoupon = cpn.code;
+  } else if (p.voucherCode && p.voucherCode.trim()) {
+    const vRes = await redeemOfferVoucher(tx, {
+      tenantId: p.tenantId,
+      clientId: p.clientId,
+      code: p.voucherCode.trim(),
+      billPaisa: monthlyBill,
+      door: p.voucherDoor ?? "office",
+      commitRedeem: true,
+    });
+    if (!vRes.ok) throw new Error(vRes.error);
+    couponDiscount = vRes.discountPaisa;
+    appliedCoupon = p.voucherCode.trim().toUpperCase();
+    appliedVoucherId = vRes.voucherId;
   }
 
-  // Point 20: Coupon sets the Discount line (no double deduction)
+  // Point 20 & §6.1: Coupon/Discount once, then VAT = (Bill - Discount) * vat_percent when VAT enabled
   const discountPaisa = couponDiscount > 0 ? couponDiscount : Math.min(monthlyBill, p.manualDiscountPaisa ?? 0);
-  const payablePaisa = Math.max(0, monthlyBill - discountPaisa);
+  const subtotalAfterDiscount = Math.max(0, monthlyBill - discountPaisa);
+  const [mpVat] = await tx<{ vat_enabled: boolean; vat_percent: string }[]>`
+    SELECT COALESCE(vat_enabled, false) AS vat_enabled, COALESCE(vat_percent, 0)::text AS vat_percent
+    FROM merchant_profiles WHERE tenant_id = ${p.tenantId} LIMIT 1`;
+  const vatPercent = mpVat?.vat_enabled && Number(mpVat.vat_percent ?? 0) > 0 ? Number(mpVat.vat_percent) : 0;
+  const vatPaisa = vatPercent > 0 ? Math.round((subtotalAfterDiscount * vatPercent) / 100) : 0;
+  const payablePaisa = subtotalAfterDiscount + vatPaisa;
 
   const partialDueAdded = Math.max(0, payablePaisa - p.paidAmountPaisa);
   if (partialDueAdded > partialDueCap) {
@@ -830,17 +856,23 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
 
   const [pay] = await tx<{ id: string }[]>`
     INSERT INTO payments (
-      tenant_id, client_id, amount_paisa, method, channel, receiving_number, trx_id,
+      tenant_id, client_id, amount_paisa, vat_percent, vat_paisa, method, channel, receiving_number, trx_id,
       collector_id, received_by_name, received_by_role, received_by_panel, discount_paisa,
       coupon_code, billing_month, is_test, received_at
     )
     VALUES (
-      ${p.tenantId}, ${p.clientId}, ${totalCashCollected}, ${dbMethod}, ${dbChannel},
+      ${p.tenantId}, ${p.clientId}, ${totalCashCollected}, ${vatPercent}, ${vatPaisa}, ${dbMethod}, ${dbChannel},
       ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId},
       ${recvName}, ${recvRole}, ${recvPanel}, ${discountPaisa},
       ${appliedCoupon}, ${p.billingMonth}, ${p.isTest ?? false}, now()
     )
     RETURNING id`;
+
+  if (vatPaisa > 0) {
+    await tx`
+      INSERT INTO vat_ledger (tenant_id, client_id, payment_id, bill_paisa, discount_paisa, vat_percent, vat_paisa, billing_month)
+      VALUES (${p.tenantId}, ${p.clientId}, ${pay!.id}, ${monthlyBill}, ${discountPaisa}, ${vatPercent}, ${vatPaisa}, ${p.billingMonth})`;
+  }
 
   await tx`
     UPDATE clients
@@ -857,6 +889,11 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
       INSERT INTO client_discounts (tenant_id, client_id, discount_type, amount_paisa, given_by, reason)
       VALUES (${p.tenantId}, ${p.clientId}, 'this_month', ${discountPaisa}, ${p.collectorId}, ${appliedCoupon ? `coupon:${appliedCoupon}` : 'recharge_discount'})`;
   }
+
+  if (appliedVoucherId) {
+    await tx`UPDATE offer_vouchers SET redeemed_payment_id = ${pay!.id} WHERE id = ${appliedVoucherId}`;
+  }
+  await checkAndCreditReferralBonus(tx, p.tenantId, p.clientId, p.collectorId).catch(() => {});
 
   if (reactivated && !macNoRouter) {
     await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId, reason: "recharge_reactivated" });
@@ -890,6 +927,9 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     billingMonth: p.billingMonth,
     monthlyBillPaisa: monthlyBill,
     discountPaisa,
+    subtotalAfterDiscountPaisa: subtotalAfterDiscount,
+    vatPercent,
+    vatPaisa,
     couponCode: appliedCoupon,
     payablePaisa,
     totalCollectedPaisa: totalCashCollected,
@@ -908,4 +948,147 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     ON CONFLICT DO NOTHING`;
 
   return result;
+}
+
+function rollbackMonthDate(dateStr: string | null, months = 1): string | null {
+  if (!dateStr) return null;
+  const m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return dateStr;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1 - months, Number(m[3])));
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * §6.2 Refund / Payment Reversal (never deletes original payment):
+ * - Partial or full refund <= unrefunded amount, mandatory reason, collector Cash-in-Hand debit
+ * - Current open month: full refund rolls back added validity (and expires if past); partial adds shortfall to Due
+ * - Closed month: money/ledger only, no validity change
+ */
+export async function refundPaymentV2(
+  tx: Tx,
+  input: {
+    tenantId: string;
+    paymentId: string;
+    actorId: string;
+    amountPaisa: number;
+    method: "cash" | "bkash" | "nagad" | "bank" | "gateway";
+    reason: string;
+    today?: DateStr;
+  },
+) {
+  const today = input.today ?? dhakaToday();
+  const [pay] = await tx<{
+    id: string;
+    client_id: string;
+    collector_id: string | null;
+    amount_paisa: string;
+    refunded_paisa: string;
+    is_reversed: boolean;
+    pay_month: string;
+  }[]>`
+    SELECT id, client_id, collector_id, amount_paisa::text, COALESCE(refunded_paisa, 0)::text AS refunded_paisa,
+           is_reversed, to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') AS pay_month
+    FROM payments WHERE id = ${input.paymentId} AND tenant_id = ${input.tenantId} FOR UPDATE`;
+  if (!pay) throw new Error("payment not found");
+  if (pay.is_reversed) throw new Error("payment is already reversed/fully refunded");
+
+  const origAmt = Number(pay.amount_paisa);
+  const alreadyRefunded = Number(pay.refunded_paisa ?? 0);
+  const remainingRefundable = Math.max(0, origAmt - alreadyRefunded);
+  if (input.amountPaisa <= 0 || input.amountPaisa > remainingRefundable) {
+    throw new Error(`Refund amount must be between 1 and ${remainingRefundable} paisa`);
+  }
+
+  const [cl] = await tx<{
+    id: string;
+    status: string;
+    is_blocked: boolean;
+    expires_on: string | null;
+    due_paisa: string;
+  }[]>`
+    SELECT id, status, is_blocked, to_char(expires_on, 'YYYY-MM-DD') AS expires_on, due_paisa::text
+    FROM clients WHERE id = ${pay.client_id} AND tenant_id = ${input.tenantId} FOR UPDATE`;
+  if (!cl) throw new Error("client not found");
+
+  const nextRefunded = alreadyRefunded + input.amountPaisa;
+  const fullRefund = nextRefunded >= origAmt;
+  const isClosedMonth = pay.pay_month !== today.slice(0, 7);
+  let rolledBackValidity = false;
+  const prevExpires = cl.expires_on;
+
+  await tx`
+    UPDATE payments
+    SET refunded_paisa = ${nextRefunded},
+        is_reversed = ${fullRefund},
+        replace_reason = COALESCE(replace_reason, ${input.reason})
+    WHERE id = ${pay.id}`;
+
+  if (!isClosedMonth) {
+    if (fullRefund && cl.expires_on) {
+      const rolledExpires = rollbackMonthDate(cl.expires_on, 1);
+      const nextStatus = rolledExpires && rolledExpires < today && !cl.is_blocked ? "expired" : cl.status;
+      await tx`
+        UPDATE clients
+        SET expires_on = ${rolledExpires}::date,
+            status = ${nextStatus},
+            version = version + 1
+        WHERE id = ${cl.id}`;
+      rolledBackValidity = true;
+      if (nextStatus === "expired") {
+        await enqueue(tx, input.tenantId, "net.disable", { clientId: cl.id, reason: "refund_rolled_back_expiry" });
+      }
+    } else if (!fullRefund) {
+      await tx`
+        UPDATE clients
+        SET due_paisa = due_paisa + ${input.amountPaisa}, version = version + 1
+        WHERE id = ${cl.id}`;
+    }
+  }
+
+  // Deduct from collector cash ledger if payment was taken by staff
+  if (pay.collector_id) {
+    const [u] = await tx<{ role: string }[]>`SELECT role FROM users WHERE id = ${pay.collector_id}`;
+    if (u && u.role !== "reseller" && u.role !== "sub_reseller" && u.role !== "retailer") {
+      await tx`
+        INSERT INTO employee_cash_ledger (tenant_id, employee_id, kind, amount_paisa, direction, note, actor_id)
+        VALUES (${input.tenantId}, ${pay.collector_id}, 'collection', ${input.amountPaisa}, -1, ${`Refund (${pay.id.slice(0, 8)}): ${input.reason}`}, ${input.actorId})`;
+    }
+  }
+
+  const [ref] = await tx<{ id: string }[]>`
+    INSERT INTO payment_refunds (
+      tenant_id, payment_id, client_id, collector_id, amount_paisa, method, reason,
+      rolled_back_validity, previous_expires_on, closed_month, created_by
+    )
+    VALUES (
+      ${input.tenantId}, ${pay.id}, ${pay.client_id}, ${pay.collector_id}, ${input.amountPaisa},
+      ${input.method}, ${input.reason}, ${rolledBackValidity}, ${prevExpires}::date, ${isClosedMonth}, ${input.actorId}
+    )
+    RETURNING id`;
+
+  await appendActivity(tx, input.tenantId, {
+    actorId: input.actorId,
+    action: "payment.refunded",
+    entity: "payment",
+    entityId: pay.id,
+    diff: {
+      refundId: ref!.id,
+      clientId: pay.client_id,
+      amountPaisa: input.amountPaisa,
+      method: input.method,
+      reason: input.reason,
+      rolledBackValidity,
+      closedMonth: isClosedMonth,
+    },
+  });
+
+  return {
+    refundId: ref!.id,
+    paymentId: pay.id,
+    clientId: pay.client_id,
+    amountPaisa: input.amountPaisa,
+    method: input.method,
+    rolledBackValidity,
+    closedMonth: isClosedMonth,
+  };
 }

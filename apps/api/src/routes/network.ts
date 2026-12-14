@@ -875,6 +875,9 @@ network.get("/olts", requirePermission("olt.view"), async (c) => {
       sysDescr: string | null;
       status: string;
       lastSyncAt: string | null;
+      lastSuccessfulSyncAt: string | null;
+      syncIntervalMin: number;
+      writeVerified: boolean;
       lastSyncStatus: string;
       lastSyncError: string | null;
       consecutiveAuthFailures: number;
@@ -882,29 +885,40 @@ network.get("/olts", requirePermission("olt.view"), async (c) => {
       onlineOnus: number;
       totalOnus: number;
       weakOnus: number;
+      extraOnus: number;
     }[]>`
       SELECT o.id, o.name, o.host, o.snmp_port AS "snmpPort",
              o.connection_method AS "connectionMethod", o.username,
              o.router_id AS "routerId", r.name AS "routerName",
              o.pop_id AS "popId", p.name AS "popName",
              o.brand, o.pon_type AS "ponType", o.sys_object_id AS "sysObjectId", o.sys_descr AS "sysDescr",
-             o.status, o.last_sync_at AS "lastSyncAt", o.last_sync_status AS "lastSyncStatus",
+             o.status, o.last_sync_at AS "lastSyncAt",
+             COALESCE(o.last_successful_sync_at, o.last_sync_at) AS "lastSuccessfulSyncAt",
+             COALESCE(o.sync_interval_min, 30) AS "syncIntervalMin",
+             COALESCE(o.write_verified, false) AS "writeVerified",
+             o.last_sync_status AS "lastSyncStatus",
              o.last_sync_error AS "lastSyncError", o.consecutive_auth_failures AS "consecutiveAuthFailures",
-             GREATEST(o.pon_ports_count, (SELECT COUNT(DISTINCT pon_port) FROM olt_onus u WHERE u.olt_id = o.id))::int AS "ponPortsCount",
+             GREATEST(o.pon_ports_count, COALESCE(o.pon_port_count, 0), (SELECT COUNT(DISTINCT pon_port) FROM olt_onus u WHERE u.olt_id = o.id))::int AS "ponPortsCount",
              CASE WHEN o.status = 'online' THEN (SELECT COUNT(*) FILTER (WHERE u.status = 'online') FROM olt_onus u WHERE u.olt_id = o.id)::int ELSE 0 END AS "onlineOnus",
-             (SELECT COUNT(*) FROM olt_onus u WHERE u.olt_id = o.id)::int AS "totalOnus",
-             (SELECT COUNT(*) FROM olt_onus u WHERE u.olt_id = o.id AND u.weak_signal = true AND u.status = 'online')::int AS "weakOnus"
+             (SELECT COUNT(*) FROM olt_onus u WHERE u.olt_id = o.id AND COALESCE(u.is_extra_user, false) = false)::int AS "totalOnus",
+             (SELECT COUNT(*) FROM olt_onus u WHERE u.olt_id = o.id AND u.weak_signal = true AND u.status = 'online')::int AS "weakOnus",
+             (SELECT COUNT(*) FROM olt_onus u WHERE u.olt_id = o.id AND COALESCE(u.is_extra_user, false) = true)::int AS "extraOnus"
       FROM olts o
       LEFT JOIN routers r ON r.id = o.router_id
       LEFT JOIN pops p ON p.id = o.pop_id
       ORDER BY o.created_at DESC`;
 
+    const nowMs = Date.now();
     const enriched = rows.map((o) => {
       const unreachable = o.status !== "online";
+      const lastOkMs = o.lastSuccessfulSyncAt ? new Date(o.lastSuccessfulSyncAt).getTime() : 0;
+      const intervalMs = Math.max(5, Number(o.syncIntervalMin ?? 30)) * 60_000;
+      const isStale = lastOkMs > 0 ? (nowMs - lastOkMs) > intervalMs * 2 : o.totalOnus > 0;
       const unknownOnus = unreachable ? Number(o.totalOnus) : 0;
       const onlineOnus = unreachable ? 0 : Number(o.onlineOnus);
       const offlineOnus = unreachable ? 0 : Math.max(0, Number(o.totalOnus) - onlineOnus);
-      return { ...o, onlineOnus, offlineOnus, unknownOnus };
+      const staleOnus = isStale ? Number(o.totalOnus) : 0;
+      return { ...o, isStale, staleOnus, onlineOnus, offlineOnus, unknownOnus };
     });
 
     const summary = {
@@ -914,6 +928,8 @@ network.get("/olts", requirePermission("olt.view"), async (c) => {
       offlineOnus: enriched.reduce((s, x) => s + Number(x.offlineOnus), 0),
       unknownOnus: enriched.reduce((s, x) => s + Number(x.unknownOnus), 0),
       weakSignals: enriched.reduce((s, x) => s + Number(x.weakOnus), 0),
+      extraOnus: enriched.reduce((s, x) => s + Number(x.extraOnus), 0),
+      staleOnus: enriched.reduce((s, x) => s + Number(x.staleOnus), 0),
     };
     return { items: enriched, summary };
   });
@@ -1284,10 +1300,17 @@ network.post(
       onuIndex: z.number().int().nonnegative(),
       macAddress: z.string().nullable().optional(),
       serialNumber: z.string().nullable().optional(),
+      routerMac: z.string().nullable().optional(),
+      description: z.string().nullable().optional(),
+      onuModel: z.string().nullable().optional(),
       status: z.enum(["online", "offline", "los", "dying_gasp"]),
       rawRxPower: z.number().nullable().optional(),
       rawTxPower: z.number().nullable().optional(),
       distanceMeters: z.number().int().nonnegative().nullable().optional(),
+      voltageV: z.number().nullable().optional(),
+      temperatureC: z.number().nullable().optional(),
+      offlineReason: z.string().nullable().optional(),
+      isExtraUser: z.boolean().optional(),
     })).default([]),
   })),
   async (c) => {
@@ -1305,10 +1328,17 @@ network.post(
           onuIndex: r.onuIndex,
           macAddress: r.macAddress ?? null,
           serialNumber: r.serialNumber ?? null,
+          routerMac: r.routerMac ?? null,
+          description: r.description ?? null,
+          onuModel: r.onuModel ?? null,
           status: r.status,
           rawRxPower: r.rawRxPower ?? null,
           rawTxPower: r.rawTxPower ?? null,
           distanceMeters: r.distanceMeters ?? null,
+          voltageV: r.voltageV ?? null,
+          temperatureC: r.temperatureC ?? null,
+          offlineReason: r.offlineReason ?? null,
+          isExtraUser: r.isExtraUser ?? false,
         })),
       ),
     );
@@ -1319,30 +1349,69 @@ network.post(
 network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
   const oltId = c.req.param("id");
   const matched = c.req.query("matched");
+  const extra = c.req.query("extra");
   const q = (c.req.query("q") ?? "").trim();
   const like = q ? `%${q}%` : null;
-  const { items, oltStatus } = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
-    const [olt] = await tx<{ status: string }[]>`SELECT status FROM olts WHERE id = ${oltId}`;
+  const result = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
+    const [olt] = await tx<{
+      status: string;
+      sync_interval_min: number | null;
+      last_successful_sync_at: string | null;
+      last_sync_at: string | null;
+      write_verified: boolean;
+    }[]>`
+      SELECT status, sync_interval_min, last_successful_sync_at::text, last_sync_at::text, COALESCE(write_verified, false) AS write_verified
+      FROM olts WHERE id = ${oltId}`;
     const oltUnreachable = olt ? olt.status !== "online" : false;
+    const syncMin = Number(olt?.sync_interval_min ?? 30);
+    const lastOk = olt?.last_successful_sync_at ?? olt?.last_sync_at ?? null;
+    const isStale = lastOk ? (Date.now() - new Date(lastOk).getTime()) > syncMin * 2 * 60_000 : false;
+
+    const [cnt] = await tx<{ extraCount: number; activeCount: number }[]>`
+      SELECT COUNT(*) FILTER (WHERE COALESCE(is_extra_user, false) = true)::int AS "extraCount",
+             COUNT(*) FILTER (WHERE COALESCE(is_extra_user, false) = false)::int AS "activeCount"
+      FROM olt_onus WHERE olt_id = ${oltId}`;
+
     const rows = await tx<Record<string, unknown>[]>`
       SELECT o.id, o.pon_port AS "ponPort", o.onu_index AS "onuIndex", o.mac_address AS "macAddress",
-             o.serial_number AS "serialNumber", COALESCE(o.vendor, 'Unknown') AS vendor, o.vlan, o.ip_address AS "ipAddress",
+             o.serial_number AS "serialNumber", COALESCE(o.vendor, 'Unknown') AS vendor, o.vlan,
+             COALESCE(host(os.assigned_ip), o.ip_address::text) AS "ipAddress",
              o.status, o.rx_power_dbm AS "rxPowerDbm", o.tx_power_dbm AS "txPowerDbm",
-             o.weak_signal AS "weakSignal", o.distance_meters AS "distanceMeters",
+             o.weak_signal AS "weakSignal",
+             COALESCE(o.distance_m, o.distance_meters) AS "distanceMeters",
+             o.voltage_v AS "voltageV", o.temperature_c AS "temperatureC",
+             o.onu_model AS "onuModel",
+             COALESCE(cl.last_caller_id_mac, o.router_mac) AS "routerMac",
+             COALESCE(cl.router_mac_vendor, o.router_vendor) AS "routerVendor",
+             COALESCE(o.match_source, CASE WHEN o.client_id IS NOT NULL THEN 'manual' ELSE 'unmatched' END) AS "matchSource",
+             COALESCE(o.offline_reason, o.last_down_cause) AS "offlineReason",
+             COALESCE(o.is_extra_user, false) AS "isExtraUser",
+             COALESCE(o.disabled_on_olt, false) AS "disabledOnOlt",
+             COALESCE(o.last_synced_at, o.updated_at)::text AS "lastSyncedAt",
              o.last_down_cause AS "lastDownCause", o.client_id AS "clientId",
-             cl.pppoe_username AS "pppoeUsername", cl.name AS "clientName"
+             cl.code AS "clientCode", cl.name AS "clientName", cl.address AS "clientAddress",
+             cl.pppoe_username AS "pppoeUsername"
       FROM olt_onus o
       LEFT JOIN clients cl ON cl.id = o.client_id
+      LEFT JOIN LATERAL (
+        SELECT assigned_ip FROM open_sessions WHERE client_id = cl.id ORDER BY last_seen_at DESC LIMIT 1
+      ) os ON true
       WHERE o.olt_id = ${oltId}
         AND (${matched ?? null}::text IS NULL
              OR (${matched ?? ""} = 'true' AND o.client_id IS NOT NULL)
              OR (${matched ?? ""} = 'false' AND o.client_id IS NULL))
+        AND (${extra ?? null}::text IS NULL
+             OR (${extra ?? ""} = 'true' AND COALESCE(o.is_extra_user, false) = true)
+             OR (${extra ?? ""} = 'false' AND COALESCE(o.is_extra_user, false) = false))
         AND (
           ${like}::text IS NULL
           OR o.pon_port ILIKE ${like}
           OR COALESCE(o.mac_address, '') ILIKE ${like}
+          OR COALESCE(o.router_mac, '') ILIKE ${like}
           OR COALESCE(o.serial_number, '') ILIKE ${like}
           OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like}
+          OR COALESCE(cl.name, '') ILIKE ${like}
+          OR COALESCE(cl.code, '') ILIKE ${like}
         )
       ORDER BY o.pon_port, o.onu_index`;
     const mapped = rows.map((r) => ({
@@ -1350,9 +1419,18 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
       runState: oltUnreachable ? "unknown" : r["status"] === "online" ? "online" : "offline",
       downCause: oltUnreachable ? "olt_pop_down" : (r["lastDownCause"] ?? null),
     }));
-    return { items: mapped, oltStatus: olt?.status ?? "unknown" };
+    return {
+      items: mapped,
+      oltStatus: olt?.status ?? "unknown",
+      isStale,
+      lastSuccessfulSyncAt: lastOk,
+      syncIntervalMin: syncMin,
+      writeVerified: Boolean(olt?.write_verified),
+      extraCount: cnt?.extraCount ?? 0,
+      activeCount: cnt?.activeCount ?? 0,
+    };
   });
-  return c.json({ items, oltStatus });
+  return c.json(result);
 });
 
 network.post(
@@ -1364,7 +1442,7 @@ network.post(
     const onuId = c.req.param("onuId");
     const { clientId } = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
-      await tx`UPDATE olt_onus SET client_id = ${clientId}, updated_at = now() WHERE id = ${onuId}`;
+      await tx`UPDATE olt_onus SET client_id = ${clientId}, match_source = 'manual', updated_at = now() WHERE id = ${onuId}`;
       await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "onu.linked", entity: "olt_onu", entityId: onuId, diff: { clientId } });
     });
     return c.json({ ok: true });
@@ -1375,11 +1453,55 @@ network.post("/olts/onus/:onuId/unlink", requirePermission("olt.manage"), async 
   const user = c.get("user");
   const onuId = c.req.param("onuId");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
-    await tx`UPDATE olt_onus SET client_id = NULL, updated_at = now() WHERE id = ${onuId}`;
+    await tx`UPDATE olt_onus SET client_id = NULL, match_source = 'unmatched', updated_at = now() WHERE id = ${onuId}`;
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "onu.unlinked", entity: "olt_onu", entityId: onuId });
   });
   return c.json({ ok: true });
 });
+
+network.post(
+  "/olts/onus/:onuId/control",
+  requirePermission("olt.onu_control"),
+  zValidator("json", z.object({ action: z.enum(["reboot", "enable", "disable"]) })),
+  async (c) => {
+    const user = c.get("user");
+    const onuId = c.req.param("onuId");
+    const { action } = c.req.valid("json");
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [row] = await tx<{
+        id: string;
+        olt_id: string;
+        olt_name: string;
+        brand: string;
+        write_verified: boolean;
+        pon_port: string;
+        onu_index: number;
+      }[]>`
+        SELECT u.id, u.olt_id, o.name AS olt_name, o.brand, COALESCE(o.write_verified, false) AS write_verified, u.pon_port, u.onu_index
+        FROM olt_onus u
+        JOIN olts o ON o.id = u.olt_id
+        WHERE u.id = ${onuId}`;
+      if (!row) throw new HTTPException(404, { message: "ONU not found" });
+      if (!row.write_verified) {
+        throw new HTTPException(400, {
+          message: `Unverified OLT vendor (${row.brand}): ONU ${action} is disabled until verified on real hardware`,
+        });
+      }
+      if (action === "disable" || action === "enable") {
+        await tx`UPDATE olt_onus SET disabled_on_olt = ${action === "disable"}, updated_at = now() WHERE id = ${onuId}`;
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: `onu.${action}`,
+        entity: "olt_onu",
+        entityId: onuId,
+        diff: { oltId: row.olt_id, oltName: row.olt_name, ponPort: row.pon_port, onuIndex: row.onu_index },
+      });
+      return { ok: true, action };
+    });
+    return c.json(out);
+  },
+);
 
 network.get("/olts/onus/:onuId/history", requirePermission("olt.view"), async (c) => {
   const onuId = c.req.param("onuId");

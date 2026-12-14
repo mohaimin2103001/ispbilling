@@ -36,11 +36,17 @@ export function formatDisplayDate(raw: string | null | undefined, lang: Lang = "
   return lang === "bn" ? toBanglaDigits(out) : out;
 }
 
+export function isValidTimestamp(raw: string | Date | null | undefined): Date | null {
+  if (!raw) return null;
+  const d = raw instanceof Date ? raw : new Date(raw);
+  if (Number.isNaN(d.getTime()) || d.getTime() <= 0 || d.getUTCFullYear() < 1980) return null;
+  return d;
+}
+
 /** Format ISO timestamp in Asia/Dhaka using consistent language digits & month names. */
 export function formatDateTime(raw: string | Date | null | undefined, lang: Lang = "en"): string {
-  if (!raw) return "—";
-  const d = raw instanceof Date ? raw : new Date(raw);
-  if (Number.isNaN(d.getTime())) return "—";
+  const d = isValidTimestamp(raw);
+  if (!d) return "—";
   const dhaka = new Date(d.getTime() + 6 * 3_600_000);
   const year = dhaka.getUTCFullYear();
   const mon = (lang === "bn" ? MONTHS_BN : MONTHS_EN)[dhaka.getUTCMonth()] ?? "";
@@ -52,14 +58,70 @@ export function formatDateTime(raw: string | Date | null | undefined, lang: Lang
 }
 
 export function formatTime(raw: string | Date | null | undefined, lang: Lang = "en"): string {
-  if (!raw) return "—";
-  const d = raw instanceof Date ? raw : new Date(raw);
-  if (Number.isNaN(d.getTime())) return "—";
+  const d = isValidTimestamp(raw);
+  if (!d) return "—";
   const dhaka = new Date(d.getTime() + 6 * 3_600_000);
   const hh = String(dhaka.getUTCHours()).padStart(2, "0");
   const mm = String(dhaka.getUTCMinutes()).padStart(2, "0");
   const out = `${hh}:${mm}`;
   return lang === "bn" ? toBanglaDigits(out) : out;
+}
+
+export function formatDurationSince(from: string | Date | null | undefined, lang: Lang = "en", now: Date = new Date()): string {
+  const d = isValidTimestamp(from);
+  if (!d) return "";
+  const diffSec = Math.max(0, Math.floor((now.getTime() - d.getTime()) / 1000));
+  const days = Math.floor(diffSec / 86400);
+  const hrs = Math.floor((diffSec % 86400) / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  if (lang === "bn") {
+    if (days > 0) return toBanglaDigits(`${days} দিন ${hrs} ঘণ্টা`);
+    if (hrs > 0) return toBanglaDigits(`${hrs} ঘণ্টা ${mins} মি.`);
+    return toBanglaDigits(`${Math.max(1, mins)} মিনিট`);
+  }
+  if (days > 0) return `${days}d ${hrs}h`;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${Math.max(1, mins)}m`;
+}
+
+/**
+ * §14 Last Online 4-case honest formatter (epoch 0 / empty never yields a duration):
+ * 1. Online now -> Online
+ * 2. Was active, now offline -> Last Online: <dt> + Offline: <dur>
+ * 3. Never online (new user) -> Last Online: never online + Created: <dt> (<ago>)
+ * 4. Unknown (import/old data without valid seen/created timestamp) -> Last Online: unknown
+ */
+export function formatLastOnline(
+  input: {
+    isOnline?: boolean;
+    lastSeenAt?: string | null;
+    lastLogoutAt?: string | null;
+    createdAt?: string | null;
+  },
+  lang: Lang = "en",
+): { primary: string; secondary?: string } {
+  if (input.isOnline) {
+    return { primary: lang === "bn" ? "অনলাইন (সক্রিয়)" : "Online" };
+  }
+  const lastValid = isValidTimestamp(input.lastSeenAt) ?? isValidTimestamp(input.lastLogoutAt);
+  if (lastValid) {
+    const dt = formatDateTime(lastValid, lang);
+    const dur = formatDurationSince(lastValid, lang);
+    return lang === "bn"
+      ? { primary: `সর্বশেষ অনলাইন: ${dt}`, secondary: `অফলাইন: ${dur}` }
+      : { primary: `Last Online: ${dt}`, secondary: `Offline: ${dur}` };
+  }
+  const createdValid = isValidTimestamp(input.createdAt);
+  if (createdValid) {
+    const dt = formatDateTime(createdValid, lang);
+    const ago = formatDurationSince(createdValid, lang);
+    return lang === "bn"
+      ? { primary: "সর্বশেষ অনলাইন: কখনো অনলাইন হয়নি", secondary: `তৈরি: ${dt} (${ago} আগে)` }
+      : { primary: "Last Online: never online", secondary: `Created: ${dt} (${ago} ago)` };
+  }
+  return {
+    primary: lang === "bn" ? "সর্বশেষ অনলাইন: অজানা" : "Last Online: unknown",
+  };
 }
 
 export function formatStatusLabel(status: string, lang: Lang = "en"): string {

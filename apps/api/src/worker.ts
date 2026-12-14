@@ -1,9 +1,12 @@
 import { keyFromBase64 } from "@isp/crypto";
 import {
   archiveOldIpLogs,
+  checkAbnormalBandwidthAlerts,
   createSql,
+  evaluateAreaDownIncidents,
   pollTenantOlts,
   pollTenantRouters,
+  processCommandQueueBatch,
   rollupOpticalHistory,
   runAutoExpire1159,
   runNightly,
@@ -24,16 +27,37 @@ const sql = createSql(env.DATABASE_URL, { max: 3 });
 const kek = keyFromBase64(env.MASTER_KEY_B64);
 let lastBilledDay = "";
 let lastExpiredDay = "";
+let lastAbnBwHour = "";
 let pollingRouters = false;
 let pollingOlts = false;
+let processingCommands = false;
+
+async function processCommandsTick() {
+  if (processingCommands) return;
+  processingCommands = true;
+  try {
+    const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
+    for (const t of tenants) {
+      await tenantTx(sql, { tenantId: t.id }, (tx) => processCommandQueueBatch(tx, t.id, kek, 25));
+    }
+  } catch (e) {
+    console.error("command queue tick failed", e);
+  } finally {
+    processingCommands = false;
+  }
+}
 
 async function pollOltsTick() {
   if (pollingOlts) return;
   pollingOlts = true;
   try {
     const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
+    const now = new Date();
     for (const t of tenants) {
-      await tenantTx(sql, { tenantId: t.id }, (tx) => pollTenantOlts(tx, t.id, kek));
+      await tenantTx(sql, { tenantId: t.id }, async (tx) => {
+        await pollTenantOlts(tx, t.id, kek);
+        await evaluateAreaDownIncidents(tx, t.id, now);
+      });
     }
   } catch (e) {
     console.error("olt poll tick failed", e);
@@ -49,9 +73,10 @@ async function pollRoutersTick() {
     const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
     const now = new Date();
     for (const t of tenants) {
-      await tenantTx(sql, { tenantId: t.id }, (tx) =>
-        pollTenantRouters(tx, t.id, kek, now, { respectSyncInterval: true, reconcileSecrets: true }),
-      );
+      await tenantTx(sql, { tenantId: t.id }, async (tx) => {
+        await pollTenantRouters(tx, t.id, kek, now, { respectSyncInterval: true, reconcileSecrets: true });
+        await evaluateAreaDownIncidents(tx, t.id, now);
+      });
     }
   } catch (e) {
     console.error("router poll tick failed", e);
@@ -69,6 +94,13 @@ async function tick() {
     }
     const today = dhakaToday(now);
     const dhakaHour = new Date(now.getTime() + 6 * 3_600_000).getUTCHours();
+    const hourKey = `${today}:${dhakaHour}`;
+    if (hourKey !== lastAbnBwHour) {
+      for (const t of tenants) {
+        await tenantTx(sql, { tenantId: t.id }, (tx) => checkAbnormalBandwidthAlerts(tx, t.id, now));
+      }
+      lastAbnBwHour = hourKey;
+    }
 
     if (today !== lastBilledDay && dhakaHour >= 0) {
       const r = await runNightly(sql, today);
@@ -98,8 +130,7 @@ async function tick() {
 await tick();
 await pollRoutersTick();
 setInterval(tick, 60_000);
-setInterval(pollRoutersTick, 15_000);
-setInterval(pollOltsTick, 60_000);
+setInterval(processCommandsTick, 15_000);
 setInterval(pollRoutersTick, 30_000);
-setInterval(pollOltsTick, 300_000);
-console.log("worker started (60s scheduler + 30s MikroTik PPPoE poller + 5m OLT poller)");
+setInterval(pollOltsTick, 1_800_000);
+console.log("worker started (60s scheduler + 15s command queue + 30s MikroTik poller + 30m OLT poller)");

@@ -7,6 +7,7 @@ export * from "./reconcile.js";
 export * from "./sms.js";
 export * from "./downcause.js";
 export * from "./olt.js";
+export * from "./oui-bd.js";
 export * from "./balance-chain.js";
 export * from "./sla.js";
 export * from "./client-id.js";

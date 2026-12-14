@@ -2,7 +2,7 @@ import { dhakaToday } from "@isp/domain";
 import { appendActivity } from "./ledger.js";
 import type { Tx } from "./tenant.js";
 
-export type NetworkAlertCategory = "mikrotik" | "olt";
+export type NetworkAlertCategory = "mikrotik" | "olt" | "area_down" | "bandwidth" | "security" | "command";
 export type NetworkAlertSeverity = "critical" | "warning" | "info";
 export type NetworkAlertState = "active" | "acknowledged" | "resolved";
 export type NetworkAlertType =
@@ -13,10 +13,20 @@ export type NetworkAlertType =
   | "olt_down"
   | "login_failed"
   | "weak_signal"
+  | "too_strong_signal"
   | "power_drop_3db"
   | "below_minus_25"
   | "fiber_cut"
-  | "power_off";
+  | "power_off"
+  | "area_down"
+  | "abnormal_bandwidth"
+  | "router_cpu_high"
+  | "router_ram_high"
+  | "wan_packet_loss"
+  | "wan_latency_high"
+  | "tunnel_down"
+  | "mac_mismatch"
+  | "command_failed";
 
 export interface RaiseNetworkAlertInput {
   tenantId: string;

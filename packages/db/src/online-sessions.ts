@@ -1,5 +1,5 @@
 import { decrypt } from "@isp/crypto";
-import { dhakaToday } from "@isp/domain";
+import { dhakaToday, lookupBangladeshMacVendor, normalizeMac } from "@isp/domain";
 import {
   classifyRouterErrorReason,
   raiseOrUpdateNetworkAlert,
@@ -234,15 +234,26 @@ export async function pollRouterActiveSessions(
   let pppLogs: Record<string, string>[] = [];
   const clients = await tx<{
     id: string;
+    name: string;
     pppoe_username: string;
     status: string;
     is_blocked: boolean;
     is_inactive: boolean;
+    mac_address: string | null;
+    mac_bound: boolean;
+    mac_bind_mode: string;
   }[]>`
-    SELECT id, pppoe_username, status, is_blocked, is_inactive
+    SELECT id, name, pppoe_username, status, is_blocked, is_inactive, mac_address, mac_bound, mac_bind_mode
     FROM clients
     WHERE tenant_id = ${tenantId} AND deleted_at IS NULL`;
   const clientByName = new Map(clients.map((c) => [c.pppoe_username.toLowerCase(), c]));
+
+  let cpuLoad: number | null = null;
+  let memUsedBytes: number | null = null;
+  let memTotalBytes: number | null = null;
+  let wanLatencyMs: number | null = null;
+  let wanLossPct: number | null = null;
+  let wanJitterMs: number | null = null;
 
   try {
     const res = await withRouterOs(opts, async (api) => {
@@ -263,6 +274,44 @@ export async function pollRouterActiveSessions(
       } catch {
         logs = [];
       }
+      // Best-effort §6.3 CPU/RAM & §6.4 WAN ping telemetry
+      try {
+        const sysRes = await api.command(["/system/resource/print"]);
+        if (sysRes[0]) {
+          const c = Number(sysRes[0]["cpu-load"]);
+          const free = Number(sysRes[0]["free-memory"]);
+          const total = Number(sysRes[0]["total-memory"]);
+          if (Number.isFinite(c)) cpuLoad = Math.round(c);
+          if (Number.isFinite(total) && total > 0) {
+            memTotalBytes = Math.round(total);
+            if (Number.isFinite(free)) memUsedBytes = Math.max(0, Math.round(total - free));
+          }
+        }
+      } catch { /* ignore unsupported routers */ }
+      try {
+        const [rCfg] = await tx<{ wan_ping_target: string | null }[]>`
+          SELECT wan_ping_target FROM routers WHERE id = ${routerId}`;
+        const pingTarget = rCfg?.wan_ping_target || "8.8.8.8";
+        const pingRows = await api.command(["/ping", `=address=${pingTarget}`, "=count=3"]);
+        if (pingRows.length > 0) {
+          const times = pingRows
+            .map((p) => {
+              const raw = (p["time"] ?? "").replace(/ms$/i, "").trim();
+              const num = Number(raw);
+              return Number.isFinite(num) ? num : null;
+            })
+            .filter((v): v is number => v !== null);
+          const sent = pingRows.length;
+          const received = times.length;
+          wanLossPct = Math.round(((sent - received) / sent) * 10000) / 100;
+          if (times.length > 0) {
+            wanLatencyMs = Math.round((times.reduce((s, x) => s + x, 0) / times.length) * 100) / 100;
+            const minT = Math.min(...times);
+            const maxT = Math.max(...times);
+            wanJitterMs = Math.round((maxT - minT) * 100) / 100;
+          }
+        }
+      } catch { /* ignore if ping restricted */ }
       return { list: list.filter((a) => !kickIds.includes(a[".id"] ?? "")), logs };
     });
     actives = res.list;
@@ -293,8 +342,52 @@ export async function pollRouterActiveSessions(
   await tx`
     UPDATE routers
     SET poll_reachable = true, last_polled_at = ${now}, last_poll_error = NULL,
-        status = 'connected', last_seen = ${now}
+        status = 'connected', last_seen = ${now},
+        cpu_load = COALESCE(${cpuLoad}, cpu_load),
+        memory_used_bytes = COALESCE(${memUsedBytes}, memory_used_bytes),
+        memory_total_bytes = COALESCE(${memTotalBytes}, memory_total_bytes),
+        wan_latency_ms = COALESCE(${wanLatencyMs}, wan_latency_ms),
+        wan_loss_percent = COALESCE(${wanLossPct}, wan_loss_percent),
+        wan_jitter_ms = COALESCE(${wanJitterMs}, wan_jitter_ms),
+        resource_updated_at = CASE WHEN ${cpuLoad !== null || wanLatencyMs !== null} THEN ${now} ELSE resource_updated_at END
     WHERE id = ${routerId}`;
+  if (cpuLoad !== null || memTotalBytes !== null || wanLatencyMs !== null || wanLossPct !== null) {
+    await tx`
+      INSERT INTO router_health_samples (
+        tenant_id, router_id, cpu_load, memory_used_bytes, memory_total_bytes, latency_ms, packet_loss_pct, jitter_ms, sampled_at
+      )
+      VALUES (
+        ${tenantId}, ${routerId}, ${cpuLoad}, ${memUsedBytes}, ${memTotalBytes}, ${wanLatencyMs}, ${wanLossPct}, ${wanJitterMs}, ${now}
+      )`;
+    const [mp] = await tx<{ alert_thresholds: Record<string, number> | null }[]>`
+      SELECT alert_thresholds FROM merchant_profiles WHERE tenant_id = ${tenantId} LIMIT 1`;
+    const thr = mp?.alert_thresholds ?? {};
+    const cpuLim = Number(thr["cpu_pct"] ?? 85);
+    const ramLim = Number(thr["ram_pct"] ?? 90);
+    const lossLim = Number(thr["wan_loss_pct"] ?? 20);
+    if (cpuLoad !== null && cpuLoad > cpuLim) {
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId, category: "mikrotik", alertType: "router_cpu_high", severity: "warning",
+        dedupKey: `router:${routerId}:cpu`, routerId, deviceName: routerMeta.name, deviceIp: routerMeta.host,
+        reasonKey: "router_cpu_high", reasonText: `Router CPU high (${cpuLoad}% > ${cpuLim}%)`, details: { cpuLoad, threshold: cpuLim },
+      });
+    }
+    if (memUsedBytes !== null && memTotalBytes && (memUsedBytes / memTotalBytes) * 100 > ramLim) {
+      const ramPct = Math.round((memUsedBytes / memTotalBytes) * 100);
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId, category: "mikrotik", alertType: "router_ram_high", severity: "warning",
+        dedupKey: `router:${routerId}:ram`, routerId, deviceName: routerMeta.name, deviceIp: routerMeta.host,
+        reasonKey: "router_ram_high", reasonText: `Router RAM high (${ramPct}% > ${ramLim}%)`, details: { ramPct, threshold: ramLim },
+      });
+    }
+    if (wanLossPct !== null && wanLossPct > lossLim) {
+      await raiseOrUpdateNetworkAlert(tx, {
+        tenantId, category: "mikrotik", alertType: "wan_packet_loss", severity: "warning",
+        dedupKey: `router:${routerId}:wan_loss`, routerId, deviceName: routerMeta.name, deviceIp: routerMeta.host,
+        reasonKey: "wan_packet_loss", reasonText: `WAN packet loss ${wanLossPct}% (> ${lossLim}%)`, details: { wanLossPct, wanLatencyMs },
+      });
+    }
+  }
   await resolveRouterConnectivityAlert(tx, tenantId, routerId);
 
   const existingRows = await tx<OpenSessionRow[]>`
@@ -388,7 +481,32 @@ export async function pollRouterActiveSessions(
     }
 
     if (cl) {
-      await tx`UPDATE clients SET is_online = true, last_seen_at = ${now} WHERE id = ${cl.id}`;
+      const normMac = normalizeMac(mac);
+      const macVendor = normMac ? lookupBangladeshMacVendor(normMac) : null;
+      await tx`
+        UPDATE clients
+        SET is_online = true,
+            last_seen_at = ${now},
+            last_caller_id_mac = COALESCE(${normMac}, last_caller_id_mac),
+            router_mac_vendor = COALESCE(${macVendor}, router_mac_vendor)
+        WHERE id = ${cl.id}`;
+      const boundNorm = normalizeMac(cl.mac_address);
+      if (cl.mac_bound && boundNorm && normMac && normMac !== boundNorm && cl.mac_bind_mode === "warn") {
+        await raiseOrUpdateNetworkAlert(tx, {
+          tenantId,
+          category: "security",
+          alertType: "mac_mismatch",
+          severity: "warning",
+          dedupKey: `client:${cl.id}:mac_mismatch`,
+          routerId,
+          clientId: cl.id,
+          deviceName: cl.name,
+          deviceIp: ip,
+          reasonKey: "mac_mismatch",
+          reasonText: `Login from another router MAC (${normMac}, bound ${boundNorm})`,
+          details: { clientId: cl.id, pppoeUsername: cl.pppoe_username, seenMac: normMac, boundMac: boundNorm, vendor: macVendor },
+        });
+      }
     }
   }
 

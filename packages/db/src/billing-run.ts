@@ -31,6 +31,12 @@ export interface BillingRunResult {
  * so the "carried due" is represented by those invoices and is never counted twice.
  */
 export async function runBilling(tx: Tx, tenantId: string, today: DateStr): Promise<BillingRunResult> {
+  const [mp] = await tx<{ vat_enabled: boolean; vat_percent: string }[]>`
+    SELECT COALESCE(vat_enabled, false) AS vat_enabled, COALESCE(vat_percent, 0)::text AS vat_percent
+    FROM merchant_profiles WHERE tenant_id = ${tenantId} LIMIT 1`;
+  const vatEnabled = Boolean(mp?.vat_enabled);
+  const vatPercent = vatEnabled && Number(mp?.vat_percent ?? 0) > 0 ? Number(mp!.vat_percent) : 0;
+
   const candidates = await tx<{
     id: string; bill_day: number; discount_paisa: string; advance_paisa: string; grace_days: number;
     price_paisa: string; promise_until: string | null;
@@ -53,14 +59,16 @@ export async function runBilling(tx: Tx, tenantId: string, today: DateStr): Prom
     if (!isBillDay(c.bill_day, today)) continue;
     const isFree = false;
     void isFree;
-    const total = Math.max(0, Number(c.price_paisa) - Number(c.discount_paisa));
+    const subtotal = Math.max(0, Number(c.price_paisa) - Number(c.discount_paisa));
+    const vatPaisa = vatPercent > 0 ? Math.round((subtotal * vatPercent) / 100) : 0;
+    const total = subtotal + vatPaisa;
     const advance = Math.min(total, Number(c.advance_paisa));
     const payable = total - advance;
 
     const no = `INV-${ym}-${String(await nextNumber(tx, tenantId, `invoice_${ym}`)).padStart(5, "0")}`;
     const ins = await tx<{ id: string }[]>`
-      INSERT INTO invoices (tenant_id, client_id, invoice_no, period, total_paisa, due_paisa, status)
-      VALUES (${tenantId}, ${c.id}, ${no}, ${today}, ${total}, ${payable}, ${payable === 0 ? "paid" : "open"})
+      INSERT INTO invoices (tenant_id, client_id, invoice_no, period, total_paisa, subtotal_paisa, vat_percent, vat_paisa, due_paisa, status)
+      VALUES (${tenantId}, ${c.id}, ${no}, ${today}, ${total}, ${subtotal}, ${vatPercent}, ${vatPaisa}, ${payable}, ${payable === 0 ? "paid" : "open"})
       ON CONFLICT (client_id, period) DO NOTHING RETURNING id`;
     if (ins.length === 0) {
       result.skipped++;

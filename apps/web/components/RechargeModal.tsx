@@ -31,15 +31,25 @@ export function RechargeModal({
   onClose: () => void;
   onSuccess: () => void;
 }) {
-  const currentMonth = new Date().toISOString().slice(0, 7);
+  const currentMonth = new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 7);
   const [billingMonth, setBillingMonth] = useState(currentMonth);
   const [method, setMethod] = useState<"cash" | "bkash_personal" | "nagad_personal" | "gateway" | "pay_system">("cash");
   const [couponCode, setCouponCode] = useState("");
+  const [discountMode, setDiscountMode] = useState<"none" | "coupon" | "voucher">("none");
   const [discountPaisa, setDiscountPaisa] = useState(0);
   const [couponMsg, setCouponMsg] = useState<string | null>(null);
+  const [vatCfg, setVatCfg] = useState<{ vatEnabled: boolean; vatPercent: number }>({ vatEnabled: false, vatPercent: 0 });
+
+  useEffect(() => {
+    api<{ vatEnabled?: boolean; vatPercent?: number }>("/v1/merchant/settings/invoice")
+      .then((r) => setVatCfg({ vatEnabled: Boolean(r.vatEnabled), vatPercent: Number(r.vatPercent ?? 0) }))
+      .catch(() => {});
+  }, []);
 
   const billTaka = Math.max(0, Math.round(client.monthlyBillPaisa / 100));
-  const payablePaisa = Math.max(0, client.monthlyBillPaisa - discountPaisa);
+  const afterDiscountPaisa = Math.max(0, client.monthlyBillPaisa - discountPaisa);
+  const vatPaisa = vatCfg.vatEnabled && vatCfg.vatPercent > 0 ? Math.round((afterDiscountPaisa * vatCfg.vatPercent) / 100) : 0;
+  const payablePaisa = afterDiscountPaisa + vatPaisa;
   const payableTaka = Math.round(payablePaisa / 100);
 
   const [paidTaka, setPaidTaka] = useState(String(payableTaka));
@@ -54,20 +64,37 @@ export function RechargeModal({
   const couponEnabled = true;
 
   const applyCoupon = async () => {
-    if (!couponEnabled || !couponCode.trim()) return;
+    const code = couponCode.trim();
+    if (!couponEnabled || !code) return;
     setCouponMsg(null);
     setErr(null);
     try {
       const r = await api<{ valid: boolean; code: string; discountPaisa: number; payablePaisa: number }>("/v1/merchant/billing/coupons/validate", {
         method: "POST",
-        json: { code: couponCode.trim(), method, billTaka },
+        json: { code, method, billTaka },
       });
+      setDiscountMode("coupon");
       setDiscountPaisa(r.discountPaisa);
-      setPaidTaka(String(Math.round(r.payablePaisa / 100)));
+      const nextVat = vatCfg.vatEnabled && vatCfg.vatPercent > 0 ? Math.round((Math.max(0, client.monthlyBillPaisa - r.discountPaisa) * vatCfg.vatPercent) / 100) : 0;
+      setPaidTaka(String(Math.round((Math.max(0, client.monthlyBillPaisa - r.discountPaisa) + nextVat) / 100)));
       setCouponMsg(`${r.code}: -${formatMoney(r.discountPaisa, lang)}`);
-    } catch (e) {
-      setDiscountPaisa(0);
-      setCouponMsg(e instanceof Error ? e.message : "Invalid coupon");
+    } catch {
+      try {
+        const vr = await api<{ ok: boolean; discountPaisa: number }>("/v1/merchant/vouchers/validate", {
+          method: "POST",
+          json: { clientId: client.id, code, door: "office" },
+        });
+        setDiscountMode("voucher");
+        setDiscountPaisa(vr.discountPaisa);
+        const rem = Math.max(0, client.monthlyBillPaisa - vr.discountPaisa);
+        const nextVat = vatCfg.vatEnabled && vatCfg.vatPercent > 0 ? Math.round((rem * vatCfg.vatPercent) / 100) : 0;
+        setPaidTaka(String(Math.round((rem + nextVat) / 100)));
+        setCouponMsg(`Voucher ${code.toUpperCase()}: -${formatMoney(vr.discountPaisa, lang)}`);
+      } catch (ve) {
+        setDiscountMode("none");
+        setDiscountPaisa(0);
+        setCouponMsg(ve instanceof Error ? ve.message : "Invalid coupon / voucher");
+      }
     }
   };
 
@@ -101,7 +128,9 @@ export function RechargeModal({
           paidAmountTaka: Number(paidTaka) || 0,
           advanceExtraTaka: Number(advanceTaka) || 0,
           payDueTaka: includeDue ? Number(payDueTaka) || 0 : 0,
-          couponCode: couponEnabled && discountPaisa > 0 ? couponCode.trim() : null,
+          couponCode: discountMode === "coupon" && discountPaisa > 0 ? couponCode.trim() : null,
+          voucherCode: discountMode === "voucher" && discountPaisa > 0 ? couponCode.trim() : null,
+          voucherDoor: "office",
           trxId: trxId.trim() || null,
         },
       });
@@ -163,11 +192,11 @@ export function RechargeModal({
           </div>
 
           <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 10, background: "var(--surface2)" }}>
-            <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>{t(lang, "couponCodeLabel")}</div>
+            <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>{t(lang, "voucherCodeFieldLabel")}</div>
             <div style={{ display: "flex", gap: 8 }}>
               <input
                 style={{ flex: 1 }}
-                placeholder={t(lang, "couponCodeLabel")}
+                placeholder={t(lang, "voucherCodeFieldLabel")}
                 value={couponCode}
                 onChange={(e) => setCouponCode(e.target.value)}
               />
@@ -176,7 +205,7 @@ export function RechargeModal({
               </button>
             </div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
-              {couponMsg ?? `${formatMoney(discountPaisa, lang)} · ${formatMoney(payablePaisa, lang)}`}
+              {couponMsg ?? `${formatMoney(discountPaisa, lang)}${vatPaisa > 0 ? ` · ${t(lang, "vatLineLabel")} (${vatCfg.vatPercent}%): ${formatMoney(vatPaisa, lang)}` : ""} · ${formatMoney(payablePaisa, lang)}`}
             </div>
           </div>
 

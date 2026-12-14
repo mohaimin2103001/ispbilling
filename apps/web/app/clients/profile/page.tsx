@@ -6,7 +6,7 @@ import { ClientStatusDot } from "../../../components/ClientStatusDot";
 import { DateInput } from "../../../components/DateInput";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
-import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../../lib/format";
+import { formatDateTime, formatDisplayDate, formatLastOnline, formatMoney, formatNum, formatStatusLabel, isValidTimestamp } from "../../../lib/format";
 import { t, type Lang } from "../../../lib/i18n";
 
 interface ClientTicketItem {
@@ -30,6 +30,9 @@ interface PaymentItem {
   channel: string;
   trxId: string | null;
   discountPaisa: string | number;
+  vatPercent?: number | null;
+  vatPaisa?: string | number | null;
+  refundedPaisa?: string | number | null;
   receivedAt: string;
   receivedBy: { name: string; role: string; panel: string } | null;
 }
@@ -135,10 +138,17 @@ export default function ClientProfilePage() {
   // Modals / Forms
   const [activeModal, setActiveModal] = useState<
     null | "recharge" | "due" | "advance" | "discount" | "transfer" | "replace" | "receipt"
-    | "extend" | "package" | "password" | "cycle" | "location" | "sms" | "hardware"
+    | "refund" | "extend" | "package" | "password" | "cycle" | "location" | "sms" | "hardware"
   >(null);
   const [receiptPay, setReceiptPay] = useState<PaymentItem | null>(null);
   const [replacePay, setReplacePay] = useState<PaymentItem | null>(null);
+  const [refundPay, setRefundPay] = useState<PaymentItem | null>(null);
+  const [refundAmt, setRefundAmt] = useState("");
+  const [refundMethod, setRefundMethod] = useState<"cash" | "bkash" | "nagad" | "bank" | "gateway">("cash");
+  const [refundReason, setRefundReason] = useState("");
+  const [rechargeVoucher, setRechargeVoucher] = useState("");
+  const [macBindModeDraft, setMacBindModeDraft] = useState<"warn" | "block">("warn");
+  const canPerm = (perm: string) => me?.role === "merchant" || Boolean((me as { permissions?: string[] } | null)?.permissions?.includes(perm));
   const [profMenuOpen, setProfMenuOpen] = useState(false);
   const [profMenuUp, setProfMenuUp] = useState(false);
   const profMenuRef = useRef<HTMLDivElement | null>(null);
@@ -364,6 +374,22 @@ export default function ClientProfilePage() {
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginTop: 6, fontSize: 13 }}>
                 <span>PPPoE: <code>{data.client.pppoeUsername}</code></span>
                 <span>· {t(lang, "phone")}: <strong>{data.client.phone}</strong></span>
+                {(() => {
+                  const lo = formatLastOnline(
+                    {
+                      isOnline: Boolean(data.client.isOnline),
+                      lastSeenAt: data.client.lastSeenAt ?? null,
+                      lastLogoutAt: data.sessionState?.lastLogoutAt ?? null,
+                      createdAt: data.client.createdAt ?? null,
+                    },
+                    lang,
+                  );
+                  return (
+                    <span className="pill gray" title={lo.secondary ?? ""}>
+                      {lo.primary}{lo.secondary ? ` (${lo.secondary})` : ""}
+                    </span>
+                  );
+                })()}
                 <button type="button" className="sc-btn" style={{ padding: "3px 10px", minHeight: 28, fontSize: 12 }} disabled={callingNow} onClick={triggerClickToCall}>
                   📞 {callingNow ? "..." : t(lang, "clickToCallBtn")}
                 </button>
@@ -464,30 +490,36 @@ export default function ClientProfilePage() {
                     {data.client.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")}
                   </button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setErr(null); setActiveModal("extend"); }}>{t(lang, "extendExpireBtn")}</button>
-                  <button type="button" className="sc-btn" onClick={() => {
-                    setProfMenuOpen(false);
-                    const curPkgId = String(data.client.packageId ?? "");
-                    const elig = data.eligiblePackages ?? [];
-                    setNewPkgId(elig.some((p) => p.id === curPkgId) ? curPkgId : "");
-                    setWaiveDiff(false);
-                    setErr(null);
-                    setActiveModal("package");
-                  }}>{t(lang, "packageChangeBtn")}</button>
+                  {canPerm("clients.edit.package_fee") && (
+                    <button type="button" className="sc-btn" onClick={() => {
+                      setProfMenuOpen(false);
+                      const curPkgId = String(data.client.packageId ?? "");
+                      const elig = data.eligiblePackages ?? [];
+                      setNewPkgId(elig.some((p) => p.id === curPkgId) ? curPkgId : "");
+                      setWaiveDiff(false);
+                      setErr(null);
+                      setActiveModal("package");
+                    }}>{t(lang, "packageChangeBtn")}</button>
+                  )}
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); quickPost("/v1/merchant/online/session-clear", t(lang, "sessionClearBtn"), { clientId }); }}>{t(lang, "sessionClearBtn")}</button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); quickPost(`/v1/merchant/clients/${clientId}/push-secret`, t(lang, "mikrotikResyncBtn")); }}>{t(lang, "mikrotikResyncBtn")}</button>
-                  <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setRevealedPass(null); setNewPppoePass(""); setErr(null); setActiveModal("password"); }}>{t(lang, "pppoePassBtn")}</button>
+                  {canPerm("clients.edit.password") && (
+                    <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setRevealedPass(null); setNewPppoePass(""); setErr(null); setActiveModal("password"); }}>{t(lang, "pppoePassBtn")}</button>
+                  )}
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setCycleDay(String(data.client.billDay ?? 1)); setWaiveDiff(false); setErr(null); setActiveModal("cycle"); }}>{t(lang, "billCycleBtn")}</button>
-                  <button type="button" className="sc-btn" onClick={() => {
-                    setProfMenuOpen(false);
-                    setEditAddr(String(data.client.address ?? ""));
-                    setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
-                    setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
-                    setLocPopId(String(data.client.popId ?? ""));
-                    setLocZoneId(String(data.client.zoneId ?? ""));
-                    setLocAreaId(String(data.client.areaId ?? ""));
-                    setErr(null);
-                    setActiveModal("location");
-                  }}>{t(lang, "editLocationBtn")}</button>
+                  {canPerm("clients.edit.zone") && (
+                    <button type="button" className="sc-btn" onClick={() => {
+                      setProfMenuOpen(false);
+                      setEditAddr(String(data.client.address ?? ""));
+                      setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
+                      setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
+                      setLocPopId(String(data.client.popId ?? ""));
+                      setLocZoneId(String(data.client.zoneId ?? ""));
+                      setLocAreaId(String(data.client.areaId ?? ""));
+                      setErr(null);
+                      setActiveModal("location");
+                    }}>{t(lang, "editLocationBtn")}</button>
+                  )}
                   <button type="button" className="sc-btn" onClick={() => {
                     setProfMenuOpen(false);
                     setHwFiber(data.client.fiberMetersUsed != null ? String(data.client.fiberMetersUsed) : "");
@@ -566,17 +598,64 @@ export default function ClientProfilePage() {
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 6, fontSize: 13, marginBottom: 8 }}>
                 <div>{t(lang, "onuVendorLabel")}: <strong>{data.client.onuVendor || "—"}</strong></div>
                 <div>{t(lang, "onuMacLabel")}: <code>{data.client.onuMac || "—"}</code></div>
-                <div>{t(lang, "homeRouterVendorLabel")}: <strong>{data.client.homeRouterVendor || "—"}</strong></div>
+                <div>{t(lang, "homeRouterVendorLabel")}: <strong>{data.client.routerMacVendor || data.client.homeRouterVendor || "—"}</strong></div>
+                <div>{t(lang, "routerMacCol")}: <code>{data.client.lastCallerIdMac || "—"}</code></div>
                 <div>{t(lang, "homeRouterRemoteIpLabel")}: <code>{data.client.homeRouterRemoteIp || "—"}</code></div>
                 <div>{t(lang, "fiberMetersLabel")}: <strong>{data.client.fiberMetersUsed != null ? `${formatNum(Number(data.client.fiberMetersUsed), lang)} m` : "—"}</strong></div>
               </div>
-              <p>
-                {t(lang, "rxPowerCol")}:{" "}
-                <strong>{data.connectionPath.rxPowerDbm != null ? `${formatNum(data.connectionPath.rxPowerDbm, lang)} dBm` : "—"}</strong>
-                {data.connectionPath.signalStatus === "weak" && (
-                  <span className="pill red" style={{ marginLeft: 8 }}>{t(lang, "signalWeakWarning")}</span>
-                )}
-              </p>
+              {(() => {
+                const rawRx = data.connectionPath.rxPowerDbm;
+                const validRx = rawRx != null && Number.isFinite(rawRx) && rawRx <= 0 && rawRx >= -50;
+                const rxGrade = !validRx
+                  ? null
+                  : rawRx > -12
+                  ? { cls: "amber", label: t(lang, "rxTooStrongLabel") }
+                  : rawRx >= -24
+                  ? { cls: "green", label: t(lang, "rxGoodLabel") }
+                  : rawRx >= -27
+                  ? { cls: "amber", label: t(lang, "rxWeakLabel") }
+                  : { cls: "red", label: t(lang, "rxBadLabel") };
+                return (
+                  <p>
+                    {t(lang, "rxPowerCol")}:{" "}
+                    <strong>{validRx ? `${formatNum(rawRx, lang)} dBm` : "—"}</strong>
+                    {rxGrade && (
+                      <span className={`pill ${rxGrade.cls}`} style={{ marginLeft: 8 }}>{rxGrade.label}</span>
+                    )}
+                  </p>
+                );
+              })()}
+              {canPerm("clients.mac_bind") && (
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: "8px 0", padding: "8px 10px", background: "var(--surface2)", borderRadius: 8, fontSize: 13 }}>
+                  <strong>{t(lang, "macBindTitle")}:</strong>
+                  {data.client.macBound ? (
+                    <>
+                      <span className="pill green">{data.client.macBindMode === "block" ? t(lang, "macBlockModeLabel") : t(lang, "macWarnModeLabel")}</span>
+                      <button
+                        type="button"
+                        className="sc-btn"
+                        onClick={() => quickPost(`/v1/merchant/clients/${clientId}/mac-bind`, t(lang, "unbindMacBtn"), { bind: false })}
+                      >
+                        {t(lang, "unbindMacBtn")}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <select value={macBindModeDraft} onChange={(e) => setMacBindModeDraft(e.target.value as "warn" | "block")} style={{ minHeight: 30, fontSize: 12.5 }}>
+                        <option value="warn">{t(lang, "macWarnModeLabel")}</option>
+                        <option value="block">{t(lang, "macBlockModeLabel")}</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="sc-btn primary"
+                        onClick={() => quickPost(`/v1/merchant/clients/${clientId}/mac-bind`, t(lang, "bindMacBtn"), { bind: true, mode: macBindModeDraft })}
+                      >
+                        {t(lang, "bindMacBtn")}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
               <p>
                 {t(lang, "sessionLabel")}: <strong>{formatStatusLabel(data.sessionState.state, lang)}</strong> ·{" "}
                 {t(lang, "lastLogoutReasonLabel")}: <strong>{fmtLogoutReason(data.sessionState.terminateCause, lang)}</strong>
@@ -752,18 +831,49 @@ export default function ClientProfilePage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {data.payments.map((p) => (
-                    <tr key={p.id}>
-                      <td>{formatDateTime(p.receivedAt, lang)}</td>
-                      <td>{formatMoney(Number(p.amountPaisa), lang)}</td>
-                      <td>{p.method}</td>
-                      <td>{p.receivedBy ? `${p.receivedBy.name} (${p.receivedBy.role} · ${p.receivedBy.panel})` : "—"}</td>
-                      <td style={{ display: "flex", gap: 6 }}>
-                        <button type="button" className="sc-btn" onClick={() => { setReceiptPay(p); setActiveModal("receipt"); }}>{t(lang, "receiptBtn")}</button>
-                        <button type="button" className="sc-btn" onClick={() => { setReplacePay(p); setReplaceTargetId(""); setReplaceReason(""); setClientSearch(""); setErr(null); setActiveModal("replace"); }}>{t(lang, "replaceBtn")}</button>
-                      </td>
-                    </tr>
-                  ))}
+                  {data.payments.map((p) => {
+                    const maxRefundablePaisa = Math.max(0, Number(p.amountPaisa) - Number(p.refundedPaisa ?? 0));
+                    return (
+                      <tr key={p.id}>
+                        <td>{formatDateTime(p.receivedAt, lang)}</td>
+                        <td>
+                          <div>{formatMoney(Number(p.amountPaisa), lang)}</div>
+                          {Number(p.vatPaisa ?? 0) > 0 && (
+                            <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                              {t(lang, "vatLineLabel")} ({formatNum(Number(p.vatPercent ?? 0), lang)}%): {formatMoney(Number(p.vatPaisa), lang)}
+                            </div>
+                          )}
+                          {Number(p.refundedPaisa ?? 0) > 0 && (
+                            <span className="pill amber" style={{ marginTop: 2 }}>
+                              {t(lang, "refundBtn")}: {formatMoney(Number(p.refundedPaisa), lang)}
+                            </span>
+                          )}
+                        </td>
+                        <td>{p.method}</td>
+                        <td>{p.receivedBy ? `${p.receivedBy.name} (${p.receivedBy.role} · ${p.receivedBy.panel})` : "—"}</td>
+                        <td style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button type="button" className="sc-btn" onClick={() => { setReceiptPay(p); setActiveModal("receipt"); }}>{t(lang, "receiptBtn")}</button>
+                          <button type="button" className="sc-btn" onClick={() => { setReplacePay(p); setReplaceTargetId(""); setReplaceReason(""); setClientSearch(""); setErr(null); setActiveModal("replace"); }}>{t(lang, "replaceBtn")}</button>
+                          {canPerm("payment.refund") && maxRefundablePaisa > 0 && (
+                            <button
+                              type="button"
+                              className="sc-btn"
+                              onClick={() => {
+                                setRefundPay(p);
+                                setRefundAmt(String(Math.round(maxRefundablePaisa / 100)));
+                                setRefundMethod("cash");
+                                setRefundReason("");
+                                setErr(null);
+                                setActiveModal("refund");
+                              }}
+                            >
+                              {t(lang, "refundBtn")}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {data.payments.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                 </tbody>
               </table>
@@ -857,17 +967,25 @@ export default function ClientProfilePage() {
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
-                await api("/v1/merchant/billing/collect-v2", {
+                const uiMethod = method === "bkash" ? "bkash_personal" : method === "nagad" ? "nagad_personal" : "cash";
+                await api("/v1/merchant/billing/recharge", {
                   method: "POST",
                   headers: { "idempotency-key": `prof-rech-${clientId}-${Date.now()}` },
-                  json: { clientId, amountTaka: Number(amt), method, mode: "recharge" },
+                  json: {
+                    clientId,
+                    paidAmountTaka: Number(amt),
+                    method: uiMethod,
+                    ...(rechargeVoucher.trim() ? { voucherCode: rechargeVoucher.trim().toUpperCase(), voucherDoor: "office" } : {}),
+                  },
                 });
                 setActiveModal(null);
+                setRechargeVoucher("");
                 setNotice(`${t(lang, "rechargeBtn")} ✓`);
                 load(clientId!);
               } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
             }}>
               <label>{t(lang, "amountTakaLabel")}<input type="number" required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
+              <label>{t(lang, "voucherCodeFieldLabel")}<input value={rechargeVoucher} onChange={(e) => setRechargeVoucher(e.target.value)} placeholder="ANQ-..." /></label>
               <label>{t(lang, "paymentMethodLabel")}
                 <select value={method} onChange={(e) => setMethod(e.target.value as typeof method)}>
                   <option value="cash">{t(lang, "cashMethod")}</option>
@@ -1111,13 +1229,80 @@ export default function ClientProfilePage() {
               <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
             <p><strong>{data.client.name}</strong> ({data.client.code})</p>
+            {Number(receiptPay.vatPaisa ?? 0) > 0 && (
+              <>
+                <p>{t(lang, "subtotalLineLabel")}: {formatMoney(Number(receiptPay.amountPaisa) - Number(receiptPay.vatPaisa ?? 0), lang)}</p>
+                <p>{t(lang, "vatLineLabel")} ({formatNum(Number(receiptPay.vatPercent ?? 0), lang)}%): {formatMoney(Number(receiptPay.vatPaisa ?? 0), lang)}</p>
+              </>
+            )}
             <p>{t(lang, "amountTakaLabel")}: <strong>{formatMoney(Number(receiptPay.amountPaisa), lang)}</strong></p>
+            {Number(receiptPay.refundedPaisa ?? 0) > 0 && (
+              <p style={{ color: "var(--amber)" }}>{t(lang, "refundBtn")}: {formatMoney(Number(receiptPay.refundedPaisa), lang)}</p>
+            )}
             <p>{t(lang, "methodCol")}: {receiptPay.method} {receiptPay.trxId ? `· ${receiptPay.trxId}` : ""}</p>
             <p>{t(lang, "receivedByCol")}: {receiptPay.receivedBy ? `${receiptPay.receivedBy.name} (${receiptPay.receivedBy.role} · ${receiptPay.receivedBy.panel})` : "—"}</p>
             <p>{t(lang, "dateCol")}: {formatDateTime(receiptPay.receivedAt, lang)}</p>
             <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 10 }}>
               <button type="button" className="sc-btn primary" onClick={() => setActiveModal(null)}>{t(lang, "closeBtn")}</button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Payment Refund Modal */}
+      {activeModal === "refund" && refundPay && data && (
+        <div className="modal-backdrop">
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "refundModalTitle")}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <p style={{ fontSize: 13, color: "var(--muted)" }}>
+              <strong>{data.client.name}</strong> · {formatMoney(Number(refundPay.amountPaisa) - Number(refundPay.refundedPaisa ?? 0), lang)}
+            </p>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api(`/v1/merchant/payments/${refundPay.id}/refund`, {
+                  method: "POST",
+                  json: {
+                    amountTaka: Number(refundAmt),
+                    method: refundMethod,
+                    reason: refundReason.trim(),
+                  },
+                });
+                setActiveModal(null);
+                setNotice(`${t(lang, "refundModalTitle")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label>{t(lang, "amountTakaLabel")}
+                <input
+                  type="number"
+                  min={1}
+                  max={Math.max(1, Math.round((Number(refundPay.amountPaisa) - Number(refundPay.refundedPaisa ?? 0)) / 100))}
+                  required
+                  value={refundAmt}
+                  onChange={(e) => setRefundAmt(e.target.value)}
+                />
+              </label>
+              <label>{t(lang, "refundMethodLabel")}
+                <select value={refundMethod} onChange={(e) => setRefundMethod(e.target.value as typeof refundMethod)}>
+                  <option value="cash">{t(lang, "cashMethod")}</option>
+                  <option value="bkash">{t(lang, "bkashMethod")}</option>
+                  <option value="nagad">{t(lang, "nagadMethod")}</option>
+                  <option value="bank">Bank</option>
+                  <option value="gateway">Gateway</option>
+                </select>
+              </label>
+              <label>{t(lang, "refundReasonLabel")}
+                <input required minLength={3} value={refundReason} onChange={(e) => setRefundReason(e.target.value)} />
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "refundBtn")}</button>
+              </div>
+            </form>
           </div>
         </div>
       )}
@@ -1135,7 +1320,7 @@ export default function ClientProfilePage() {
               await quickPost("/v1/merchant/billing/extend-expire", t(lang, "extendExpireBtn"), { clientId, days: Number(extendDays) });
               setActiveModal(null);
             }}>
-              <label>{t(lang, "daysLabel")} (1–5)<input type="number" min={1} max={5} required value={extendDays} onChange={(e) => setExtendDays(e.target.value)} /></label>
+              <label>{t(lang, "daysLabel")} (1–3)<input type="number" min={1} max={3} required value={extendDays} onChange={(e) => setExtendDays(e.target.value)} /></label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "confirmActionBtn")}</button>

@@ -139,6 +139,29 @@ export default function AlertsPage() {
   });
   const [openAlerts, setOpenAlerts] = useState<OpenAlertRow[]>([]);
   const [resolvedAlerts, setResolvedAlerts] = useState<ResolvedAlertRow[]>([]);
+  const [incidents, setIncidents] = useState<{
+    id: string;
+    scopeType: string;
+    scopeName: string;
+    state: "open" | "acknowledged" | "recovered";
+    totalCount: number;
+    downCount: number;
+    probableCause: string | null;
+    cutLocation: string | null;
+    updatedAt: string;
+  }[]>([]);
+  const [abnormalBw, setAbnormalBw] = useState<{
+    id: string;
+    clientId: string;
+    code: string;
+    clientName: string;
+    pppoeUsername: string;
+    alertDate: string;
+    todayBytes: string;
+    baselineBytes: string;
+    multiple: number;
+    acknowledged: boolean;
+  }[]>([]);
   const [tab, setTab] = useState<FilterTab>("all");
   const [ackingId, setAckingId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -154,6 +177,8 @@ export default function AlertsPage() {
         setErr(null);
       })
       .catch((e: Error) => setErr(e.message));
+    api<{ items: typeof incidents }>("/v1/merchant/incidents/area-down").then((r) => setIncidents(r.items ?? [])).catch(() => {});
+    api<{ items: typeof abnormalBw }>("/v1/merchant/alerts/abnormal-bandwidth").then((r) => setAbnormalBw(r.items ?? [])).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -257,6 +282,97 @@ export default function AlertsPage() {
 
       {openAlerts.length === 0 && (
         <div className="banner" style={{ marginBottom: 16 }}>{t(lang, "allHealthyMsg")}</div>
+      )}
+
+      {/* Part 1.5: Area Down Incident Board & Abnormal Bandwidth (3x) */}
+      {incidents.length > 0 && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <h3>{t(lang, "areaDownIncidentsTitle")} ({formatNum(incidents.length, lang)})</h3>
+          <div className="table-wrap" style={{ marginTop: 10 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>{t(lang, "areaLabel")}</th>
+                  <th>Down / Total</th>
+                  <th>{t(lang, "probableCauseCol")}</th>
+                  <th>{t(lang, "cutLocationCol")}</th>
+                  <th>{t(lang, "statusCol")}</th>
+                  <th>{t(lang, "actionsCol")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {incidents.map((inc) => (
+                  <tr key={inc.id}>
+                    <td><strong>{inc.scopeName}</strong> ({inc.scopeType})</td>
+                    <td>{formatNum(inc.downCount, lang)} / {formatNum(inc.totalCount, lang)}</td>
+                    <td>{inc.probableCause ?? "—"}</td>
+                    <td>{inc.cutLocation ?? "—"}</td>
+                    <td><span className={`pill ${inc.state === "recovered" ? "green" : inc.state === "acknowledged" ? "gray" : "red"}`}>{inc.state}</span></td>
+                    <td>
+                      {inc.state === "open" && canAck && (
+                        <button
+                          type="button"
+                          className="sc-btn"
+                          onClick={async () => {
+                            await api(`/v1/merchant/incidents/area-down/${inc.id}/acknowledge`, { method: "POST" });
+                            load();
+                          }}
+                        >
+                          {t(lang, "ackBtn")}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {abnormalBw.length > 0 && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <h3>{t(lang, "abnormalBwTitle")} ({formatNum(abnormalBw.length, lang)})</h3>
+          <div className="table-wrap" style={{ marginTop: 10 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>{t(lang, "dateCol")}</th>
+                  <th>{t(lang, "clientNameCol")}</th>
+                  <th>PPPoE</th>
+                  <th>{t(lang, "bwTotalUsage")}</th>
+                  <th>{t(lang, "actionsCol")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {abnormalBw.map((ab) => (
+                  <tr key={ab.id}>
+                    <td>{ab.alertDate}</td>
+                    <td><Link href={`/clients/profile/?id=${ab.clientId}`}><strong>{ab.clientName}</strong> ({ab.code})</Link></td>
+                    <td><code>{ab.pppoeUsername}</code></td>
+                    <td>{formatNum(Number(ab.multiple.toFixed(1)), lang)}× ({formatNum(Math.round(Number(ab.todayBytes) / (1024 ** 3)), lang)} GB)</td>
+                    <td>
+                      {!ab.acknowledged && canAck ? (
+                        <button
+                          type="button"
+                          className="sc-btn"
+                          onClick={async () => {
+                            await api(`/v1/merchant/alerts/abnormal-bandwidth/${ab.id}/acknowledge`, { method: "POST" });
+                            load();
+                          }}
+                        >
+                          {t(lang, "ackBtn")}
+                        </button>
+                      ) : (
+                        <span className="pill gray">{t(lang, "alertStateAck")}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
       )}
 
       {/* Part 2: MikroTik Router Alerts */}

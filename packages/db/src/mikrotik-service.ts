@@ -257,14 +257,16 @@ export async function syncRouterUsersLive(
         name: string;
         pppoe_username: string;
         status: string;
-        is_blocked: boolean;
-        is_inactive: boolean;
-        static_ip: string | null;
-        deleted_at: Date | null;
-        mikrotik_profile: string;
-        pppoe_password_enc: Buffer | null;
-      }[]>`
-        SELECT c.id, c.code, c.name, c.pppoe_username, c.status, c.is_blocked, c.is_inactive,
+          is_blocked: boolean;
+          is_inactive: boolean;
+          is_mac_user: boolean;
+          router_id: string | null;
+          static_ip: string | null;
+          deleted_at: Date | null;
+          mikrotik_profile: string;
+          pppoe_password_enc: Buffer | null;
+        }[]>`
+        SELECT c.id, c.code, c.name, c.pppoe_username, c.status, c.is_blocked, c.is_inactive, c.is_mac_user, c.router_id,
                c.static_ip::text, c.deleted_at, p.mikrotik_profile, cs.pppoe_password_enc
         FROM clients c
         JOIN packages p ON p.id = c.package_id
@@ -327,6 +329,7 @@ export async function syncRouterUsersLive(
       if (router.auto_heal) {
         for (const c of allClients) {
           if (c.deleted_at !== null) continue; // Trash never auto-restored
+          if (c.is_mac_user && !c.router_id) continue; // No-MikroTik MAC partner clients stay off router
           if (selectedMap.size > 0 && !selectedMap.has(c.mikrotik_profile)) continue;
           if (secretByName.has(c.pppoe_username.toLowerCase())) continue;
 
@@ -551,11 +554,15 @@ export async function pushClientSecretLive(
     status: string;
     is_blocked: boolean;
     is_inactive: boolean;
+    mac_address: string | null;
+    mac_bound: boolean;
+    mac_bind_mode: string;
     static_ip: string | null;
     mikrotik_profile: string;
     pppoe_password_enc: Buffer | null;
   }[]>`
     SELECT c.id, c.code, c.name, c.pppoe_username, c.router_id, c.status, c.is_blocked, c.is_inactive,
+           c.mac_address, c.mac_bound, c.mac_bind_mode,
            c.static_ip::text, p.mikrotik_profile, cs.pppoe_password_enc
     FROM clients c
     JOIN packages p ON p.id = c.package_id
@@ -569,6 +576,7 @@ export async function pushClientSecretLive(
   const plainPw = decrypt(c.pppoe_password_enc, dek).toString("utf8");
   const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
 
+  const bindCaller = c.mac_bound && c.mac_bind_mode === "block" && c.mac_address ? c.mac_address : "";
   await withRouterOs(conn, async (api) => {
     const existing = await api.command(["/ppp/secret/print", `?name=${c.pppoe_username}`]);
     if (existing.length > 0 && existing[0]![".id"]) {
@@ -579,6 +587,7 @@ export async function pushClientSecretLive(
         `=profile=${c.mikrotik_profile}`,
         `=comment=${c.name} / ${c.code}`,
         `=disabled=${isDisabled ? "yes" : "no"}`,
+        `=caller-id=${bindCaller}`,
       ];
       if (c.static_ip) cmd.push(`=remote-address=${c.static_ip}`);
       await api.command(cmd);
@@ -592,6 +601,7 @@ export async function pushClientSecretLive(
         `=comment=${c.name} / ${c.code}`,
         `=disabled=${isDisabled ? "yes" : "no"}`,
       ];
+      if (bindCaller) cmd.push(`=caller-id=${bindCaller}`);
       if (c.static_ip) cmd.push(`=remote-address=${c.static_ip}`);
       await api.command(cmd);
     }

@@ -14,6 +14,8 @@ interface OltSummary {
   offlineOnus: number;
   unknownOnus: number;
   weakSignals: number;
+  extraOnus?: number;
+  staleOnus?: number;
 }
 
 interface OltRow {
@@ -33,6 +35,11 @@ interface OltRow {
   sysDescr: string | null;
   status: "online" | "offline" | "unknown" | "failed";
   lastSyncAt: string | null;
+  lastSuccessfulSyncAt?: string | null;
+  isStale?: boolean;
+  staleOnus?: number;
+  extraOnus?: number;
+  writeVerified?: boolean;
   lastSyncStatus: "never" | "done" | "failed";
   lastSyncError: string | null;
   ponPortsCount: number;
@@ -56,10 +63,27 @@ interface OnuRow {
   txPowerDbm: number | null;
   weakSignal: boolean;
   distanceMeters: number | null;
+  voltageV?: number | null;
+  temperatureC?: number | null;
+  onuModel?: string | null;
+  routerMac?: string | null;
+  routerVendor?: string | null;
+  matchSource?: string | null;
+  offlineReason?: string | null;
+  isExtraUser?: boolean;
+  disabledOnOlt?: boolean;
   downCause: string | null;
   clientId: string | null;
   pppoeUsername: string | null;
   clientName: string | null;
+}
+
+function rxGradeInfo(rx: number | null, lang: Lang): { cls: string; label: string } | null {
+  if (rx === null || rx === 0 || rx <= -50 || rx > 0) return null;
+  if (rx > -12) return { cls: "amber", label: t(lang, "rxTooStrongLabel") };
+  if (rx >= -24) return { cls: "green", label: t(lang, "rxGoodLabel") };
+  if (rx >= -27) return { cls: "amber", label: t(lang, "rxWeakLabel") };
+  return { cls: "red", label: t(lang, "rxBadLabel") };
 }
 
 interface OpticalPoint {
@@ -119,9 +143,13 @@ export default function OltPage() {
 
   // ONU View state
   const [selectedOlt, setSelectedOlt] = useState<OltRow | null>(null);
-  const [onuTab, setOnuTab] = useState<"all" | "matched" | "unmatched">("all");
+  const [onuTab, setOnuTab] = useState<"all" | "matched" | "unmatched" | "extra">("all");
   const [onuQ, setOnuQ] = useState("");
   const [onus, setOnus] = useState<OnuRow[]>([]);
+  const [onuMeta, setOnuMeta] = useState<{ extraCount: number; activeCount: number; isStale: boolean; lastSuccessfulSyncAt: string | null; writeVerified: boolean }>({
+    extraCount: 0, activeCount: 0, isStale: false, lastSuccessfulSyncAt: null, writeVerified: false,
+  });
+  const [actingOnuId, setActingOnuId] = useState<string | null>(null);
   const [expandedOnuId, setExpandedOnuId] = useState<string | null>(null);
   const [onuHistory, setOnuHistory] = useState<OpticalPoint[]>([]);
 
@@ -139,9 +167,13 @@ export default function OltPage() {
           const qs = new URLSearchParams(window.location.search);
           const targetOltId = qs.get("oltId");
           const targetOnuId = qs.get("onuId");
+          const tabParam = qs.get("tab");
           if (targetOltId) {
             const found = r.items.find((x) => x.id === targetOltId);
             if (found) setSelectedOlt((prev) => prev ?? found);
+          } else if ((tabParam === "users" || tabParam === "extra") && r.items[0]) {
+            setSelectedOlt((prev) => prev ?? r.items[0]);
+            if (tabParam === "extra") setOnuTab("extra");
           }
           if (targetOnuId) setExpandedOnuId((prev) => prev ?? targetOnuId);
         }
@@ -160,8 +192,25 @@ export default function OltPage() {
     const params = new URLSearchParams();
     if (tab === "matched") params.set("matched", "true");
     else if (tab === "unmatched") params.set("matched", "false");
+    else if (tab === "extra") params.set("extra", "true");
     if (q.trim()) params.set("q", q.trim());
-    api<{ items: OnuRow[] }>(`/v1/merchant/olts/${oltId}/onus?${params}`).then((r) => setOnus(r.items)).catch(() => {});
+    api<{
+      items: OnuRow[];
+      extraCount?: number;
+      activeCount?: number;
+      isStale?: boolean;
+      lastSuccessfulSyncAt?: string | null;
+      writeVerified?: boolean;
+    }>(`/v1/merchant/olts/${oltId}/onus?${params}`).then((r) => {
+      setOnus(r.items);
+      setOnuMeta({
+        extraCount: r.extraCount ?? 0,
+        activeCount: r.activeCount ?? 0,
+        isStale: Boolean(r.isStale),
+        lastSuccessfulSyncAt: r.lastSuccessfulSyncAt ?? null,
+        writeVerified: Boolean(r.writeVerified),
+      });
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -390,6 +439,21 @@ export default function OltPage() {
   };
 
   const canManage = !me || me.role === "merchant" || me.permissions.includes("olt.manage");
+  const canOnuControl = !me || me.role === "merchant" || me.permissions.includes("olt.onu_control");
+
+  const controlOnu = async (onuId: string, action: "reboot" | "enable" | "disable") => {
+    setActingOnuId(onuId);
+    setErr(null);
+    try {
+      await api(`/v1/merchant/olts/onus/${onuId}/control`, { method: "POST", json: { action } });
+      setMsg(`ONU ${action} ✓`);
+      if (selectedOlt) loadOnus(selectedOlt.id, onuTab, onuQ);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setActingOnuId(null);
+    }
+  };
 
   return (
     <Shell>
@@ -415,6 +479,7 @@ export default function OltPage() {
             <div className="stat"><div className="k">{t(lang, "onuOfflineCard")}</div><div className="v" style={{ color: "var(--red)" }}>{formatNum(summary.offlineOnus, lang)}</div></div>
             <div className="stat"><div className="k">{t(lang, "unknownCard")}</div><div className="v" style={{ color: "var(--amber, #d97706)" }}>{formatNum(summary.unknownOnus, lang)}</div></div>
             <div className="stat"><div className="k">{t(lang, "weakSignalCard")}</div><div className="v" style={{ color: "var(--red)" }}>{formatNum(summary.weakSignals, lang)}</div></div>
+            <div className="stat"><div className="k">{t(lang, "extraUsersLabel")}</div><div className="v" style={{ color: "var(--amber, #d97706)" }}>{formatNum(summary.extraOnus ?? 0, lang)}</div></div>
           </div>
 
           <div className="table-wrap" style={{ marginBottom: 16 }}>
@@ -453,6 +518,11 @@ export default function OltPage() {
                       <span className={`pill ${oltStatusClass(o.status)}`}>
                         {formatStatusLabel(o.status, lang)}
                       </span>
+                      {o.isStale && (
+                        <div style={{ marginTop: 4 }}>
+                          <span className="pill amber">{t(lang, "staleWarningLabel")}</span>
+                        </div>
+                      )}
                     </td>
                     <td>{formatNum(o.ponPortsCount, lang)}</td>
                     <td>
@@ -519,9 +589,19 @@ export default function OltPage() {
         /* Part 4 & 5: ONU Table of selected OLT */
         <div>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 14 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <button type="button" className="sc-btn" onClick={() => setSelectedOlt(null)}>{t(lang, "backToOltsBtn")}</button>
               <h2>{selectedOlt.name} — {t(lang, "viewOnusBtn")}</h2>
+              {onuMeta.isStale && (
+                <span className="pill amber">
+                  {t(lang, "staleWarningLabel")}: {onuMeta.lastSuccessfulSyncAt ? formatDateTime(onuMeta.lastSuccessfulSyncAt, lang) : "—"}
+                </span>
+              )}
+              {!onuMeta.writeVerified && (
+                <span className="pill gray" title={t(lang, "unverifiedHwLabel")}>
+                  ONU Control: {t(lang, "unverifiedHwLabel")}
+                </span>
+              )}
             </div>
             {canManage && (
               <button type="button" className="sc-btn" onClick={() => syncNow(selectedOlt)}>{t(lang, "syncNowBtn")}</button>
@@ -529,15 +609,21 @@ export default function OltPage() {
           </div>
 
           <div className="toolbar" style={{ alignItems: "center" }}>
-            <div style={{ display: "flex", gap: 6 }}>
-              {(["all", "matched", "unmatched"] as const).map((tab) => (
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {(["all", "matched", "unmatched", "extra"] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   className={`sc-btn ${onuTab === tab ? "primary" : ""}`}
                   onClick={() => setOnuTab(tab)}
                 >
-                  {tab === "all" ? t(lang, "allClientsTab") : tab === "matched" ? t(lang, "matchedTab") : t(lang, "unmatchedTab")}
+                  {tab === "all"
+                    ? t(lang, "allClientsTab")
+                    : tab === "matched"
+                    ? t(lang, "matchedTab")
+                    : tab === "unmatched"
+                    ? t(lang, "unmatchedTab")
+                    : `${t(lang, "oltExtraUsersTab")} (${formatNum(onuMeta.extraCount, lang)})`}
                 </button>
               ))}
             </div>
@@ -551,33 +637,46 @@ export default function OltPage() {
                   <th>{t(lang, "ponCol")}</th>
                   <th>{t(lang, "onuIdCol")}</th>
                   <th>{t(lang, "onuMacSerialCol")}</th>
-                  <th>{t(lang, "onuVendorLabel")}</th>
-                  <th>{t(lang, "onuVlanCol")}</th>
-                  <th>{t(lang, "onuIpCol")}</th>
+                  <th>{t(lang, "onuModelCol")}</th>
+                  <th>{t(lang, "routerMacCol")}</th>
+                  <th>{t(lang, "distanceCol")}</th>
                   <th>{t(lang, "rxPowerCol")}</th>
                   <th>{t(lang, "runStateCol")}</th>
                   <th>PPPoE</th>
-                  <th>{t(lang, "downCauseCol")}</th>
+                  <th>{t(lang, "offlineReasonCol")}</th>
                   <th>{t(lang, "matchStateCol")}</th>
                 </tr>
               </thead>
               <tbody>
                 {onus.map((u) => {
                   const rxDisplay = fmtRxPower(u.rxPowerDbm, lang);
-                  const isWeak = u.runState === "online" && u.rxPowerDbm !== null && u.rxPowerDbm < -27 && rxDisplay !== "—";
+                  const rxGrade = rxGradeInfo(u.rxPowerDbm, lang);
                   const isExp = expandedOnuId === u.id;
                   return (
                     <>
                       <tr key={u.id}>
                         <td>{u.ponPort}</td>
                         <td>{formatNum(u.onuIndex, lang)}</td>
-                        <td><code>{u.macAddress ?? u.serialNumber ?? "—"}</code></td>
-                        <td>{u.vendor}</td>
-                        <td>{u.vlan ?? "—"}</td>
-                        <td><code>{u.ipAddress ?? "—"}</code></td>
+                        <td>
+                          <code>{u.macAddress ?? u.serialNumber ?? "—"}</code>
+                          <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{u.vendor} · VLAN {u.vlan ?? "—"}</div>
+                        </td>
+                        <td>{u.onuModel ?? "—"}</td>
+                        <td>
+                          <code>{u.routerMac ?? "—"}</code>
+                          {u.routerVendor && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{u.routerVendor}</div>}
+                        </td>
+                        <td style={{ fontSize: 12 }}>
+                          <div>{u.distanceMeters != null ? `${formatNum(u.distanceMeters, lang)} m` : "—"}</div>
+                          {(u.voltageV != null || u.temperatureC != null) && (
+                            <div style={{ color: "var(--muted)" }}>
+                              {u.voltageV != null ? `${formatNum(u.voltageV, lang)}V` : ""}{u.temperatureC != null ? ` · ${formatNum(u.temperatureC, lang)}°C` : ""}
+                            </div>
+                          )}
+                        </td>
                         <td>
                           {rxDisplay}
-                          {isWeak && <span className="pill red" style={{ marginLeft: 6 }}>{t(lang, "weakLabel")}</span>}
+                          {rxGrade && <span className={`pill ${rxGrade.cls}`} style={{ marginLeft: 6 }}>{rxGrade.label}</span>}
                         </td>
                         <td>
                           <span className={`pill ${u.runState === "online" ? "green" : u.runState === "unknown" ? "amber" : "red"}`}>
@@ -593,13 +692,14 @@ export default function OltPage() {
                           ) : (
                             "—"
                           )}
+                          {u.isExtraUser && <span className="pill amber" style={{ marginLeft: 6 }}>{t(lang, "oltExtraUsersTab")}</span>}
                         </td>
-                        <td>{u.runState === "online" ? "—" : causeText(u.downCause)}</td>
+                        <td>{u.runState === "online" ? "—" : (u.offlineReason ?? causeText(u.downCause))}</td>
                         <td>
                           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                             {u.clientId ? (
                               <>
-                                <span className="pill green">{t(lang, "matchedLabel")}</span>
+                                <span className="pill green">{u.matchSource ?? t(lang, "matchedLabel")}</span>
                                 {canManage && (
                                   <button type="button" className="sc-btn" onClick={async () => {
                                     await api(`/v1/merchant/olts/onus/${u.id}/unlink`, { method: "POST" });
@@ -615,6 +715,28 @@ export default function OltPage() {
                                     {t(lang, "linkClientBtn")}
                                   </button>
                                 )}
+                              </>
+                            )}
+                            {canOnuControl && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="sc-btn"
+                                  disabled={!onuMeta.writeVerified || actingOnuId === u.id}
+                                  title={!onuMeta.writeVerified ? t(lang, "unverifiedHwLabel") : ""}
+                                  onClick={() => controlOnu(u.id, "reboot")}
+                                >
+                                  {t(lang, "onuRebootBtn")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sc-btn"
+                                  disabled={!onuMeta.writeVerified || actingOnuId === u.id}
+                                  title={!onuMeta.writeVerified ? t(lang, "unverifiedHwLabel") : ""}
+                                  onClick={() => controlOnu(u.id, u.disabledOnOlt ? "enable" : "disable")}
+                                >
+                                  {u.disabledOnOlt ? t(lang, "onuEnableBtn") : t(lang, "onuDisableBtn")}
+                                </button>
                               </>
                             )}
                             <button type="button" className="sc-btn" onClick={() => toggleOnuHistory(u.id)}>

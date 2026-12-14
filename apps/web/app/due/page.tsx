@@ -33,6 +33,7 @@ interface DuePayload {
   items: DueRow[];
   normalDue: DueRow[];
   vipDue: DueRow[];
+  areasWithDue?: { id: string; name: string; dueCount: number }[];
   summary: {
     normalCount: number;
     normalTotalPaisa: number;
@@ -78,7 +79,14 @@ interface UnmatchedTransfer {
 function BillingDueInner() {
   const { lang, me } = useAppShell();
   const searchParams = useSearchParams();
-  const tab = (searchParams.get("tab") ?? "due") as "due" | "free" | "vip" | "advance" | "resellers" | "deposits" | "unmatched" | "reports";
+  const tab = (searchParams.get("tab") ?? "due") as "due" | "free" | "vip" | "advance" | "resellers" | "deposits" | "unmatched" | "reports" | "vat" | "refunds";
+
+  const [duePopId, setDuePopId] = useState("");
+  const [dueZoneId, setDueZoneId] = useState("");
+  const [dueAreaId, setDueAreaId] = useState("");
+  const [vatMonth, setVatMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [vatData, setVatData] = useState<{ month: string; totalVatPaisa: number; count: number; items: { id: string; code: string; clientName: string; pppoeUsername: string; billPaisa: number; discountPaisa: number; vatPercent: number; vatPaisa: number; billingMonth: string; createdAt: string }[] } | null>(null);
+  const [refundRows, setRefundRows] = useState<{ id: string; code: string; clientName: string; pppoeUsername: string; amountPaisa: number; method: string; reason: string; rolledBackValidity: boolean; closedMonth: boolean; createdByName: string | null; createdAt: string }[]>([]);
 
   const [dueData, setDueData] = useState<DuePayload | null>(null);
   const [specialLists, setSpecialLists] = useState<{ free: DueRow[]; vip: DueRow[]; advance: DueRow[] }>({ free: [], vip: [], advance: [] });
@@ -162,7 +170,11 @@ function BillingDueInner() {
   }, [repBillFrom, repBillTo, repBillingType, repBillType, repMethod, repDiscount, repMinAmt, repMaxAmt, repPopId, repZoneId, repAreaId, repBoxId, repCollector, repClientType]);
 
   const loadAll = useCallback(() => {
-    api<DuePayload>("/v1/merchant/billing/due").then(setDueData).catch(() => {});
+    const dueQs = new URLSearchParams();
+    if (duePopId) dueQs.set("popId", duePopId);
+    if (dueZoneId) dueQs.set("zoneId", dueZoneId);
+    if (dueAreaId) dueQs.set("areaId", dueAreaId);
+    api<DuePayload>(`/v1/merchant/billing/due${dueQs.toString() ? `?${dueQs}` : ""}`).then(setDueData).catch(() => {});
     api<typeof specialLists>("/v1/merchant/billing/special-lists").then(setSpecialLists).catch(() => {});
     api<{ items: ResellerDueItem[] }>("/v1/merchant/billing/due/resellers").then((r) => setResellerDue(r.items)).catch(() => {});
     api<{ items: CashBalanceRow[] }>("/v1/merchant/accounts/cash-balances").then((r) => setCashRows(r.items)).catch(() => {});
@@ -175,7 +187,15 @@ function BillingDueInner() {
     }).catch(() => {});
     api<{ items: typeof boxes }>("/v1/merchant/hierarchy/splitter-boxes").then((r) => setBoxes(r.items ?? [])).catch(() => {});
     api<{ items: typeof staffOpts }>("/v1/merchant/employees").then((r) => setStaffOpts(r.items ?? [])).catch(() => {});
-  }, [loadDeposits]);
+  }, [loadDeposits, duePopId, dueZoneId, dueAreaId]);
+
+  useEffect(() => {
+    if (tab === "vat") {
+      api<typeof vatData>(`/v1/merchant/billing/vat-report?month=${encodeURIComponent(vatMonth)}`).then(setVatData).catch(() => {});
+    } else if (tab === "refunds") {
+      api<{ items: typeof refundRows }>("/v1/merchant/billing/refunds").then((r) => setRefundRows(r.items ?? [])).catch(() => {});
+    }
+  }, [tab, vatMonth]);
 
   useEffect(() => {
     loadAll();
@@ -364,14 +384,37 @@ function BillingDueInner() {
           {t(lang, "unmatchedPaymentsNav")} ({formatNum(unmatchedRows.length, lang)})
         </Link>
         <Link className={`sc-btn ${tab === "reports" ? "primary" : ""}`} href="/due/?tab=reports">{t(lang, "clientReportFilterTab")}</Link>
+        <Link className={`sc-btn ${tab === "vat" ? "primary" : ""}`} href="/due/?tab=vat">{t(lang, "vatReportTab")}</Link>
+        <Link className={`sc-btn ${tab === "refunds" ? "primary" : ""}`} href="/due/?tab=refunds">{t(lang, "refundsTab")}</Link>
       </div>
 
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
-      {/* TAB 1: Due — Separate Normal Due & VIP Due sections + Combined Total Summary */}
+      {/* TAB 1: Due — Separate Normal Due & VIP Due sections + Combined Total Summary + POP/Zone/AreasWithDue Filter */}
       {tab === "due" && dueData && (
         <>
+          <div className="toolbar" style={{ marginBottom: 12 }}>
+            <select value={duePopId} onChange={(e) => { setDuePopId(e.target.value); setDueZoneId(""); setDueAreaId(""); }}>
+              <option value="">{t(lang, "popLabel")}: {t(lang, "allStatus")}</option>
+              {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+            <select value={dueZoneId} onChange={(e) => { setDueZoneId(e.target.value); setDueAreaId(""); }}>
+              <option value="">{t(lang, "zoneLabel")}: {t(lang, "allStatus")}</option>
+              {zones.filter((z) => !duePopId || z.popId === duePopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+            </select>
+            <select value={dueAreaId} onChange={(e) => setDueAreaId(e.target.value)}>
+              <option value="">{t(lang, "areaLabel")}: {t(lang, "allStatus")}</option>
+              {(dueData.areasWithDue ?? []).map((a) => (
+                <option key={a.id} value={a.id}>{a.name} ({formatNum(a.dueCount, lang)})</option>
+              ))}
+            </select>
+            {(duePopId || dueZoneId || dueAreaId) && (
+              <button type="button" className="sc-btn" onClick={() => { setDuePopId(""); setDueZoneId(""); setDueAreaId(""); }}>
+                {t(lang, "resetFiltersBtn")}
+              </button>
+            )}
+          </div>
           <div className="stats">
             <div className="stat">
               <div className="label">{t(lang, "normalDueSection")} ({formatNum(dueData.summary.normalCount, lang)})</div>
@@ -748,6 +791,87 @@ function BillingDueInner() {
                   </tr>
                 ))}
                 {unmatchedRows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "allMatchedMsg")}</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 8: VAT Report */}
+      {tab === "vat" && (
+        <div className="card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+            <h3 style={{ margin: 0 }}>{t(lang, "vatReportTab")}</h3>
+            <input type="month" value={vatMonth} onChange={(e) => setVatMonth(e.target.value)} style={{ maxWidth: 180 }} />
+          </div>
+          {vatData && (
+            <>
+              <div className="stats" style={{ marginBottom: 12 }}>
+                <div className="stat"><div className="label">{t(lang, "vatLineLabel")}</div><div className="num">{formatMoney(vatData.totalVatPaisa, lang)}</div></div>
+                <div className="stat"><div className="label">{t(lang, "countCol")}</div><div className="num">{formatNum(vatData.count, lang)}</div></div>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{t(lang, "dateCol")}</th>
+                      <th>{t(lang, "clientNameCol")}</th>
+                      <th>PPPoE</th>
+                      <th>{t(lang, "billCol")}</th>
+                      <th>{t(lang, "vatPercentLabel")}</th>
+                      <th>{t(lang, "vatLineLabel")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {vatData.items.map((v) => (
+                      <tr key={v.id}>
+                        <td>{formatDisplayDate(v.createdAt, lang)}</td>
+                        <td>{v.clientName} ({v.code})</td>
+                        <td><code>{v.pppoeUsername}</code></td>
+                        <td>{formatMoney(v.billPaisa, lang)}</td>
+                        <td>{formatNum(v.vatPercent, lang)}%</td>
+                        <td><strong>{formatMoney(v.vatPaisa, lang)}</strong></td>
+                      </tr>
+                    ))}
+                    {vatData.items.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 9: Refunds Report */}
+      {tab === "refunds" && (
+        <div className="card">
+          <h3>{t(lang, "refundsTab")} ({formatNum(refundRows.length, lang)})</h3>
+          <div className="table-wrap" style={{ marginTop: 10 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>{t(lang, "dateCol")}</th>
+                  <th>{t(lang, "clientNameCol")}</th>
+                  <th>PPPoE</th>
+                  <th>{t(lang, "amountTakaLabel")}</th>
+                  <th>{t(lang, "refundMethodLabel")}</th>
+                  <th>{t(lang, "refundReasonLabel")}</th>
+                  <th>{t(lang, "receivedByCol")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {refundRows.map((rf) => (
+                  <tr key={rf.id}>
+                    <td>{formatDisplayDate(rf.createdAt, lang)}</td>
+                    <td>{rf.clientName} ({rf.code})</td>
+                    <td><code>{rf.pppoeUsername}</code></td>
+                    <td style={{ color: "var(--red)", fontWeight: 700 }}>{formatMoney(rf.amountPaisa, lang)}</td>
+                    <td>{rf.method}{rf.rolledBackValidity ? " ↺" : ""}</td>
+                    <td>{rf.reason}</td>
+                    <td>{rf.createdByName ?? "—"}</td>
+                  </tr>
+                ))}
+                {refundRows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
           </div>

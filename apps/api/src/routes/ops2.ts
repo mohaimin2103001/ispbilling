@@ -1,5 +1,5 @@
-import { addExpense, createItemType, expenseMonth, getCashBalancePaisa, markSmsFailed, monthlyProfitReport, monthSummary, moveStock, profitByType, queueSms, sendTemplated, stockReport, tenantTx, walletBalance } from "@isp/db";
-import { takaToPaisa } from "@isp/domain";
+import { addExpense, createItemType, DEFAULT_SMS_TEMPLATES, expenseMonth, getCashBalancePaisa, markSmsFailed, monthlyProfitReport, monthSummary, moveStock, profitByType, queueSms, sendTemplated, SMS_TEMPLATE_VARIABLES, stockReport, tenantTx, walletBalance } from "@isp/db";
+import { renderTemplate, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -130,6 +130,30 @@ sms.get("/messages", requirePermission("sms.view"), async (c) =>
   c.json({ items: await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
     SELECT id, to_phone AS "to", body, encoding, segments, cost_paisa AS "costPaisa", status, created_at AS "createdAt"
     FROM sms_messages ORDER BY created_at DESC LIMIT 100`) }));
+
+sms.get("/templates", requirePermission("sms.view"), async (c) => {
+  const saved = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx<{ key: string; body: string }[]>`
+    SELECT key, body FROM sms_templates ORDER BY key ASC`);
+  const map = new Map(saved.map((x) => [x.key, x.body]));
+  const items = Object.entries(DEFAULT_SMS_TEMPLATES).map(([key, def]) => ({
+    key,
+    body: map.get(key) ?? def,
+    isDefault: !map.has(key),
+  }));
+  return c.json({ items, variables: SMS_TEMPLATE_VARIABLES });
+});
+
+sms.post(
+  "/preview",
+  requirePermission("sms.view"),
+  zValidator("json", z.object({ body: z.string().min(1).max(1000) })),
+  async (c) => {
+    const sampleVars: Record<string, string | number> = {};
+    for (const v of SMS_TEMPLATE_VARIABLES) sampleVars[v.key] = v.sample;
+    const rendered = renderTemplate(c.req.valid("json").body, sampleVars);
+    return c.json({ rendered });
+  },
+);
 
 sms.put("/templates/:key", requirePermission("sms.manage"), zValidator("json", z.object({ body: z.string().trim().min(1).max(1000) })), async (c) => {
   const u = c.get("user");

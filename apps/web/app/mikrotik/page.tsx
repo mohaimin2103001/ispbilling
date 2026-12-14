@@ -183,7 +183,29 @@ export default function MikrotikPage() {
   const [pushingRouterName, setPushingRouterName] = useState<string | null>(null);
 
   // Part 7 & Part 15 Tabs
-  const [mtTab, setMtTab] = useState<"routers" | "selectClients" | "unknownClients" | "blacklist">("routers");
+  const [mtTab, setMtTab] = useState<"routers" | "selectClients" | "unknownClients" | "blacklist" | "commands">("routers");
+  const [commands, setCommands] = useState<{
+    id: string;
+    topic: string;
+    payload: Record<string, unknown>;
+    status: string;
+    attempts: number;
+    maxAttempts: number;
+    lastError: string | null;
+    createdAt: string;
+    confirmedAt: string | null;
+  }[]>([]);
+  const [healthModal, setHealthModal] = useState<{
+    routerId: string;
+    name: string;
+    connectionMode: "direct" | "tunnel";
+    wanPingTarget: string;
+    cpuLoad: number | null;
+    ramUsedPct: number | null;
+    wanLatencyMs: number | null;
+    wanLossPercent: number | null;
+    script: string;
+  } | null>(null);
   const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
   const [zones, setZones] = useState<{ id: string; popId: string; name: string }[]>([]);
   const [areas, setAreas] = useState<{ id: string; popId: string; zoneId: string | null; name: string }[]>([]);
@@ -808,6 +830,16 @@ export default function MikrotikPage() {
         >
           {t(lang, "blacklistTab")}
         </button>
+        <button
+          type="button"
+          className={`sc-btn ${mtTab === "commands" ? "primary" : ""}`}
+          onClick={() => {
+            setMtTab("commands");
+            api<{ items: typeof commands }>("/v1/merchant/routers/commands").then((r) => setCommands(r.items ?? [])).catch(() => {});
+          }}
+        >
+          {t(lang, "commandQueueTitle")}
+        </button>
       </div>
 
       {mtTab === "routers" && (
@@ -875,6 +907,40 @@ export default function MikrotikPage() {
                 <td style={{ position: "relative" }}>
                   <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
                     <button type="button" className="sc-btn" onClick={() => testSavedRouter(r.id)}>{t(lang, "testBtn")}</button>
+                    <button
+                      type="button"
+                      className="sc-btn"
+                      onClick={async () => {
+                        const res = await api<{
+                          router: {
+                            name: string;
+                            connectionMode?: "direct" | "tunnel";
+                            wanPingTarget?: string;
+                            cpuLoad?: number | null;
+                            memoryUsedBytes?: string | null;
+                            memoryTotalBytes?: string | null;
+                            wanLatencyMs?: number | null;
+                            wanLossPercent?: number | null;
+                          } | null;
+                        }>(`/v1/merchant/routers/${r.id}/health-history`);
+                        const rt = res.router;
+                        const memU = Number(rt?.memoryUsedBytes ?? 0);
+                        const memT = Number(rt?.memoryTotalBytes ?? 0);
+                        setHealthModal({
+                          routerId: r.id,
+                          name: rt?.name ?? r.name,
+                          connectionMode: rt?.connectionMode === "tunnel" ? "tunnel" : "direct",
+                          wanPingTarget: rt?.wanPingTarget ?? "1.1.1.1",
+                          cpuLoad: rt?.cpuLoad ?? null,
+                          ramUsedPct: memT > 0 ? Math.round((memU / memT) * 100) : null,
+                          wanLatencyMs: rt?.wanLatencyMs ?? null,
+                          wanLossPercent: rt?.wanLossPercent ?? null,
+                          script: "",
+                        });
+                      }}
+                    >
+                      {t(lang, "cpuRamLabel")}
+                    </button>
                     {canSync && (
                       <button type="button" className="sc-btn" onClick={() => runBulkPush(r)}>{t(lang, "bulkPushBtn")}</button>
                     )}
@@ -1578,6 +1644,123 @@ export default function MikrotikPage() {
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* Command Queue & Retries Tab */}
+      {mtTab === "commands" && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="toolbar" style={{ marginBottom: 10 }}>
+            <h3 style={{ margin: 0 }}>{t(lang, "commandQueueTitle")} ({formatNum(commands.length, lang)})</h3>
+            {canSync && (
+              <button
+                type="button"
+                className="sc-btn primary"
+                style={{ marginLeft: "auto" }}
+                onClick={async () => {
+                  await api("/v1/merchant/routers/commands/process", { method: "POST" });
+                  const r = await api<{ items: typeof commands }>("/v1/merchant/routers/commands");
+                  setCommands(r.items ?? []);
+                }}
+              >
+                {t(lang, "retryBtn")} All
+              </button>
+            )}
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Topic</th>
+                  <th>{t(lang, "statusCol")}</th>
+                  <th>Attempts</th>
+                  <th>{t(lang, "noteLabel")}</th>
+                  <th>{t(lang, "dateCol")}</th>
+                  <th>{t(lang, "actionsCol")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {commands.map((cm) => (
+                  <tr key={cm.id}>
+                    <td><code>{cm.topic}</code></td>
+                    <td>
+                      <span className={`pill ${cm.status === "confirmed" ? "green" : cm.status === "failed" ? "red" : "amber"}`}>
+                        {cm.status}
+                      </span>
+                    </td>
+                    <td>{formatNum(cm.attempts, lang)} / {formatNum(cm.maxAttempts, lang)}</td>
+                    <td style={{ fontSize: 12, color: "var(--red)" }}>{cm.lastError ?? "—"}</td>
+                    <td style={{ fontSize: 12 }}>{formatDateTime(cm.confirmedAt ?? cm.createdAt, lang)}</td>
+                    <td>
+                      {cm.status !== "confirmed" && canSync && (
+                        <button
+                          type="button"
+                          className="sc-btn"
+                          onClick={async () => {
+                            await api(`/v1/merchant/routers/commands/${cm.id}/retry`, { method: "POST" });
+                            const r = await api<{ items: typeof commands }>("/v1/merchant/routers/commands");
+                            setCommands(r.items ?? []);
+                          }}
+                        >
+                          {t(lang, "retryBtn")}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+                {commands.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Router Health & CGNAT Tunnel Modal */}
+      {healthModal && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(520px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>{healthModal.name} — {t(lang, "cpuRamLabel")}</h3>
+              <button type="button" className="sc-btn" onClick={() => setHealthModal(null)}>×</button>
+            </div>
+            <div className="stats" style={{ marginBottom: 12 }}>
+              <div className="stat"><div className="label">CPU</div><div className="num">{healthModal.cpuLoad != null ? `${formatNum(healthModal.cpuLoad, lang)}%` : "—"}</div></div>
+              <div className="stat"><div className="label">RAM</div><div className="num">{healthModal.ramUsedPct != null ? `${formatNum(healthModal.ramUsedPct, lang)}%` : "—"}</div></div>
+              <div className="stat"><div className="label">{t(lang, "wanPingLabel")}</div><div className="num">{healthModal.wanLatencyMs != null ? `${formatNum(healthModal.wanLatencyMs, lang)}ms (${formatNum(healthModal.wanLossPercent ?? 0, lang)}%)` : "—"}</div></div>
+            </div>
+            <form
+              className="form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const res = await api<{ script?: string }>(`/v1/merchant/routers/${healthModal.routerId}/connection-config`, {
+                  method: "PATCH",
+                  json: { connectionMode: healthModal.connectionMode, wanPingTarget: healthModal.wanPingTarget },
+                });
+                setHealthModal({ ...healthModal, script: res.script ?? "" });
+                setMsg(`${healthModal.name} ✓`);
+                load();
+              }}
+            >
+              <label>{t(lang, "cgnatTunnelLabel")}
+                <select value={healthModal.connectionMode} onChange={(e) => setHealthModal({ ...healthModal, connectionMode: e.target.value as "direct" | "tunnel" })}>
+                  <option value="direct">{t(lang, "directModeLabel")}</option>
+                  <option value="tunnel">{t(lang, "tunnelModeLabel")}</option>
+                </select>
+              </label>
+              <label>WAN Ping Target
+                <input value={healthModal.wanPingTarget} onChange={(e) => setHealthModal({ ...healthModal, wanPingTarget: e.target.value })} placeholder="1.1.1.1" />
+              </label>
+              {healthModal.script && (
+                <pre style={{ fontSize: 11.5, background: "var(--surface2)", padding: 10, borderRadius: 8, overflowX: "auto" }}>
+                  {healthModal.script}
+                </pre>
+              )}
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button type="button" className="sc-btn" onClick={() => setHealthModal(null)}>{t(lang, "closeBtn")}</button>
+                {canManage && <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>}
+              </div>
+            </form>
           </div>
         </div>
       )}

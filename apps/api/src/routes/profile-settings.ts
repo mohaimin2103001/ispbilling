@@ -1,5 +1,5 @@
 import { decrypt, encrypt, hashPassword, sha256Hex, verifyPassword } from "@isp/crypto";
-import { appendActivity, enqueue, tenantTx } from "@isp/db";
+import { appendActivity, enqueue, sendTelegramBotMessage, tenantTx } from "@isp/db";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -37,6 +37,8 @@ profileSettings.get("/profile", requirePermission("settings.view"), async (c) =>
              support_phone AS "supportPhone", support_whatsapp AS "supportWhatsapp",
              support_hours AS "supportHours",
              plan_name AS "planName", client_limit AS "clientLimit",
+             COALESCE(brand_color, '#0f9d58') AS "brandColor",
+             custom_domain AS "customDomain", subdomain_slug AS "subdomainSlug",
              to_char(next_payment_date, 'YYYY-MM-DD') AS "nextPaymentDate"
       FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
 
@@ -328,6 +330,7 @@ profileSettings.get("/settings/invoice", requirePermission("settings.view"), asy
     return tx`
       SELECT invoice_show_logo AS "showLogo", invoice_show_address AS "showAddress",
              invoice_show_mobile AS "showMobile", invoice_footer_note AS "footerNote",
+             COALESCE(vat_enabled, false) AS "vatEnabled",
              vat_percent::float AS "vatPercent"
       FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
   });
@@ -342,6 +345,7 @@ profileSettings.patch(
     showAddress: z.boolean().optional(),
     showMobile: z.boolean().optional(),
     footerNote: z.string().max(300).optional(),
+    vatEnabled: z.boolean().optional(),
     vatPercent: z.number().min(0).max(100).optional(),
   })),
   async (c) => {
@@ -358,6 +362,7 @@ profileSettings.patch(
           invoice_show_address = COALESCE(${b.showAddress ?? null}, invoice_show_address),
           invoice_show_mobile = COALESCE(${b.showMobile ?? null}, invoice_show_mobile),
           invoice_footer_note = COALESCE(${b.footerNote ?? null}, invoice_footer_note),
+          vat_enabled = COALESCE(${b.vatEnabled ?? null}, vat_enabled),
           vat_percent = COALESCE(${b.vatPercent ?? null}, vat_percent),
           updated_at = now()
         WHERE tenant_id = ${user.tenantId}`;
@@ -903,6 +908,173 @@ profileSettings.post(
         action: "settings.extra_service_toggled",
         entity: "extra_service",
         entityId: code,
+        diff: b,
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+profileSettings.get("/settings/telegram", requirePermission("settings.view"), async (c) => {
+  const user = c.get("user");
+  const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await ensureProfileRow(tx, user.tenantId, user.userId);
+    const [row] = await tx<{
+      telegram_bot_token_enc: Buffer | null;
+      telegram_recipients: unknown;
+      telegram_notify_incident: boolean;
+      telegram_notify_update: boolean;
+      telegram_notify_recovery: boolean;
+      telegram_notify_abnormal_bw: boolean;
+      alert_thresholds: Record<string, number>;
+    }[]>`
+      SELECT telegram_bot_token_enc, telegram_recipients,
+             COALESCE(telegram_notify_incident, true) AS telegram_notify_incident,
+             COALESCE(telegram_notify_update, true) AS telegram_notify_update,
+             COALESCE(telegram_notify_recovery, true) AS telegram_notify_recovery,
+             COALESCE(telegram_notify_abnormal_bw, true) AS telegram_notify_abnormal_bw,
+             alert_thresholds
+      FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
+    let maskedToken: string | null = null;
+    if (row?.telegram_bot_token_enc) {
+      try {
+        const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+        const raw = decrypt(row.telegram_bot_token_enc, dek).toString("utf8");
+        maskedToken = raw.length > 6 ? `••••••${raw.slice(-6)}` : "••••••";
+      } catch {
+        maskedToken = "••••••";
+      }
+    }
+    return {
+      hasBotToken: Boolean(row?.telegram_bot_token_enc),
+      maskedBotToken: maskedToken,
+      recipients: Array.isArray(row?.telegram_recipients) ? row.telegram_recipients : [],
+      notifyIncident: row?.telegram_notify_incident ?? true,
+      notifyUpdate: row?.telegram_notify_update ?? true,
+      notifyRecovery: row?.telegram_notify_recovery ?? true,
+      notifyAbnormalBw: row?.telegram_notify_abnormal_bw ?? true,
+      thresholds: row?.alert_thresholds ?? {},
+    };
+  });
+  return c.json(data);
+});
+
+profileSettings.patch(
+  "/settings/telegram",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    botToken: z.string().trim().max(200).optional(),
+    recipients: z.array(z.object({
+      chatId: z.string().trim().min(1).max(64),
+      label: z.string().trim().max(80).default("Primary"),
+      role: z.string().trim().max(40).default("merchant"),
+      enabled: z.boolean().default(true),
+    })).optional(),
+    notifyIncident: z.boolean().optional(),
+    notifyUpdate: z.boolean().optional(),
+    notifyRecovery: z.boolean().optional(),
+    notifyAbnormalBw: z.boolean().optional(),
+    thresholds: z.record(z.string(), z.number().nonnegative().max(10000)).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await ensureProfileRow(tx, user.tenantId, user.userId);
+      const tokEnc = b.botToken ? encrypt(b.botToken, await tenantDek(tx, user.tenantId, c.get("deps").kek)) : null;
+      await tx`
+        UPDATE merchant_profiles SET
+          telegram_bot_token_enc = COALESCE(${tokEnc}, telegram_bot_token_enc),
+          telegram_recipients = COALESCE(${b.recipients ? tx.json(b.recipients as unknown as never) : null}, telegram_recipients),
+          telegram_notify_incident = COALESCE(${b.notifyIncident ?? null}, telegram_notify_incident),
+          telegram_notify_update = COALESCE(${b.notifyUpdate ?? null}, telegram_notify_update),
+          telegram_notify_recovery = COALESCE(${b.notifyRecovery ?? null}, telegram_notify_recovery),
+          telegram_notify_abnormal_bw = COALESCE(${b.notifyAbnormalBw ?? null}, telegram_notify_abnormal_bw),
+          alert_thresholds = CASE WHEN ${Boolean(b.thresholds)} THEN alert_thresholds || ${b.thresholds ? tx.json(b.thresholds as unknown as never) : tx.json({} as unknown as never)} ELSE alert_thresholds END,
+          updated_at = now()
+        WHERE tenant_id = ${user.tenantId}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "settings.telegram_updated",
+        entity: "merchant_profile",
+        entityId: user.tenantId,
+        diff: { hasBotToken: Boolean(b.botToken), recipientsCount: b.recipients?.length },
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+profileSettings.post(
+  "/settings/telegram/test",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({ chatId: z.string().trim().optional(), message: z.string().trim().max(500).optional() })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [row] = await tx<{
+        telegram_bot_token_enc: Buffer | null;
+        telegram_recipients: { chatId: string; enabled?: boolean }[] | null;
+        company_name: string;
+      }[]>`
+        SELECT telegram_bot_token_enc, telegram_recipients, company_name FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
+      if (!row?.telegram_bot_token_enc) {
+        throw new HTTPException(400, { message: "Telegram Bot Token is not configured yet" });
+      }
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+      const token = decrypt(row.telegram_bot_token_enc, dek).toString("utf8");
+      const targetChat = b.chatId || (Array.isArray(row.telegram_recipients) ? row.telegram_recipients[0]?.chatId : undefined);
+      if (!targetChat) throw new HTTPException(400, { message: "No Telegram Chat ID provided" });
+      const text = b.message || `✅ AutoNovaQ ISP Billing — Test Alert for ${row.company_name}`;
+      return sendTelegramBotMessage(token, targetChat, text);
+    });
+    if (!res.ok) throw new HTTPException(400, { message: res.error ?? "Telegram test send failed" });
+    return c.json({ ok: true });
+  },
+);
+
+profileSettings.get("/settings/white-label", requirePermission("settings.view"), async (c) => {
+  const user = c.get("user");
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await ensureProfileRow(tx, user.tenantId, user.userId);
+    const [row] = await tx`
+      SELECT COALESCE(brand_color, '#0f9d58') AS "brandColor",
+             custom_domain AS "customDomain", subdomain_slug AS "subdomainSlug",
+             company_name AS "companyName", logo_data_url AS "logoDataUrl"
+      FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
+    const [svc] = await tx<{ active: boolean }[]>`
+      SELECT active FROM merchant_extra_services WHERE tenant_id = ${user.tenantId} AND service_code = 'white_label'`;
+    return { ...(row as Record<string, unknown>), whiteLabelEnabled: Boolean(svc?.active) };
+  });
+  return c.json(out);
+});
+
+profileSettings.patch(
+  "/settings/white-label",
+  requirePermission("settings.manage"),
+  zValidator("json", z.object({
+    brandColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+    customDomain: z.string().trim().max(150).nullable().optional(),
+    subdomainSlug: z.string().trim().regex(/^[a-z0-9-]{2,40}$/).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await ensureProfileRow(tx, user.tenantId, user.userId);
+      await tx`
+        UPDATE merchant_profiles SET
+          brand_color = COALESCE(${b.brandColor ?? null}, brand_color),
+          custom_domain = CASE WHEN ${b.customDomain !== undefined} THEN ${b.customDomain ?? null} ELSE custom_domain END,
+          subdomain_slug = CASE WHEN ${b.subdomainSlug !== undefined} THEN ${b.subdomainSlug ?? null} ELSE subdomain_slug END,
+          updated_at = now()
+        WHERE tenant_id = ${user.tenantId}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "settings.white_label_updated",
+        entity: "merchant_profile",
+        entityId: user.tenantId,
         diff: b,
       });
     });

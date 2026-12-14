@@ -179,11 +179,12 @@ describe("Merchant Profile, Payment Settings & Total Collection — Acceptance T
     expect(profAfter.json.usedClients).toBe(7);
     expect(profAfter.json.effectiveClientLimit).toBe(500);
 
-    // Extra Services catalogue matches Settings Prompt Part 6 (6 items incl. free Extra Branch)
+    // Extra Services catalogue matches Settings Prompt Part 6 + White-Label SKU (7 items)
     const extras = await call("GET", "/v1/merchant/settings/extra-services", { token });
     expect(extras.status).toBe(200);
-    expect(extras.json.items.length).toBe(6);
+    expect(extras.json.items.length).toBe(7);
     expect(extras.json.items.some((x: any) => x.code === "extra_branch" && Number(x.pricePaisa) === 0)).toBe(true);
+    expect(extras.json.items.some((x: any) => x.code === "white_label" && Number(x.pricePaisa) === 500000)).toBe(true);
 
     // 2FA setup, enable, login with TOTP, and disable
     const tfaSetup = await call("POST", "/v1/auth/2fa/setup", { token });

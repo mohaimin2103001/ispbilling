@@ -13,7 +13,7 @@ import {
   syncClientFiberInventory,
   tenantTx,
 } from "@isp/db";
-import { computeFixedDateRenewal, dhakaToday, takaToPaisa } from "@isp/domain";
+import { computeFixedDateRenewal, dhakaToday, lookupBangladeshMacVendor, normalizeMac, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -402,9 +402,12 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
              c.discount_paisa AS "discountPaisa", c.grace_days AS "graceDays", c.no_expire AS "noExpire",
              c.is_blocked AS "isBlocked", c.is_inactive AS "isInactive",
              c.is_mac_user AS "isMacUser", c.mac_address AS "macAddress",
+             c.last_caller_id_mac AS "lastCallerIdMac", c.router_mac_vendor AS "routerMacVendor",
+             c.mac_bound AS "macBound", c.mac_bind_mode AS "macBindMode",
              (COALESCE(c.is_mac_user, false) AND c.router_id IS NULL) AS "isMacNoRouter",
-             c.is_online AS "isOnline", c.last_logout_at AS "lastLogoutAt",
-             c.last_terminate_cause AS "lastTerminateCause",
+             c.is_online AS "isOnline", c.last_seen_at AS "lastSeenAt", c.last_logout_at AS "lastLogoutAt",
+             c.created_at AS "createdAt", c.last_terminate_cause AS "lastTerminateCause",
+             c.approval_status AS "approvalStatus", c.rejection_reason AS "rejectionReason",
              c.photo_data_url AS "photoDataUrl",
              (c.nid_doc_enc IS NOT NULL) AS "hasNidDoc",
              c.nid_doc_enc AS "_nidDocEnc",
@@ -445,6 +448,10 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
         nidDocDataUrl = decrypt(cl["_nidDocEnc"] as Buffer, dek).toString("utf8");
       } catch {}
+    }
+    if (user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
+      nidDocDataUrl = null;
+      cl["nidLast4"] = null;
     }
     delete cl["_nidDocEnc"];
     cl["nidDocDataUrl"] = nidDocDataUrl;
@@ -777,6 +784,9 @@ clientsV2.post(
   zValidator("json", z.object({ newPassword: z.string().min(4).max(128) })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant" && !user.permissions.has("clients.edit.password")) {
+      throw new HTTPException(403, { message: "Missing password edit permission (clients.edit.password)" });
+    }
     const id = c.req.param("id");
     const { newPassword } = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
@@ -791,9 +801,59 @@ clientsV2.post(
         ON CONFLICT (client_id) DO UPDATE SET pppoe_password_enc = EXCLUDED.pppoe_password_enc`;
       await enqueue(tx, user.tenantId, "net.update_password", { clientId: id, pppoeUsername: cl.pppoe_username });
       try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, { clearActiveSession: true }); } catch { /* outbox fallback */ }
-      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.pppoe_password_changed", entity: "client", entityId: id });
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.pppoe_password_changed",
+        entity: "client",
+        entityId: id,
+        diff: { passwordChanged: true },
+      });
     });
     return c.json({ ok: true });
+  },
+);
+
+clientsV2.post(
+  "/:id/mac-bind",
+  requirePermission("clients.mac_bind"),
+  zValidator("json", z.object({
+    bind: z.boolean(),
+    macAddress: z.string().trim().max(32).optional(),
+    mode: z.enum(["warn", "block"]).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cl] = await tx<{ id: string; mac_address: string | null; last_caller_id_mac: string | null; mac_bind_mode: string }[]>`
+        SELECT id, mac_address, last_caller_id_mac, mac_bind_mode FROM clients WHERE id = ${id} AND deleted_at IS NULL`;
+      if (!cl) throw new HTTPException(404, { message: "client not found" });
+      const targetMac = b.bind ? normalizeMac(b.macAddress ?? cl.last_caller_id_mac ?? cl.mac_address) : cl.mac_address;
+      if (b.bind && !targetMac) {
+        throw new HTTPException(400, { message: "No caller-id / router MAC captured yet for this client" });
+      }
+      const nextMode = b.mode ?? (cl.mac_bind_mode === "block" ? "block" : "warn");
+      const vendor = targetMac ? lookupBangladeshMacVendor(targetMac) : null;
+      await tx`
+        UPDATE clients
+        SET mac_bound = ${b.bind},
+            mac_bind_mode = ${nextMode},
+            mac_address = COALESCE(${targetMac}, mac_address),
+            router_mac_vendor = COALESCE(${vendor}, router_mac_vendor),
+            version = version + 1
+        WHERE id = ${id}`;
+      try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek); } catch { /* outbox */ }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: b.bind ? "client.mac_bound" : "client.mac_unbound",
+        entity: "client",
+        entityId: id,
+        diff: { bind: b.bind, macAddress: targetMac, mode: nextMode },
+      });
+      return { ok: true, macBound: b.bind, macAddress: targetMac, macBindMode: nextMode };
+    });
+    return c.json(out);
   },
 );
 
@@ -1495,6 +1555,9 @@ clientsV2.post(
     const id = c.req.param("id");
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      if (b.docType === "nid" && user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
+        throw new HTTPException(403, { message: "Missing NID edit permission (clients.edit.nid)" });
+      }
       if (b.docType === "photo") {
         await tx`UPDATE clients SET photo_data_url = ${b.dataUrl}, version = version + 1 WHERE id = ${id}`;
       } else if (b.docType === "trade_license") {
@@ -1538,18 +1601,31 @@ clientsV2.patch(
     homeRouterVendor: z.string().max(80).nullable().optional(),
     homeRouterRemoteIp: z.string().max(64).nullable().optional(),
     fiberMetersUsed: z.number().min(0).max(100000).nullable().optional(),
+    nidNumber: z.string().max(40).nullable().optional(),
     notes: z.string().max(500).nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
     const b = c.req.valid("json");
+    const hierarchyTouched = b.popId !== undefined || b.zoneId !== undefined || b.areaId !== undefined;
+    if (hierarchyTouched && user.role !== "merchant" && !user.permissions.has("clients.edit.zone")) {
+      throw new HTTPException(403, { message: "Missing Zone edit permission (clients.edit.zone)" });
+    }
+    if (b.nidNumber !== undefined && user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
+      throw new HTTPException(403, { message: "Missing NID edit permission (clients.edit.nid)" });
+    }
     await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [prev] = await tx<{ fiber_meters_used: number | null }[]>`
-        SELECT fiber_meters_used FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      const [prev] = await tx<{
+        fiber_meters_used: number | null;
+        pop_id: string | null;
+        zone_id: string | null;
+        area_id: string | null;
+        nid_last4: string | null;
+      }[]>`
+        SELECT fiber_meters_used, pop_id, zone_id, area_id, nid_last4 FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
       if (!prev) throw new HTTPException(404, { message: "client not found" });
 
-      const hierarchyTouched = b.popId !== undefined || b.zoneId !== undefined || b.areaId !== undefined;
       let resolved: { branchId: string | null; popId: string | null; zoneId: string | null; areaId: string | null } | null = null;
       if (hierarchyTouched) {
         resolved = await resolveHierarchyPath(tx, user.tenantId, {
@@ -1560,6 +1636,9 @@ clientsV2.patch(
           throw new HTTPException(400, { message: e.message });
         });
       }
+      const dek = b.nidNumber ? await tenantDek(tx, user.tenantId, c.get("deps").kek) : null;
+      const nidEnc = b.nidNumber && dek ? encrypt(b.nidNumber, dek) : null;
+      const nidLast4 = b.nidNumber ? b.nidNumber.slice(-4) : null;
       await tx`
         UPDATE clients
         SET name = COALESCE(${b.name ?? null}, name),
@@ -1577,6 +1656,8 @@ clientsV2.patch(
             home_router_vendor = CASE WHEN ${b.homeRouterVendor !== undefined} THEN ${b.homeRouterVendor ?? null} ELSE home_router_vendor END,
             home_router_remote_ip = CASE WHEN ${b.homeRouterRemoteIp !== undefined} THEN ${b.homeRouterRemoteIp ?? null} ELSE home_router_remote_ip END,
             fiber_meters_used = CASE WHEN ${b.fiberMetersUsed !== undefined} THEN ${b.fiberMetersUsed != null ? Math.round(b.fiberMetersUsed) : null} ELSE fiber_meters_used END,
+            nid_enc = CASE WHEN ${b.nidNumber !== undefined} THEN ${nidEnc} ELSE nid_enc END,
+            nid_last4 = CASE WHEN ${b.nidNumber !== undefined} THEN ${nidLast4} ELSE nid_last4 END,
             notes = CASE WHEN ${b.notes !== undefined} THEN ${b.notes ?? null} ELSE notes END,
             branch_id = CASE WHEN ${hierarchyTouched}::boolean THEN COALESCE(${resolved?.branchId ?? null}::uuid, branch_id) ELSE branch_id END,
             pop_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.popId ?? null}::uuid ELSE pop_id END,
@@ -1621,6 +1702,9 @@ clientsV2.get("/bulk-csv/template", requirePermission("clients.view"), async (c)
 clientsV2.get("/bulk-csv/export", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
   const status = c.req.query("status") || null;
+  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const canRevealPass = user.role === "merchant" || user.permissions.has("clients.password.reveal");
+  const canViewNid = user.role === "merchant" || user.permissions.has("clients.edit.nid");
   const rows = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
     const items = await tx<{
@@ -1662,16 +1746,17 @@ clientsV2.get("/bulk-csv/export", requirePermission("clients.view"), async (c) =
       LEFT JOIN client_secrets cs ON cs.client_id = c.id
       WHERE c.tenant_id = ${user.tenantId}
         AND c.deleted_at IS NULL
+        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope} OR c.sub_reseller_id = ${resellerScope})
         AND (${status}::text IS NULL OR c.status = ${status})
       ORDER BY c.created_at DESC`;
 
     return items.map((r) => {
       let pw = "";
-      if (r.pppoe_password_enc) {
+      if (canRevealPass && r.pppoe_password_enc) {
         try { pw = decrypt(r.pppoe_password_enc, dek).toString("utf8"); } catch {}
       }
       let nid = "";
-      if (r.nid_enc) {
+      if (canViewNid && r.nid_enc) {
         try { nid = decrypt(r.nid_enc, dek).toString("utf8"); } catch {}
       }
       return [
@@ -1722,6 +1807,9 @@ clientsV2.post(
     const user = c.get("user");
     const { mode, csvText } = c.req.valid("json");
     const branchScope = getBranchScope(user);
+    const resellerScope = isResellerRole(user.role) ? user.userId : null;
+    const canDirectCsv = !isResellerRole(user.role) || user.permissions.has("reseller.csv_import_direct");
+    const approvalOnInsert = canDirectCsv ? "approved" : "pending";
 
     const matrix = parseCsvMatrix(csvText);
     if (matrix.length === 0) {
@@ -1749,8 +1837,14 @@ clientsV2.post(
       const boxByName = new Map(boxRows.map((x) => [x.name.toLowerCase(), x.id]));
       const resMap = new Map(resRows.map((x) => [x.id, x]));
 
-      const existingClients = await tx<{ id: string; code: string; pppoe_username: string }[]>`
-        SELECT id, code, pppoe_username::text FROM clients WHERE tenant_id = ${user.tenantId}`;
+      const existingClients = await tx<{
+        id: string;
+        code: string;
+        pppoe_username: string;
+        reseller_id: string | null;
+        sub_reseller_id: string | null;
+      }[]>`
+        SELECT id, code, pppoe_username::text, reseller_id, sub_reseller_id FROM clients WHERE tenant_id = ${user.tenantId}`;
       const seenCodes = new Set(existingClients.map((cl) => cl.code));
       const existingByPppoe = new Map(existingClients.map((cl) => [cl.pppoe_username.toLowerCase(), cl]));
       const batchSeenPppoe = new Set<string>();
@@ -1929,18 +2023,20 @@ clientsV2.post(
                 latitude, longitude, pppoe_username, package_id,
                 bill_day, expires_on, grace_days, is_mac_user, connection_date,
                 connection_fee_paisa, billing_system, client_type,
-                nid_enc, nid_last4, approval_status
+                nid_enc, nid_last4, approval_status, imported_by
               )
               VALUES (
                 ${user.tenantId}, ${resolvedPop?.branch_id ?? branchScope}, ${popIdCell},
                 ${zoneIdCell || null}, ${areaIdCell || null}, ${resolvedBoxId},
-                ${effResellerId}, ${effSubId}, NULL,
+                ${effResellerId ?? (resellerScope && user.role === "reseller" ? resellerScope : null)},
+                ${effSubId ?? (resellerScope && user.role === "sub_reseller" ? resellerScope : null)}, NULL,
                 ${code}, ${clientName || ""}, ${normMobile}, ${addressCell || null},
                 ${divisionCell || null}, ${districtCell || null}, ${thanaCell || null},
                 ${latNum}, ${lngNum}, ${pppoeUser}, ${pkgIdCell},
                 ${parsedBillDay}, ${parsedExpire}::date, ${promiseDays}, ${isMac},
                 ${parsedConnDate}::date, ${connFeePaisa}, ${bSys}, ${cType},
-                ${nidCell ? encrypt(nidCell, dek) : null}, ${nidCell ? nidCell.slice(-4) : null}, 'approved'
+                ${nidCell ? encrypt(nidCell, dek) : null}, ${nidCell ? nidCell.slice(-4) : null},
+                ${approvalOnInsert}, ${user.userId}
               )
               RETURNING id`;
             await tx`
@@ -1949,7 +2045,13 @@ clientsV2.post(
 
             batchSeenPppoe.add(unameKey);
             seenCodes.add(code);
-            existingByPppoe.set(unameKey, { id: cl!.id, code, pppoe_username: pppoeUser });
+            existingByPppoe.set(unameKey, {
+              id: cl!.id,
+              code,
+              pppoe_username: pppoeUser,
+              reseller_id: effResellerId ?? resellerScope,
+              sub_reseller_id: effSubId ?? null,
+            });
             const outRow = [...row];
             outRow[0] = code;
             outRow[13] = normMobile;
@@ -1962,6 +2064,26 @@ clientsV2.post(
           const target = existingByPppoe.get(unameKey);
           if (!target) {
             failRow("client not found");
+            continue;
+          }
+          if (resellerScope && target.reseller_id !== resellerScope && target.sub_reseller_id !== resellerScope) {
+            failRow("Forbidden: client belongs to another owner");
+            continue;
+          }
+          if (pkgIdCell && user.role !== "merchant" && !user.permissions.has("clients.edit.package_fee")) {
+            failRow("Missing package edit permission (clients.edit.package_fee)");
+            continue;
+          }
+          if ((popIdCell || zoneIdCell || areaIdCell) && user.role !== "merchant" && !user.permissions.has("clients.edit.zone")) {
+            failRow("Missing zone edit permission (clients.edit.zone)");
+            continue;
+          }
+          if (nidCell && user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
+            failRow("Missing NID edit permission (clients.edit.nid)");
+            continue;
+          }
+          if (pppoePass && user.role !== "merchant" && !user.permissions.has("clients.edit.password")) {
+            failRow("Missing password edit permission (clients.edit.password)");
             continue;
           }
           if (clientIdCell && clientIdCell !== target.code && seenCodes.has(clientIdCell)) {
@@ -2029,11 +2151,12 @@ clientsV2.post(
         actorId: user.userId,
         action: `clients.bulk_csv_${mode}`,
         entity: "client",
-        diff: { approvedCount: approvedRows.length, rejectedCount: rejectedRows.length },
+        diff: { approvedCount: approvedRows.length, rejectedCount: rejectedRows.length, pendingApproval: !canDirectCsv && mode === "new" },
       });
 
       return {
         mode,
+        pendingApproval: !canDirectCsv && mode === "new",
         totalRows: dataRows.length,
         approvedCount: approvedRows.length,
         rejectedCount: rejectedRows.length,
@@ -2047,6 +2170,41 @@ clientsV2.post(
     return c.json(result);
   },
 );
+
+clientsV2.get("/btrc-export", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<{
+    name: string;
+    phone: string;
+    address: string | null;
+    packageName: string;
+    speedMbps: number;
+    monthlyBill: number;
+    connectionDate: string | null;
+    status: string;
+    division: string | null;
+    district: string | null;
+    thana: string | null;
+  }[]>`
+    SELECT c.name, c.phone, c.address, p.name AS "packageName", p.display_speed_mbps AS "speedMbps",
+           ROUND(GREATEST(0, p.price_paisa - c.discount_paisa) / 100.0)::int AS "monthlyBill",
+           to_char(c.connection_date, 'YYYY-MM-DD') AS "connectionDate", c.status,
+           c.division, c.district, c.thana
+    FROM clients c
+    JOIN packages p ON p.id = c.package_id
+    WHERE c.deleted_at IS NULL AND c.approval_status = 'approved'
+    ORDER BY c.code ASC`);
+  const csv = serializeCsvDocument(
+    ["Client Name", "Phone", "Address", "Division", "District", "Thana", "Package", "Bandwidth (Mbps)", "Monthly Bill (BDT)", "Connection Date", "Status"],
+    rows.map((r) => [
+      r.name, r.phone, r.address ?? "", r.division ?? "", r.district ?? "", r.thana ?? "",
+      r.packageName, r.speedMbps, r.monthlyBill, r.connectionDate ?? "", r.status,
+    ]),
+  );
+  c.header("Content-Type", "text/csv; charset=utf-8");
+  c.header("Content-Disposition", 'attachment; filename="btrc_subscribers.csv"');
+  return c.body(csv);
+});
 
 clientsV2.post(
   "/:id/line",
@@ -2087,6 +2245,9 @@ clientsV2.post(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant" && !user.permissions.has("clients.edit.package_fee")) {
+      throw new HTTPException(403, { message: "Missing Package/Fee edit permission (clients.edit.package_fee)" });
+    }
     const id = c.req.param("id");
     const b = c.req.valid("json");
     if (b.waiveDifference && user.role !== "merchant") {
@@ -2126,7 +2287,7 @@ clientsV2.post(
         proRataDiffPaisa = Math.round((diffMonthly * remDays) / 30);
       }
 
-      await tx`UPDATE clients SET package_id = ${b.packageId}, version = version + 1 WHERE id = ${id}`;
+      await tx`UPDATE clients SET package_id = ${b.packageId}, package_changed_at = ${dhakaToday()}::date, version = version + 1 WHERE id = ${id}`;
       try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, { clearActiveSession: true }); } catch { /* outbox */ }
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
