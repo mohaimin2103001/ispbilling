@@ -70,8 +70,9 @@ export default function NetworkDiagramPage() {
   const [onus, setOnus] = useState<OnuTableRow[]>([]);
   const [highlightOnuId, setHighlightOnuId] = useState<string | null>(null);
 
-  // Search
-  const [searchQ, setSearchQ] = useState("");
+  // Separate Search Inputs (PPPoE username + OLT name)
+  const [pppoeQ, setPppoeQ] = useState("");
+  const [oltQ, setOltQ] = useState("");
   const [searchNotice, setSearchNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   // Canvas Zoom & Pan
@@ -107,9 +108,8 @@ export default function NetworkDiagramPage() {
       .catch(() => setOnus([]));
   }, []);
 
-  const runSearch = async (e?: FormEvent) => {
-    e?.preventDefault();
-    const q = searchQ.trim();
+  const runSearchQuery = async (rawQuery: string) => {
+    const q = rawQuery.trim();
     if (!q) return;
     setSearchNotice(null);
     setHighlightOnuId(null);
@@ -144,35 +144,39 @@ export default function NetworkDiagramPage() {
 
   const activeRouter = routers.find((r) => r.id === selectedRouterId) ?? null;
   const visibleOlts = selectedRouterId ? olts.filter((o) => o.routerId === selectedRouterId) : olts;
-  const canEdit = Boolean(me?.permissions.includes("olt.manage"));
+  const activeOlt = visibleOlts.find((o) => o.id === expandedOltId) ?? visibleOlts[0] ?? null;
+  const ponPorts = activeOlt?.ponPorts ?? [];
+  const canEdit = Boolean(me?.role === "merchant" || me?.permissions.includes("olt.manage"));
+
+  // Left-to-right horizontal geometry (MikroTik -> OLT -> PON)
+  const routerBox = { x: 28, w: 205, h: 86 };
+  const oltBox = { x: 305, w: 215, h: 88, pitch: 108 };
+  const ponBox = { x: 595, w: 200, h: 76, pitch: 94 };
+
+  const oltCount = visibleOlts.length;
+  const ponCount = ponPorts.length;
+  const innerH = Math.max(300, Math.max(oltCount * oltBox.pitch, ponCount * ponBox.pitch) + 56);
+  const innerW = 830;
+
+  const routerTop = (innerH - routerBox.h) / 2;
+  const oltStartTop = Math.max(24, (innerH - oltCount * oltBox.pitch + (oltBox.pitch - oltBox.h)) / 2);
+  const ponStartTop = Math.max(24, (innerH - ponCount * ponBox.pitch + (ponBox.pitch - ponBox.h)) / 2);
+
+  const activeOltIdx = activeOlt ? visibleOlts.findIndex((o) => o.id === activeOlt.id) : -1;
+  const activeOltY = activeOltIdx >= 0 ? oltStartTop + activeOltIdx * oltBox.pitch + oltBox.h / 2 : innerH / 2;
 
   return (
     <Shell>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
-        <h2>{t(lang, "networkDiagramTitle")}</h2>
-        <form onSubmit={runSearch} style={{ display: "flex", gap: 8, flex: 1, maxWidth: 460 }}>
-          <input
-            style={{ flex: 1 }}
-            placeholder={t(lang, "diagramSearchPlaceholder")}
-            value={searchQ}
-            onChange={(e) => setSearchQ(e.target.value)}
-          />
-          <button type="submit" className="sc-btn primary">{t(lang, "searchBtn")}</button>
-        </form>
+        <h2 style={{ margin: 0 }}>{t(lang, "networkDiagramTitle")}</h2>
       </div>
-
-      {searchNotice && (
-        <div className={searchNotice.type === "ok" ? "notice" : "error"} style={{ marginBottom: 12 }}>
-          {searchNotice.text}
-        </div>
-      )}
 
       {/* MikroTik Overview Cards */}
       <div style={{ display: "flex", gap: 10, overflowX: "auto", paddingBottom: 8, marginBottom: 12 }}>
         <div
           className="stat clickable"
-          style={{ minWidth: 150, border: selectedRouterId === null ? "2px solid var(--green-600)" : undefined }}
-          onClick={() => setSelectedRouterId(null)}
+          style={{ minWidth: 140, border: selectedRouterId === null ? "2px solid var(--green-600)" : undefined }}
+          onClick={() => { setSelectedRouterId(null); setExpandedOltId(null); setPan({ x: 0, y: 0 }); }}
         >
           <div className="k">{t(lang, "allRoutersTab")}</div>
           <div className="v">{fmtN(routers.length, lang)}</div>
@@ -185,36 +189,68 @@ export default function NetworkDiagramPage() {
               key={r.id}
               className="stat clickable"
               style={{
-                minWidth: 210,
+                minWidth: 220,
                 border: active ? "2px solid var(--green-600)" : undefined,
-                opacity: isOnline ? 1 : 0.7,
+                opacity: isOnline ? 1 : 0.65,
               }}
-              onClick={() => { setSelectedRouterId(r.id); setPan({ x: 0, y: 0 }); }}
+              onClick={() => { setSelectedRouterId(r.id); setExpandedOltId(null); setPan({ x: 0, y: 0 }); }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ width: 9, height: 9, borderRadius: "50%", background: isOnline ? "#16a34a" : "#dc2626", display: "inline-block" }} />
                 <strong>{r.name}</strong>
-                <span style={{ width: 10, height: 10, borderRadius: "50%", background: isOnline ? "#16a34a" : "#dc2626", display: "inline-block" }} />
               </div>
-              <div style={{ fontSize: 12, color: "var(--muted)" }}>{r.boardModel ?? "MikroTik"}</div>
-              <div style={{ fontSize: 12.5, marginTop: 6 }}>
-                {t(lang, "oltsCountLabel")}: <strong>{fmtN(r.oltCount, lang)}</strong> ·{" "}
-                <span style={{ color: "var(--green-600)" }}>{fmtN(r.onlineOnus, lang)}</span> /{" "}
-                <span style={{ color: "var(--red)" }}>{fmtN(r.offlineOnus, lang)}</span>
+              <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
+                {r.boardModel ?? "MikroTik"} · {fmtN(r.oltCount, lang)} {t(lang, "oltsCountLabel")} ·{" "}
+                {fmtN(r.onlineOnus, lang)}/{fmtN(r.onlineOnus + r.offlineOnus, lang)} {t(lang, "onuOnlineCard")}
               </div>
             </div>
           );
         })}
       </div>
 
-      {/* n8n-style Dark Dotted Canvas */}
+      {/* Two Separate Search Bars: PPPoE Username (left) & OLT Name (right) */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 10, marginBottom: 12 }}>
+        <form
+          onSubmit={(e: FormEvent) => { e.preventDefault(); runSearchQuery(pppoeQ); }}
+          style={{ display: "flex", gap: 8 }}
+        >
+          <input
+            style={{ flex: 1, padding: "8px 12px", borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }}
+            placeholder={t(lang, "diagramPppoePlaceholder")}
+            value={pppoeQ}
+            onChange={(e) => setPppoeQ(e.target.value)}
+          />
+          <button type="submit" className="sc-btn primary">{t(lang, "searchBtn")}</button>
+        </form>
+        <form
+          onSubmit={(e: FormEvent) => { e.preventDefault(); runSearchQuery(oltQ); }}
+          style={{ display: "flex", gap: 8 }}
+        >
+          <input
+            style={{ flex: 1, padding: "8px 12px", borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }}
+            placeholder={t(lang, "diagramOltPlaceholder")}
+            value={oltQ}
+            onChange={(e) => setOltQ(e.target.value)}
+          />
+          <button type="submit" className="sc-btn">{t(lang, "searchBtn")}</button>
+        </form>
+      </div>
+
+      {searchNotice && (
+        <div className={searchNotice.type === "ok" ? "notice" : "error"} style={{ marginBottom: 12 }}>
+          {searchNotice.text}
+        </div>
+      )}
+
+      {/* Theme-Aware Dotted Canvas (Light by default, Dark in data-theme="dark") */}
       <div
         style={{
           position: "relative",
-          minHeight: 420,
+          minHeight: 380,
           borderRadius: 14,
           border: "1px solid var(--line)",
-          backgroundColor: "#0c1411",
-          backgroundImage: "radial-gradient(#243830 1.2px, transparent 1.2px)",
+          backgroundColor: "var(--surface)",
+          backgroundImage: "radial-gradient(var(--line) 1.3px, transparent 1.3px)",
           backgroundSize: "18px 18px",
           overflow: "hidden",
           cursor: dragging ? "grabbing" : "grab",
@@ -228,9 +264,20 @@ export default function NetworkDiagramPage() {
         onMouseUp={() => setDragging(null)}
         onMouseLeave={() => setDragging(null)}
       >
-        {/* Alerts & Controls Overlay */}
+        {/* Top Overlay: Alert Badges + Canvas Controls (− / + / Fit / Edit Connections) */}
         <div
-          style={{ position: "absolute", top: 12, left: 12, right: 12, zIndex: 5, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, pointerEvents: "none" }}
+          style={{
+            position: "absolute",
+            top: 12,
+            left: 12,
+            right: 12,
+            zIndex: 5,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "flex-start",
+            gap: 8,
+            pointerEvents: "none",
+          }}
         >
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", pointerEvents: "auto" }}>
             {alerts.map((a) => (
@@ -239,13 +286,15 @@ export default function NetworkDiagramPage() {
               </span>
             ))}
           </div>
-          <div style={{ display: "flex", gap: 6, pointerEvents: "auto" }}>
+          <div
+            style={{ display: "flex", gap: 6, pointerEvents: "auto" }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
             {canEdit && activeRouter && visibleOlts.length > 0 && (
               <button
                 type="button"
                 className="sc-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
+                onClick={() => {
                   const map: Record<string, string> = {};
                   for (const o of visibleOlts) map[o.id] = o.uplinkPort ?? "";
                   setConnLinks(map);
@@ -255,147 +304,222 @@ export default function NetworkDiagramPage() {
                 {t(lang, "editConnectionsBtn")}
               </button>
             )}
-            <button type="button" className="sc-btn" onClick={(e) => { e.stopPropagation(); setZoom((z) => Math.min(1.6, +(z + 0.15).toFixed(2))); }}>{t(lang, "zoomInBtn")}</button>
-            <button type="button" className="sc-btn" onClick={(e) => { e.stopPropagation(); setZoom((z) => Math.max(0.6, +(z - 0.15).toFixed(2))); }}>{t(lang, "zoomOutBtn")}</button>
-            <button type="button" className="sc-btn" onClick={(e) => { e.stopPropagation(); setZoom(1); setPan({ x: 0, y: 0 }); }}>{t(lang, "resetZoomBtn")}</button>
+            <button type="button" className="sc-btn" style={{ minWidth: 34, padding: "4px 10px" }} onClick={() => setZoom((z) => Math.max(0.55, +(z - 0.15).toFixed(2)))}>
+              {t(lang, "zoomOutBtn")}
+            </button>
+            <button type="button" className="sc-btn" style={{ minWidth: 34, padding: "4px 10px" }} onClick={() => setZoom((z) => Math.min(1.6, +(z + 0.15).toFixed(2)))}>
+              {t(lang, "zoomInBtn")}
+            </button>
+            <button type="button" className="sc-btn" style={{ padding: "4px 10px" }} onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}>
+              {t(lang, "fitBtn")}
+            </button>
           </div>
         </div>
 
-        {/* Transformed Node Tree */}
+        {/* Left-to-Right Horizontal Topology Stage */}
         <div
           style={{
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-            transformOrigin: "top center",
-            padding: "64px 28px 36px",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: 28,
-            color: "#ecfdf5",
+            transformOrigin: "top left",
+            padding: "46px 16px 24px",
+            minWidth: innerW,
+            minHeight: innerH,
           }}
         >
-          {/* MikroTik Hub Node */}
-          {activeRouter && (
-            <div
-              style={{
-                padding: "12px 22px",
-                borderRadius: 12,
-                background: "#13231d",
-                border: `2px solid ${activeRouter.status === "online" || activeRouter.status === "connected" ? "#16a34a" : "#dc2626"}`,
-                opacity: activeRouter.status === "online" || activeRouter.status === "connected" ? 1 : 0.5,
-                textAlign: "center",
-                minWidth: 220,
-              }}
-            >
-              <div style={{ fontSize: 11, color: "#94a3b8" }}>MikroTik</div>
-              <div style={{ fontWeight: 700, fontSize: 16 }}>{activeRouter.name}</div>
-              <div style={{ fontSize: 12, color: "#a7f3d0" }}>
-                {formatStatusLabel(activeRouter.status === "connected" ? "online" : activeRouter.status, lang)}
-              </div>
-            </div>
-          )}
-
-          {/* Smooth SVG Connector */}
-          {activeRouter && visibleOlts.length > 0 && (
-            <svg width={Math.max(320, visibleOlts.length * 240)} height="42" style={{ overflow: "visible", marginTop: -20, marginBottom: -20 }}>
-              {visibleOlts.map((o, idx) => {
-                const totalW = Math.max(320, visibleOlts.length * 240);
-                const startX = totalW / 2;
-                const endX = ((idx + 0.5) / visibleOlts.length) * totalW;
-                const isUp = o.status === "online";
+          <div style={{ position: "relative", width: innerW, height: innerH, margin: "0 auto" }}>
+            {/* Horizontal SVG Bezier Curves */}
+            <svg width={innerW} height={innerH} style={{ position: "absolute", inset: 0, pointerEvents: "none", overflow: "visible" }}>
+              {/* MikroTik -> OLT curves */}
+              {visibleOlts.map((o, i) => {
+                const startX = routerBox.x + routerBox.w;
+                const startY = routerTop + routerBox.h / 2;
+                const endX = oltBox.x;
+                const endY = oltStartTop + i * oltBox.pitch + oltBox.h / 2;
+                const cx = (startX + endX) / 2;
+                const up = o.status === "online";
                 return (
                   <path
-                    key={o.id}
-                    d={`M ${startX} 0 C ${startX} 22, ${endX} 20, ${endX} 42`}
+                    key={`m-o-${o.id}`}
+                    d={`M ${startX} ${startY} C ${cx} ${startY}, ${cx} ${endY}, ${endX} ${endY}`}
                     fill="none"
-                    stroke={isUp ? "#10b981" : "#ef4444"}
-                    strokeWidth="2.2"
-                    strokeDasharray={isUp ? undefined : "5 4"}
+                    stroke={up ? "var(--green-600)" : "#dc2626"}
+                    strokeWidth="2"
+                    strokeDasharray={up ? undefined : "5 4"}
+                  />
+                );
+              })}
+              {/* Expanded OLT -> PON curves */}
+              {activeOlt && ponPorts.map((p, j) => {
+                const startX = oltBox.x + oltBox.w;
+                const startY = activeOltY;
+                const endX = ponBox.x;
+                const endY = ponStartTop + j * ponBox.pitch + ponBox.h / 2;
+                const cx = (startX + endX) / 2;
+                const up = activeOlt.status === "online" && p.onlineCount > 0;
+                return (
+                  <path
+                    key={`o-p-${p.ponPort}`}
+                    d={`M ${startX} ${startY} C ${cx} ${startY}, ${cx} ${endY}, ${endX} ${endY}`}
+                    fill="none"
+                    stroke={up ? "var(--green-600)" : "#94a3b8"}
+                    strokeWidth="2"
+                    strokeDasharray={up ? undefined : "5 4"}
                   />
                 );
               })}
             </svg>
-          )}
 
-          {/* OLT Nodes + PON Boxes */}
-          <div style={{ display: "flex", gap: 22, flexWrap: "wrap", justifyContent: "center" }}>
-            {visibleOlts.map((o) => {
+            {/* Column 1: MikroTik Hub Node */}
+            <div
+              onMouseDown={(e) => e.stopPropagation()}
+              style={{
+                position: "absolute",
+                left: routerBox.x,
+                top: routerTop,
+                width: routerBox.w,
+                minHeight: routerBox.h,
+                padding: "12px 14px",
+                borderRadius: 12,
+                background: "var(--green-50)",
+                border: `2px solid ${!activeRouter || activeRouter.status === "online" || activeRouter.status === "connected" ? "var(--green-600)" : "#dc2626"}`,
+                boxShadow: "var(--shadow)",
+                color: "var(--ink)",
+              }}
+            >
+              <div style={{ fontSize: 10.5, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--muted)", fontWeight: 700 }}>
+                MIKROTIK
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: "50%",
+                    background: !activeRouter || activeRouter.status === "online" || activeRouter.status === "connected" ? "#16a34a" : "#dc2626",
+                    display: "inline-block",
+                    flexShrink: 0,
+                  }}
+                />
+                <strong style={{ fontSize: 14.5 }}>{activeRouter ? activeRouter.name : t(lang, "allRoutersTab")}</strong>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
+                {activeRouter
+                  ? `${activeRouter.boardModel ?? "MikroTik"} · ${fmtN(activeRouter.oltCount, lang)} ${t(lang, "oltsCountLabel")}`
+                  : `${fmtN(routers.length, lang)} MikroTik · ${fmtN(visibleOlts.length, lang)} ${t(lang, "oltsCountLabel")}`}
+              </div>
+            </div>
+
+            {/* Column 2: OLT Nodes */}
+            {visibleOlts.map((o, i) => {
               const oltOnline = o.status === "online";
               const routerDown = activeRouter && activeRouter.status !== "online" && activeRouter.status !== "connected";
               const dimmed = !oltOnline || routerDown;
-              const isExpanded = expandedOltId === o.id || expandedOltId === null;
+              const isSelected = activeOlt?.id === o.id;
               return (
                 <div
                   key={o.id}
-                  onClick={(e) => { e.stopPropagation(); setExpandedOltId((prev) => (prev === o.id ? null : o.id)); }}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => setExpandedOltId(o.id)}
                   style={{
-                    minWidth: 230,
-                    maxWidth: 320,
-                    padding: 14,
+                    position: "absolute",
+                    left: oltBox.x,
+                    top: oltStartTop + i * oltBox.pitch,
+                    width: oltBox.w,
+                    minHeight: oltBox.h,
+                    padding: "12px 14px",
                     borderRadius: 12,
-                    background: "#13231d",
-                    border: `2px solid ${expandedOltId === o.id ? "#34d399" : oltOnline ? "#16a34a" : "#dc2626"}`,
-                    opacity: dimmed ? 0.45 : 1,
+                    background: isSelected ? "var(--surface)" : "var(--surface)",
+                    border: isSelected ? "2px solid var(--green-600)" : "1px solid var(--line)",
+                    boxShadow: "var(--shadow)",
+                    opacity: dimmed ? 0.55 : 1,
                     cursor: "pointer",
+                    color: "var(--ink)",
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontSize: 11, color: "#94a3b8" }}>OLT {o.uplinkPort ? `· ${o.uplinkPort}` : ""}</span>
-                    <span style={{ width: 9, height: 9, borderRadius: "50%", background: oltOnline ? "#16a34a" : "#dc2626" }} />
+                  <div style={{ fontSize: 10.5, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--muted)", fontWeight: 700 }}>
+                    OLT · {o.ponType.toUpperCase()} {o.uplinkPort ? `· ${o.uplinkPort}` : ""}
                   </div>
-                  <div style={{ fontWeight: 700, fontSize: 15, marginTop: 2 }}>{o.name}</div>
-                  <div style={{ fontSize: 12, color: "#94a3b8" }}>
-                    {o.brand.toUpperCase()} · {fmtN(o.ponPorts.length, lang)} PON
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3 }}>
+                    <span
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: "50%",
+                        background: oltOnline ? "#16a34a" : "#dc2626",
+                        display: "inline-block",
+                        flexShrink: 0,
+                      }}
+                    />
+                    <strong style={{ fontSize: 14.5 }}>{o.name}</strong>
                   </div>
-
-                  {isExpanded && (
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 12 }}>
-                      {o.ponPorts.map((p) => {
-                        const activePon = selectedPon?.oltId === o.id && selectedPon?.ponPort === p.ponPort;
-                        return (
-                          <button
-                            key={p.ponPort}
-                            type="button"
-                            onClick={(e) => { e.stopPropagation(); openPonTable(o.id, o.name, p.ponPort); }}
-                            style={{
-                              padding: "8px 10px",
-                              borderRadius: 8,
-                              border: activePon ? "2px solid #34d399" : "1px solid #2b453a",
-                              background: "#0e1a15",
-                              color: "#ecfdf5",
-                              textAlign: "left",
-                              cursor: "pointer",
-                            }}
-                          >
-                            <div style={{ fontSize: 11.5, fontWeight: 700 }}>PON {p.ponPort}</div>
-                            <div style={{ fontSize: 12, color: "#6ee7b7" }}>
-                              {fmtN(p.onlineCount, lang)}/{fmtN(p.totalCount, lang)} ({fmtN(p.capacity, lang)})
-                            </div>
-                          </button>
-                        );
-                      })}
-                      {o.ponPorts.length === 0 && (
-                        <div style={{ gridColumn: "1 / -1", fontSize: 12, color: "#94a3b8" }}>
-                          {t(lang, "noPonPortsMsg")}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
+                    {o.brand} · {fmtN(o.onlineOnus, lang)}/{fmtN(o.totalOnus, lang)} {t(lang, "onuOnlineCard")}
+                  </div>
                 </div>
               );
             })}
+
             {visibleOlts.length === 0 && (
-              <div style={{ color: "#94a3b8", padding: 24 }}>{t(lang, "noOltAddedYet")}</div>
+              <div style={{ position: "absolute", left: oltBox.x, top: routerTop + 26, color: "var(--muted)", fontSize: 13.5 }}>
+                {t(lang, "noOltAddedYet")}
+              </div>
+            )}
+
+            {/* Column 3: PON Port Nodes of Active OLT */}
+            {activeOlt && ponPorts.map((p, j) => {
+              const activePon = selectedPon?.oltId === activeOlt.id && selectedPon?.ponPort === p.ponPort;
+              return (
+                <button
+                  key={p.ponPort}
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => openPonTable(activeOlt.id, activeOlt.name, p.ponPort)}
+                  style={{
+                    position: "absolute",
+                    left: ponBox.x,
+                    top: ponStartTop + j * ponBox.pitch,
+                    width: ponBox.w,
+                    minHeight: ponBox.h,
+                    padding: "11px 14px",
+                    borderRadius: 12,
+                    background: "var(--surface)",
+                    border: activePon ? "2px solid var(--green-600)" : "1px solid var(--line)",
+                    boxShadow: "var(--shadow)",
+                    textAlign: "left",
+                    cursor: "pointer",
+                    color: "var(--ink)",
+                  }}
+                >
+                  <div style={{ fontSize: 10.5, letterSpacing: "0.06em", textTransform: "uppercase", color: "var(--muted)", fontWeight: 700 }}>
+                    PON
+                  </div>
+                  <div style={{ fontWeight: 700, fontSize: 14, marginTop: 2 }}>PON {p.ponPort}</div>
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 3 }}>
+                    {fmtN(p.onlineCount, lang)}/{fmtN(p.totalCount, lang)} ({fmtN(p.capacity, lang)})
+                  </div>
+                </button>
+              );
+            })}
+
+            {activeOlt && ponPorts.length === 0 && (
+              <div style={{ position: "absolute", left: ponBox.x, top: activeOltY - 12, color: "var(--muted)", fontSize: 12.5 }}>
+                {t(lang, "noPonPortsMsg")}
+              </div>
             )}
           </div>
         </div>
       </div>
 
+      {/* Subtle Canvas Instruction Line */}
+      <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 8 }}>
+        {t(lang, "diagramCanvasHint")}
+      </div>
+
       {/* Selected PON -> 5-Column ONU Table */}
       {selectedPon && (
-        <div className="card" style={{ marginTop: 16 }}>
+        <div className="card" style={{ marginTop: 14 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-            <h3>{selectedPon.oltName} · PON {selectedPon.ponPort}</h3>
+            <h3 style={{ margin: 0 }}>{selectedPon.oltName} · PON {selectedPon.ponPort}</h3>
             <button type="button" className="sc-btn" onClick={() => setSelectedPon(null)}>{t(lang, "closeBtn")}</button>
           </div>
           <div className="table-wrap">
@@ -426,7 +550,7 @@ export default function NetworkDiagramPage() {
                           {u.pppoeUsername}
                         </Link>
                       ) : (
-                        ""
+                        "—"
                       )}
                     </td>
                   </tr>
