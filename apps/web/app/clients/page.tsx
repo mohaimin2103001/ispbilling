@@ -40,6 +40,7 @@ interface ClientRow {
   billingSystem?: "fixed_date" | "date_to_date";
   dayLeft?: number | null;
   expiresOn: string | null;
+  disabledOnOlt?: boolean;
 }
 
 interface ClientsSummaryResp {
@@ -201,6 +202,8 @@ export default function ClientsPage() {
   const [email, setEmail] = useState("");
   const [altPhone, setAltPhone] = useState("");
   const [googleMapsLink, setGoogleMapsLink] = useState("");
+  const [wizLat, setWizLat] = useState("");
+  const [wizLng, setWizLng] = useState("");
 
   // Step 3
   const [billDay, setBillDay] = useState("");
@@ -386,6 +389,8 @@ export default function ClientsPage() {
   const openWizard = () => {
     setStep(1);
     setWizErr(null);
+    setWizLat("");
+    setWizLng("");
     setWizardOpen(true);
     if (packages.length === 0) {
       api<{ items: typeof packages }>("/v1/merchant/packages").then((r) => {
@@ -458,6 +463,8 @@ export default function ClientsPage() {
           email: email || null,
           altPhone: altPhone || null,
           googleMapsLink: googleMapsLink || null,
+          ...(wizLat.trim() ? { latitude: Number(wizLat) } : {}),
+          ...(wizLng.trim() ? { longitude: Number(wizLng) } : {}),
           ...(billDay ? { billDay: Number(billDay) } : {}),
           permanentDiscountTaka: Number(permanentDiscountTaka || 0),
           clientType,
@@ -890,6 +897,11 @@ export default function ClientsPage() {
                             {c.clientType === "free" ? t(lang, "freeTab") : isPaid ? t(lang, "paidTab") : c.status === "expired" ? t(lang, "expiredTab") : t(lang, "dueTab")}
                           </span>
                           <span className={`pill ${PILL[c.status] ?? "gray"}`}>{formatStatusLabel(c.status, lang)}</span>
+                          {c.disabledOnOlt && (
+                            <span className="pill red" style={{ fontSize: 10.5 }}>
+                              {t(lang, "disabledOnOltBadge")}
+                            </span>
+                          )}
                           <span className="pill gray" style={{ fontSize: 10.5 }}>
                             {c.billingSystem === "date_to_date" ? t(lang, "dateToDatePill") : t(lang, "monthlyFixedPill")}
                           </span>
@@ -1499,6 +1511,14 @@ export default function ClientsPage() {
                 <label className="wiz-field">
                   <span>{t(lang, "mapsLinkLabel")}</span>
                   <input value={googleMapsLink} onChange={(e) => setGoogleMapsLink(e.target.value)} placeholder="https://www.google.com/maps?q=24.37,88.60" />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "latitudeLabel")}</span>
+                  <input type="number" step="0.000001" value={wizLat} onChange={(e) => setWizLat(e.target.value)} placeholder="24.3745" />
+                </label>
+                <label className="wiz-field">
+                  <span>{t(lang, "longitudeLabel")}</span>
+                  <input type="number" step="0.000001" value={wizLng} onChange={(e) => setWizLng(e.target.value)} placeholder="88.6042" />
                 </label>
               </div>
             )}

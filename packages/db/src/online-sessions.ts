@@ -425,8 +425,11 @@ export async function pollRouterActiveSessions(
     if (prev) {
       const prevSyncedUp = Number(prev.synced_upload_bytes ?? 0);
       const prevSyncedDown = Number(prev.synced_download_bytes ?? 0);
-      const deltaUp = Math.max(0, upNum - prevSyncedUp);
-      const deltaDown = Math.max(0, downNum - prevSyncedDown);
+      const sessionChanged = Boolean(prev.router_session_id && routerSessionId && prev.router_session_id !== routerSessionId);
+      const resetUp = sessionChanged || upNum < prevSyncedUp;
+      const resetDown = sessionChanged || downNum < prevSyncedDown;
+      const deltaUp = resetUp ? upNum : Math.max(0, upNum - prevSyncedUp);
+      const deltaDown = resetDown ? downNum : Math.max(0, downNum - prevSyncedDown);
       const elapsedSec = (now.getTime() - new Date(prev.last_seen_at).getTime()) / 1000;
       const txBps = elapsedSec >= 1 ? Math.round((deltaUp * 8) / elapsedSec) : null;
       const rxBps = elapsedSec >= 1 ? Math.round((deltaDown * 8) / elapsedSec) : null;
@@ -437,15 +440,15 @@ export async function pollRouterActiveSessions(
             client_id = COALESCE(${cl?.id ?? null}, client_id),
             mac_address = COALESCE(${mac}, mac_address),
             router_session_id = COALESCE(${routerSessionId}, router_session_id),
-            upload_bytes = GREATEST(upload_bytes, ${upBytesStr}::bigint),
-            download_bytes = GREATEST(download_bytes, ${downBytesStr}::bigint),
-            synced_upload_bytes = GREATEST(synced_upload_bytes, ${upNum}),
-            synced_download_bytes = GREATEST(synced_download_bytes, ${downNum}),
+            upload_bytes = CASE WHEN ${resetUp} THEN upload_bytes + ${deltaUp} ELSE GREATEST(upload_bytes, ${upBytesStr}::bigint) END,
+            download_bytes = CASE WHEN ${resetDown} THEN download_bytes + ${deltaDown} ELSE GREATEST(download_bytes, ${downBytesStr}::bigint) END,
+            synced_upload_bytes = ${upNum},
+            synced_download_bytes = ${downNum},
             rx_bps = COALESCE(${rxBps}, rx_bps),
             tx_bps = COALESCE(${txBps}, tx_bps)
         WHERE id = ${prev.id}`;
       if (cl?.id) {
-        await flushClientDailyBandwidth(tx, tenantId, cl.id, today, deltaUp, deltaDown, 0);
+        await flushClientDailyBandwidth(tx, tenantId, cl.id, today, deltaUp, deltaDown, resetUp || resetDown ? 1 : 0);
       }
     } else {
       const uptimeMs = parseRouterOsUptimeMs(a["uptime"]);

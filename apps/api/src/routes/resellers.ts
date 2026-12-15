@@ -1,12 +1,13 @@
-import { hashPassword } from "@isp/crypto";
+import { hashPassword, newSessionToken, sha256Hex } from "@isp/crypto";
 import { appendActivity, ensureResellerPrefix, tenantTx } from "@isp/db";
-import { takaToPaisa } from "@isp/domain";
+import { computeDateToDateRenewal, dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
+import { setCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { requirePermission } from "../middleware.js";
+import { requirePermission, SESSION_COOKIE } from "../middleware.js";
 
 export const resellers = new Hono<AppEnv>();
 
@@ -41,6 +42,10 @@ resellers.get("/", requirePermission("resellers.view"), async (c) => {
            rp.allowed_router_id AS "allowedRouterId",
            COALESCE(rp.allowed_package_ids, '{}') AS "allowedPackageIds",
            COALESCE(rp.allowed_olt_ids, '{}') AS "allowedOltIds",
+           to_char(COALESCE(rp.join_date, u.created_at::date), 'YYYY-MM-DD') AS "joinDate",
+           to_char(COALESCE(rp.extended_until, rp.next_invoice_date, (COALESCE(rp.join_date, u.created_at::date) + interval '1 month')::date), 'YYYY-MM-DD') AS "nextInvoiceDate",
+           to_char(rp.extended_until, 'YYYY-MM-DD') AS "extendedUntil",
+           COALESCE(rp.monthly_fee_paisa, 0) AS "monthlyFeePaisa",
            (SELECT COUNT(*)::int FROM clients cl WHERE (cl.reseller_id = u.id OR cl.sub_reseller_id = u.id) AND cl.deleted_at IS NULL) AS "clientCount",
            COALESCE((SELECT SUM(CASE WHEN kind = 'invoice' THEN amount_paisa WHEN kind = 'payment' THEN -amount_paisa ELSE amount_paisa END)
                      FROM reseller_ledger rl WHERE rl.reseller_id = u.id), 0) AS "balancePaisa"
@@ -111,6 +116,8 @@ resellers.post(
     allowedRouterId: z.string().uuid().nullable().optional(),
     allowedPackageIds: z.array(z.string().uuid()).default([]),
     allowedOltIds: z.array(z.string().uuid()).default([]),
+    joinDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    monthlyFeeTaka: z.number().nonnegative().default(0),
   })),
   async (c) => {
     const user = c.get("user");
@@ -154,6 +161,9 @@ resellers.post(
       const effMikrotikAdd = b.hasOwnMikrotik ? true : b.permMikrotikAdd;
       const effOltAdd = b.isMacPartner && !b.hasOwnMikrotik ? false : b.permCanAddOlt;
       const effOltIds = b.isMacPartner && !b.hasOwnMikrotik ? [] : b.allowedOltIds;
+      const joinDate = b.joinDate ?? dhakaToday();
+      const nextInvoiceDate = computeDateToDateRenewal(joinDate, null, 1);
+      const monthlyFeePaisa = takaToPaisa(b.monthlyFeeTaka);
       await tx`
         INSERT INTO reseller_profiles (
           user_id, tenant_id, phone, address, nid_number,
@@ -162,7 +172,8 @@ resellers.post(
           perm_client_transfer, perm_login_as, perm_can_add_olt,
           use_own_gateway, has_own_mikrotik, perm_mikrotik_add,
           is_mac_partner, perm_custom_client_id, client_id_custom_name, client_id_start,
-          allowed_router_id, allowed_package_ids, allowed_olt_ids
+          allowed_router_id, allowed_package_ids, allowed_olt_ids,
+          join_date, next_invoice_date, monthly_fee_paisa
         )
         VALUES (
           ${ins!.id}, ${user.tenantId}, ${b.phone ?? null}, ${b.address ?? null}, ${b.nidNumber ?? null},
@@ -171,8 +182,14 @@ resellers.post(
           ${b.permClientTransfer}, ${b.permLoginAs}, ${effOltAdd},
           ${b.useOwnGateway}, ${b.hasOwnMikrotik}, ${effMikrotikAdd},
           ${b.isMacPartner}, ${b.permCustomClientId}, ${b.clientIdCustomName ?? null}, ${b.clientIdStart ?? null},
-          ${b.allowedRouterId ?? null}, ${b.allowedPackageIds}::uuid[], ${effOltIds}::uuid[]
+          ${b.allowedRouterId ?? null}, ${b.allowedPackageIds}::uuid[], ${effOltIds}::uuid[],
+          ${joinDate}::date, ${nextInvoiceDate}::date, ${monthlyFeePaisa}
         )`;
+      if (monthlyFeePaisa > 0) {
+        await tx`
+          INSERT INTO reseller_ledger (tenant_id, reseller_id, kind, amount_paisa, reason, actor_id)
+          VALUES (${user.tenantId}, ${ins!.id}, 'invoice', ${monthlyFeePaisa}, ${`1-month join cycle: ${joinDate} to ${nextInvoiceDate}`}, ${user.userId})`;
+      }
       await ensureResellerPrefix(tx, user.tenantId, ins!.id, b.clientIdCustomName?.trim() || b.name, Boolean(b.clientIdCustomName));
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
@@ -420,6 +437,126 @@ resellers.post(
     return c.json({ ok: true, transferred: count });
   },
 );
+
+resellers.post(
+  "/:id/pro-rata-invoice",
+  requirePermission("resellers.manage"),
+  zValidator("json", z.object({
+    amountTaka: z.number().positive().max(10_000_000).optional(),
+    joinDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    reason: z.string().trim().max(200).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [rp] = await tx<{
+        join_date: string;
+        next_invoice_date: string | null;
+        monthly_fee_paisa: string;
+      }[]>`
+        SELECT to_char(COALESCE(join_date, CURRENT_DATE), 'YYYY-MM-DD') AS join_date,
+               to_char(next_invoice_date, 'YYYY-MM-DD') AS next_invoice_date,
+               COALESCE(monthly_fee_paisa, 0)::text AS monthly_fee_paisa
+        FROM reseller_profiles WHERE user_id = ${id}`;
+      const start = b.joinDate ?? rp?.next_invoice_date ?? rp?.join_date ?? dhakaToday();
+      const end = computeDateToDateRenewal(start, null, 1);
+      const amtPaisa = b.amountTaka !== undefined ? takaToPaisa(b.amountTaka) : Number(rp?.monthly_fee_paisa ?? 0);
+      if (amtPaisa <= 0) throw new HTTPException(400, { message: "Invoice amount must be greater than 0" });
+      await tx`
+        INSERT INTO reseller_ledger (tenant_id, reseller_id, kind, amount_paisa, reason, actor_id)
+        VALUES (${user.tenantId}, ${id}, 'invoice', ${amtPaisa}, ${b.reason ?? `1-month reseller bill (${start} → ${end})`}, ${user.userId})`;
+      await tx`
+        UPDATE reseller_profiles
+        SET join_date = COALESCE(${b.joinDate ?? null}::date, join_date),
+            next_invoice_date = ${end}::date,
+            monthly_fee_paisa = COALESCE(${b.amountTaka !== undefined ? amtPaisa : null}, monthly_fee_paisa)
+        WHERE user_id = ${id}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "reseller.pro_rata_invoiced",
+        entity: "user",
+        entityId: id,
+        diff: { start, end, amountPaisa: amtPaisa },
+      });
+      return { ok: true, periodStart: start, periodEnd: end, amountPaisa: amtPaisa };
+    });
+    return c.json(out, 201);
+  },
+);
+
+resellers.patch(
+  "/:id/extend-date",
+  requirePermission("resellers.manage"),
+  zValidator("json", z.object({
+    extendToDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    note: z.string().trim().max(200).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can extend reseller billing date" });
+    }
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await tx`
+        INSERT INTO reseller_profiles (user_id, tenant_id, next_invoice_date, extended_until)
+        VALUES (${id}, ${user.tenantId}, ${b.extendToDate}::date, ${b.extendToDate}::date)
+        ON CONFLICT (user_id) DO UPDATE
+          SET next_invoice_date = ${b.extendToDate}::date,
+              extended_until = ${b.extendToDate}::date`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "reseller.date_extended",
+        entity: "user",
+        entityId: id,
+        diff: { extendToDate: b.extendToDate, note: b.note ?? null },
+      });
+    });
+    return c.json({ ok: true, extendedUntil: b.extendToDate });
+  },
+);
+
+resellers.post("/:id/impersonate", requirePermission("resellers.manage"), async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can login as Reseller" });
+  }
+  const targetId = c.req.param("id");
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [target] = await tx<{ id: string; name: string; role: string; perm_login_as: boolean; active: boolean }[]>`
+      SELECT u.id, u.name, u.role, COALESCE(rp.perm_login_as, true) AS perm_login_as, u.active
+      FROM users u LEFT JOIN reseller_profiles rp ON rp.user_id = u.id
+      WHERE u.id = ${targetId} AND u.role IN ('reseller', 'sub_reseller', 'retailer')`;
+    if (!target || !target.active) throw new HTTPException(404, { message: "Reseller not found" });
+    if (!target.perm_login_as) throw new HTTPException(403, { message: "Login-as-Reseller disabled for this reseller" });
+
+    const { token, hash } = newSessionToken();
+    const expires = new Date(Date.now() + 4 * 3_600_000);
+    await tx`
+      INSERT INTO sessions (tenant_id, user_id, token_hash, expires_at, ip_address, user_agent, impersonator_user_id)
+      VALUES (${user.tenantId}, ${target.id}, ${hash}, ${expires}, '127.0.0.1'::inet, 'impersonation', ${user.userId})`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "reseller.impersonated",
+      entity: "user",
+      entityId: target.id,
+      diff: { resellerName: target.name, role: target.role, byMerchant: user.name },
+    });
+    return { token, expires, reseller: { id: target.id, name: target.name, role: target.role } };
+  });
+
+  setCookie(c, SESSION_COOKIE, out.token, {
+    httpOnly: true,
+    secure: false,
+    sameSite: "Lax",
+    path: "/",
+    expires: out.expires,
+  });
+  return c.json({ ok: true, reseller: out.reseller });
+});
 
 resellers.delete("/:id", requirePermission("resellers.manage"), async (c) => {
   const user = c.get("user");

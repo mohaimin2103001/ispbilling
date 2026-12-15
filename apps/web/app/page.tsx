@@ -145,10 +145,13 @@ export default function DashboardPage() {
   };
 
   useEffect(() => {
+    if (!me) return;
     loadDashboard();
     api<{ items: ClientItem[] }>("/v1/merchant/clients").then((r) => setRecentClients(r.items.slice(0, 6))).catch(() => {});
-    api<{ items: TicketItem[] }>("/v1/merchant/tickets?status=open").then((r) => setOpenTickets(r.items.slice(0, 6))).catch(() => {});
-  }, []);
+    if (me.role === "merchant" || me.permissions.includes("tickets.view")) {
+      api<{ items: TicketItem[] }>("/v1/merchant/tickets?status=open").then((r) => setOpenTickets(r.items.slice(0, 6))).catch(() => {});
+    }
+  }, [me]);
 
   useEffect(() => {
     if (fromDate && toDate && fromDate <= toDate) {

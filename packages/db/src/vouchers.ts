@@ -6,12 +6,57 @@ import type { Tx } from "./tenant.js";
 // Ambiguity-free alphabet (excludes O/0 and I/1 -> 32^6 = 1.07B combinations)
 const VOUCHER_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
+const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+const DIGITS = "23456789";
+
 export function generateVoucherCode6(): string {
-  let out = "";
-  for (let i = 0; i < 6; i++) {
-    out += VOUCHER_ALPHABET[randomInt(0, VOUCHER_ALPHABET.length)]!;
+  // Always guarantees both letters + numbers in 6 characters
+  const chars = [
+    LETTERS[randomInt(0, LETTERS.length)]!,
+    DIGITS[randomInt(0, DIGITS.length)]!,
+  ];
+  for (let i = 2; i < 6; i++) {
+    chars.push(VOUCHER_ALPHABET[randomInt(0, VOUCHER_ALPHABET.length)]!);
   }
-  return out;
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = randomInt(0, i + 1);
+    const tmp = chars[i]!;
+    chars[i] = chars[j]!;
+    chars[j] = tmp;
+  }
+  return chars.join("");
+}
+
+export async function listWinBackClients(tx: Tx, tenantId: string) {
+  const today = dhakaToday();
+  return tx<{
+    clientId: string;
+    code: string;
+    name: string;
+    pppoeUsername: string;
+    phone: string;
+    packageName: string;
+    status: string;
+    expiresOn: string | null;
+    lastSeenAt: string | null;
+    daysAgo: number;
+    duePaisa: string;
+  }[]>`
+    SELECT c.id AS "clientId", c.code, c.name, c.pppoe_username::text AS "pppoeUsername",
+           c.phone, p.name AS "packageName", c.status,
+           to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
+           c.last_seen_at::text AS "lastSeenAt",
+           (${today}::date - COALESCE(c.expires_on, (c.last_seen_at AT TIME ZONE 'Asia/Dhaka')::date))::int AS "daysAgo",
+           c.due_paisa::text AS "duePaisa"
+    FROM clients c
+    JOIN packages p ON p.id = c.package_id
+    WHERE c.tenant_id = ${tenantId}
+      AND c.deleted_at IS NULL
+      AND c.client_type <> 'free'
+      AND (c.status = 'expired' OR c.status = 'inactive' OR (c.is_online = false AND COALESCE(c.expires_on, (c.last_seen_at AT TIME ZONE 'Asia/Dhaka')::date) IS NOT NULL))
+      AND COALESCE(c.expires_on, (c.last_seen_at AT TIME ZONE 'Asia/Dhaka')::date) BETWEEN (${today}::date - interval '92 days')::date AND (${today}::date - interval '60 days')::date
+    ORDER BY c.expires_on DESC NULLS LAST, c.last_seen_at DESC NULLS LAST
+    LIMIT 200`;
 }
 
 export function hashVoucherCode(rawCode: string): string {

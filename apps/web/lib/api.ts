@@ -45,5 +45,6 @@ export interface Me {
   role: string;
   lang: "bn" | "en";
   theme: "dark" | "light";
+  impersonatingFrom?: { id: string; name: string } | null;
   permissions: string[];
 }

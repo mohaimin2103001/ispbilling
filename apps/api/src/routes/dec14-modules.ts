@@ -9,7 +9,9 @@ import {
   enqueue,
   evaluateAreaDownIncidents,
   issueOfferVouchers,
+  listWinBackClients,
   processCommandQueueBatch,
+  recoverAreaDownIncident,
   redeemOfferVoucher,
   refundPaymentV2,
   tenantTx,
@@ -138,6 +140,13 @@ dec14Modules.post("/incidents/area-down/:id/acknowledge", requirePermission("mik
     });
   });
   return c.json({ ok: true });
+});
+
+dec14Modules.post("/incidents/area-down/:id/recover", requirePermission("mikrotik.view"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  const out = await tenantTx(c.get("deps").sql, user, (tx) => recoverAreaDownIncident(tx, user.tenantId, user.userId, id));
+  return c.json(out);
 });
 
 dec14Modules.get("/alerts/abnormal-bandwidth", requirePermission("bandwidth.view"), async (c) => {
@@ -338,7 +347,10 @@ dec14Modules.get("/routers/:id/health-history", requirePermission("mikrotik.view
              wan_jitter_ms::float AS "wanJitterMs", wan_ping_target AS "wanPingTarget",
              resource_updated_at AS "resourceUpdatedAt", uptime, board_model AS "boardModel", routeros_version AS "routerosVersion",
              connection_mode AS "connectionMode", tunnel_account AS "tunnelAccount",
-             host(tunnel_ip) AS "tunnelIp", tunnel_status AS "tunnelStatus"
+             host(tunnel_ip) AS "tunnelIp",
+             COALESCE(tunnel_verified, false) AS "tunnelVerified",
+             CASE WHEN COALESCE(tunnel_verified, false) THEN tunnel_status ELSE 'unknown' END AS "tunnelStatus",
+             tunnel_last_seen_at AS "tunnelLastSeenAt"
       FROM routers WHERE id = ${id}`;
     const samples = await tx`
       SELECT cpu_load AS "cpuLoad", memory_used_bytes::text AS "memoryUsedBytes", memory_total_bytes::text AS "memoryTotalBytes",
@@ -705,6 +717,11 @@ dec14Modules.post(
 
 dec14Modules.get("/vouchers/ranking", requirePermission("vouchers.manage"), async (c) => {
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => computeClientRankings(tx, c.get("user").tenantId));
+  return c.json({ items });
+});
+
+dec14Modules.get("/vouchers/win-back", requirePermission("vouchers.manage"), async (c) => {
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => listWinBackClients(tx, c.get("user").tenantId));
   return c.json({ items });
 });
 

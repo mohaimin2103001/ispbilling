@@ -104,6 +104,8 @@ clientsV2.post(
     nidDocBase64: z.string().max(4_000_000).nullable().optional(),
     email: z.string().max(120).nullable().optional(),
     altPhone: z.string().max(20).nullable().optional(),
+    latitude: z.number().min(-90).max(90).nullable().optional(),
+    longitude: z.number().min(-180).max(180).nullable().optional(),
     googleMapsLink: z.string().max(300).nullable().optional(),
     // Step 3 (all optional)
     billDay: z.number().int().min(1).max(31).optional(),
@@ -129,13 +131,13 @@ clientsV2.post(
     const subResellerId = user.role === "sub_reseller" ? user.userId : (b.subResellerId ?? null);
     const billDay = b.billDay ?? Number(b.expireDate.slice(8, 10));
 
-    let lat: number | null = null;
-    let lng: number | null = null;
-    if (b.googleMapsLink) {
+    let lat: number | null = b.latitude ?? null;
+    let lng: number | null = b.longitude ?? null;
+    if ((lat === null || lng === null) && b.googleMapsLink) {
       const m = b.googleMapsLink.match(/(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)/);
       if (m) {
-        lat = Number(m[1]);
-        lng = Number(m[2]);
+        lat = lat ?? Number(m[1]);
+        lng = lng ?? Number(m[2]);
       }
     }
 
@@ -475,17 +477,25 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       macAddress: string | null;
       serialNumber: string | null;
       status: string;
+      disabledOnOlt: boolean;
       rxPowerDbm: number | null;
       txPowerDbm: number | null;
       weakSignal: boolean;
     }[]>`
       SELECT o.id, o.olt_id AS "oltId", olt.name AS "oltName", o.pon_port AS "ponPort", o.onu_index AS "onuIndex",
              o.mac_address AS "macAddress", o.serial_number AS "serialNumber",
-             o.status, o.rx_power_dbm AS "rxPowerDbm", o.tx_power_dbm AS "txPowerDbm",
+             o.status, COALESCE(o.disabled_on_olt, false) AS "disabledOnOlt",
+             o.rx_power_dbm AS "rxPowerDbm", o.tx_power_dbm AS "txPowerDbm",
              o.weak_signal AS "weakSignal"
       FROM olt_onus o
       LEFT JOIN olts olt ON olt.id = o.olt_id
       WHERE o.client_id = ${id} LIMIT 1`;
+
+    const rechargedMonthRows = await tx<{ billing_month: string }[]>`
+      SELECT DISTINCT billing_month
+      FROM payments
+      WHERE client_id = ${id} AND billing_month IS NOT NULL AND COALESCE(is_reversed, false) = false
+      ORDER BY billing_month DESC LIMIT 12`;
 
     const payments = await tx<{
       id: string;
@@ -592,6 +602,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     return {
       cl,
       onu: onu ?? null,
+      rechargedMonths: rechargedMonthRows.map((m) => m.billing_month),
       eligiblePackages,
       opticalHistory,
       payments: payments.map((p) => ({
@@ -689,6 +700,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     opticalHistory: data.opticalHistory,
     eligiblePackages: data.eligiblePackages,
     payments: data.payments,
+    rechargedMonths: data.rechargedMonths,
     tickets: data.tickets,
     activities: data.activities,
     navigation: data.nav,

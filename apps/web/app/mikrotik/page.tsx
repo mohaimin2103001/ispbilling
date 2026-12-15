@@ -199,6 +199,8 @@ export default function MikrotikPage() {
     routerId: string;
     name: string;
     connectionMode: "direct" | "tunnel";
+    tunnelStatus: string;
+    tunnelVerified: boolean;
     wanPingTarget: string;
     cpuLoad: number | null;
     ramUsedPct: number | null;
@@ -915,6 +917,8 @@ export default function MikrotikPage() {
                           router: {
                             name: string;
                             connectionMode?: "direct" | "tunnel";
+                            tunnelStatus?: string;
+                            tunnelVerified?: boolean;
                             wanPingTarget?: string;
                             cpuLoad?: number | null;
                             memoryUsedBytes?: string | null;
@@ -930,6 +934,8 @@ export default function MikrotikPage() {
                           routerId: r.id,
                           name: rt?.name ?? r.name,
                           connectionMode: rt?.connectionMode === "tunnel" ? "tunnel" : "direct",
+                          tunnelStatus: rt?.tunnelVerified ? (rt?.tunnelStatus ?? "unknown") : "unknown",
+                          tunnelVerified: Boolean(rt?.tunnelVerified),
                           wanPingTarget: rt?.wanPingTarget ?? "1.1.1.1",
                           cpuLoad: rt?.cpuLoad ?? null,
                           ramUsedPct: memT > 0 ? Math.round((memU / memT) * 100) : null,
@@ -1729,6 +1735,12 @@ export default function MikrotikPage() {
               <div className="stat"><div className="label">RAM</div><div className="num">{healthModal.ramUsedPct != null ? `${formatNum(healthModal.ramUsedPct, lang)}%` : "—"}</div></div>
               <div className="stat"><div className="label">{t(lang, "wanPingLabel")}</div><div className="num">{healthModal.wanLatencyMs != null ? `${formatNum(healthModal.wanLatencyMs, lang)}ms (${formatNum(healthModal.wanLossPercent ?? 0, lang)}%)` : "—"}</div></div>
             </div>
+            <div className="banner" style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span>{t(lang, "tunnelStatusLabel")}:</span>
+              <span className={`pill ${healthModal.tunnelVerified && healthModal.tunnelStatus === "connected" ? "green" : "amber"}`}>
+                {formatStatusLabel(healthModal.tunnelVerified ? healthModal.tunnelStatus : "unknown", lang)}
+              </span>
+            </div>
             <form
               className="form"
               onSubmit={async (e) => {
@@ -1748,7 +1760,7 @@ export default function MikrotikPage() {
                   <option value="tunnel">{t(lang, "tunnelModeLabel")}</option>
                 </select>
               </label>
-              <label>WAN Ping Target
+              <label>{t(lang, "wanPingTargetLabel")}
                 <input value={healthModal.wanPingTarget} onChange={(e) => setHealthModal({ ...healthModal, wanPingTarget: e.target.value })} placeholder="1.1.1.1" />
               </label>
               {healthModal.script && (

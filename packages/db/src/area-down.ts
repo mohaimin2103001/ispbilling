@@ -19,7 +19,7 @@ export interface AreaDownThresholdConfig {
   abnormal_bw_mult: number;
 }
 
-const DEFAULT_THRESHOLDS: AreaDownThresholdConfig = {
+export const DEFAULT_THRESHOLDS: AreaDownThresholdConfig = {
   pon_min_down: 3,
   pon_pct: 50,
   box_min_down: 5,
@@ -99,22 +99,33 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
   const [mp] = await tx<{
     default_lang: string | null;
     alert_thresholds: Partial<AreaDownThresholdConfig> | null;
+    telegram_bot_token_enc: Buffer | null;
+    telegram_recipients: { chatId?: string }[] | null;
     telegram_notify_incident: boolean;
     telegram_notify_update: boolean;
     telegram_notify_recovery: boolean;
   }[]>`
     SELECT default_lang, alert_thresholds,
+           telegram_bot_token_enc, telegram_recipients,
            COALESCE(telegram_notify_incident, true) AS telegram_notify_incident,
            COALESCE(telegram_notify_update, true) AS telegram_notify_update,
            COALESCE(telegram_notify_recovery, true) AS telegram_notify_recovery
     FROM merchant_profiles WHERE tenant_id = ${tenantId} LIMIT 1`;
   const lang: "bn" | "en" = mp?.default_lang === "bn" ? "bn" : "en";
   const cfg: AreaDownThresholdConfig = { ...DEFAULT_THRESHOLDS, ...(mp?.alert_thresholds ?? {}) };
+  const telegramConfigured = Boolean(
+    mp?.telegram_bot_token_enc &&
+    Array.isArray(mp.telegram_recipients) &&
+    mp.telegram_recipients.some((x) => Boolean(x?.chatId)),
+  );
 
   const rows = await tx<{
     client_id: string;
     is_online: boolean;
+    router_id: string | null;
     router_reachable: boolean | null;
+    router_last_sync_at: string | null;
+    router_status: string | null;
     olt_status: string | null;
     onu_status: string | null;
     pon_port: string | null;
@@ -130,7 +141,8 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
     owner_id: string | null;
   }[]>`
     SELECT c.id AS client_id, c.is_online,
-           r.poll_reachable AS router_reachable,
+           c.router_id, r.poll_reachable AS router_reachable,
+           r.last_sync_at::text AS router_last_sync_at, r.status AS router_status,
            olt.status AS olt_status, onu.status AS onu_status, onu.pon_port, onu.olt_id,
            c.splitter_box_id AS box_id, sb.name AS box_name,
            c.area_id, a.name AS area_name,
@@ -202,11 +214,18 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
     if (r.owner_id) b.ownerCounts.set(r.owner_id, (b.ownerCounts.get(r.owner_id) ?? 0) + 1);
   };
 
+  let unknownSkippedCount = 0;
   for (const r of rows) {
-    // Unknown rule: unreachable router or unreachable OLT is NEVER counted as down
-    const routerUnknown = r.router_reachable === false;
+    // Unknown rule: unreachable/never-synced router, non-online OLT, or unknown ONU is NEVER counted as down
+    const routerUnknown =
+      Boolean(r.router_id) &&
+      (r.router_reachable === false || !r.router_last_sync_at || r.router_status === "unknown");
     const oltUnknown = r.olt_status !== null && r.olt_status !== "online";
-    if (routerUnknown || oltUnknown) continue;
+    const onuUnknown = r.onu_status === "unknown";
+    if (routerUnknown || oltUnknown || onuUnknown) {
+      unknownSkippedCount++;
+      continue;
+    }
 
     const isDown = !r.is_online || (r.onu_status !== null && r.onu_status !== "online");
     addToBucket("pon", r.olt_id && r.pon_port ? `${r.olt_id}:${r.pon_port}` : null, r.pon_port, r, isDown);
@@ -308,7 +327,7 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
       reasonText: `${b.scopeName}: ${b.down}/${b.total} down (${cause})`,
       details: { incidentId: created!.id, scopeType: b.scopeType, downCount: b.down, totalCount: b.total, boxBreakdown: boxList },
     });
-    if (mp?.telegram_notify_incident !== false) {
+    if (mp?.telegram_notify_incident !== false && telegramConfigured) {
       const text = formatIncidentTelegram({
         lang, kind: "open", scopeName: b.scopeName, downCount: b.down, totalCount: b.total, probableCause: cause, cutLocation: topBox,
       });
@@ -359,7 +378,7 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
         SET state = 'recovered', down_count = ${remDown}, recovered_at = ${now}, updated_at = ${now}
         WHERE id = ${inc.id}`;
       await resolveNetworkAlertByDedup(tx, tenantId, `area_down:${inc.scope_type}:${inc.scope_id}`);
-      if (mp?.telegram_notify_recovery !== false) {
+      if (mp?.telegram_notify_recovery !== false && telegramConfigured) {
         const text = formatIncidentTelegram({
           lang, kind: "recovery", scopeName: inc.scope_name, downCount: remDown, totalCount: tot, probableCause: "unknown", recoveredDurationMin: durMin,
         });
@@ -375,7 +394,41 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
     }
   }
 
-  return { checkedBuckets: buckets.size, triggeredCount: triggered.length };
+  return {
+    checkedBuckets: buckets.size,
+    triggeredCount: triggered.length,
+    unknownSkippedCount,
+    telegramConfigured,
+  };
+}
+
+export async function recoverAreaDownIncident(tx: Tx, tenantId: string, actorId: string | null, incidentId: string) {
+  const [inc] = await tx<{
+    id: string; scope_type: string; scope_id: string; scope_name: string;
+    total_count: number; owner_user_id: string | null; created_at: string; state: string;
+  }[]>`
+    SELECT id, scope_type, scope_id, scope_name, total_count, owner_user_id, created_at::text, state
+    FROM area_down_incidents WHERE id = ${incidentId} AND tenant_id = ${tenantId} FOR UPDATE`;
+  if (!inc) throw new Error("incident not found");
+  const durMin = Math.max(1, Math.round((Date.now() - new Date(inc.created_at).getTime()) / 60_000));
+  await tx`
+    UPDATE area_down_incidents
+    SET state = 'recovered', down_count = 0, recovered_at = now(), updated_at = now()
+    WHERE id = ${incidentId}`;
+  await resolveNetworkAlertByDedup(tx, tenantId, `area_down:${inc.scope_type}:${inc.scope_id}`);
+  const [mp] = await tx<{ default_lang: string | null; telegram_bot_token_enc: Buffer | null; telegram_recipients: { chatId?: string }[] | null; telegram_notify_recovery: boolean }[]>`
+    SELECT default_lang, telegram_bot_token_enc, telegram_recipients, COALESCE(telegram_notify_recovery, true) AS telegram_notify_recovery
+    FROM merchant_profiles WHERE tenant_id = ${tenantId} LIMIT 1`;
+  const telegramConfigured = Boolean(mp?.telegram_bot_token_enc && Array.isArray(mp.telegram_recipients) && mp.telegram_recipients.some((x) => Boolean(x?.chatId)));
+  if (mp?.telegram_notify_recovery !== false && telegramConfigured) {
+    const lang: "bn" | "en" = mp?.default_lang === "bn" ? "bn" : "en";
+    const text = formatIncidentTelegram({
+      lang, kind: "recovery", scopeName: inc.scope_name, downCount: 0, totalCount: inc.total_count, probableCause: "unknown", recoveredDurationMin: durMin,
+    });
+    await enqueue(tx, tenantId, "notify.telegram", { text, ownerUserId: inc.owner_user_id, incidentId });
+  }
+  await appendActivity(tx, tenantId, { actorId, action: "area_down.recovered", entity: "area_down_incident", entityId: incidentId, diff: { durationMin: durMin } });
+  return { ok: true, state: "recovered", telegramConfigured };
 }
 
 /**

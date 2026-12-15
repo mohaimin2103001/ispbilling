@@ -124,6 +124,21 @@ auth.get("/me", requireAuth, async (c) => {
     JOIN tenants t ON t.id = u.tenant_id
     LEFT JOIN merchant_profiles mp ON mp.tenant_id = u.tenant_id
     WHERE u.id = ${u.userId}`);
+
+  const rawToken = c.req.header("authorization")?.startsWith("Bearer ")
+    ? c.req.header("authorization")!.slice(7)
+    : getCookie(c, SESSION_COOKIE);
+  let impersonatingFrom: { id: string; name: string } | null = null;
+  if (rawToken) {
+    const [imp] = await tenantTx(c.get("deps").sql, u, (tx) => tx<{ id: string; name: string }[]>`
+      SELECT m.id, m.name
+      FROM sessions s
+      JOIN users m ON m.id = s.impersonator_user_id
+      WHERE s.token_hash = ${sha256Hex(rawToken)} AND s.impersonator_user_id IS NOT NULL
+      LIMIT 1`);
+    if (imp) impersonatingFrom = imp;
+  }
+
   return c.json({
     id: u.userId,
     tenantId: u.tenantId,
@@ -142,8 +157,54 @@ auth.get("/me", requireAuth, async (c) => {
     partialDueCapPaisa: Number(prefs?.partial_due_cap_paisa ?? 20000),
     clientLimit: Number(prefs?.client_limit ?? 500),
     maxBranches: prefs?.max_branches ?? null,
+    impersonatingFrom,
     permissions: [...u.permissions],
   });
+});
+
+auth.post("/stop-impersonate", requireAuth, async (c) => {
+  const { sql } = c.get("deps");
+  const u = c.get("user");
+  const rawToken = c.req.header("authorization")?.startsWith("Bearer ")
+    ? c.req.header("authorization")!.slice(7)
+    : getCookie(c, SESSION_COOKIE);
+  if (!rawToken) throw new HTTPException(401, { message: "no active session" });
+  const curHash = sha256Hex(rawToken);
+  const restored = await tenantTx(sql, u, async (tx) => {
+    const [sess] = await tx<{ impersonator_user_id: string | null }[]>`
+      SELECT impersonator_user_id FROM sessions WHERE token_hash = ${curHash} FOR UPDATE`;
+    if (!sess?.impersonator_user_id) {
+      throw new HTTPException(400, { message: "not currently impersonating a reseller" });
+    }
+    const merchantId = sess.impersonator_user_id;
+    const [m] = await tx<{ id: string; name: string; active: boolean }[]>`
+      SELECT id, name, active FROM users WHERE id = ${merchantId}`;
+    if (!m || !m.active) throw new HTTPException(404, { message: "original merchant user not found" });
+
+    await tx`DELETE FROM sessions WHERE token_hash = ${curHash}`;
+    const { token, hash } = newSessionToken();
+    const expires = new Date(Date.now() + SESSION_DAYS * 86_400_000);
+    await tx`
+      INSERT INTO sessions (tenant_id, user_id, token_hash, expires_at, ip_address, user_agent)
+      VALUES (${u.tenantId}, ${m.id}, ${hash}, ${expires}, '127.0.0.1'::inet, 'impersonation_restored')`;
+    await appendActivity(tx, u.tenantId, {
+      actorId: m.id,
+      action: "reseller.impersonate_ended",
+      entity: "user",
+      entityId: u.userId,
+      diff: { resellerName: u.name },
+    });
+    return { token, expires, merchant: m };
+  });
+
+  setCookie(c, SESSION_COOKIE, restored.token, {
+    httpOnly: true,
+    secure: c.get("deps").secureCookies ?? false,
+    sameSite: "Lax",
+    path: "/",
+    expires: restored.expires,
+  });
+  return c.json({ ok: true, user: restored.merchant });
 });
 
 auth.patch(
@@ -274,10 +335,8 @@ auth.get("/login-history", requireAuth, async (c) => {
   const { sql } = c.get("deps");
   const [usr] = await tenantTx(sql, u, (tx) => tx<{ email: string }[]>`SELECT email FROM users WHERE id = ${u.userId}`);
   const items = usr
-    ? await sql`
-        SELECT id, ip::text AS ip, ok, at
-        FROM login_attempts WHERE email = ${usr.email}
-        ORDER BY at DESC LIMIT 30`
+    ? await sql<{ id: number; ip: string; ok: boolean; at: string }[]>`
+        SELECT id, ip, ok, at FROM auth_login_history(${usr.email})`
     : [];
   return c.json({ items });
 });

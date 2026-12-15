@@ -245,8 +245,9 @@ tickets.patch(
     const id = c.req.param("id");
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [tk] = await tx<{ id: string; client_id: string | null; is_new_connection: boolean }[]>`
-        SELECT t.id, t.client_id, COALESCE(tp.is_new_connection, false) OR t.ticket_source = 'new_connection' AS is_new_connection
+      const [tk] = await tx<{ id: string; client_id: string | null; is_new_connection: boolean; fiber_meters: string | null }[]>`
+        SELECT t.id, t.client_id, COALESCE(tp.is_new_connection, false) OR t.ticket_source = 'new_connection' AS is_new_connection,
+               t.fiber_meters::text
         FROM tickets t JOIN ticket_topics tp ON tp.id = t.topic_id
         WHERE t.id = ${id} AND t.deleted_at IS NULL FOR UPDATE`;
       if (!tk) throw new HTTPException(404, { message: "ticket not found" });
@@ -261,7 +262,7 @@ tickets.patch(
             backup_assignee_id = CASE WHEN ${b.backupAssigneeId !== undefined} THEN ${b.backupAssigneeId ?? null}::uuid ELSE backup_assignee_id END,
             companion_assignee_ids = COALESCE(${b.companionAssigneeIds ?? null}::uuid[], companion_assignee_ids),
             checklist_progress = COALESCE(${b.checklistProgress ? tx.json(b.checklistProgress) : null}::jsonb, checklist_progress),
-            fiber_meters = CASE WHEN ${tk.is_new_connection && b.fiberMeters !== undefined} THEN ${b.fiberMeters ?? null} ELSE fiber_meters END,
+            fiber_meters = CASE WHEN ${b.fiberMeters !== undefined} THEN ${b.fiberMeters ?? null} ELSE fiber_meters END,
             install_map_link = CASE WHEN ${tk.is_new_connection && b.installMapLink !== undefined} THEN ${b.installMapLink ?? null} ELSE install_map_link END,
             onu_mac = CASE WHEN ${!tk.is_new_connection && b.onuMac !== undefined} THEN ${b.onuMac ?? null} ELSE onu_mac END,
             home_router_vendor = CASE WHEN ${!tk.is_new_connection && b.homeRouterVendor !== undefined} THEN ${b.homeRouterVendor ?? null} ELSE home_router_vendor END,
@@ -269,20 +270,19 @@ tickets.patch(
             updated_by_name = ${updName}
         WHERE id = ${id}`;
 
-      if (tk.client_id) {
-        if (tk.is_new_connection && b.fiberMeters != null) {
-          const [cl] = await tx<{ fiber_meters_used: number | null }[]>`
-            SELECT fiber_meters_used FROM clients WHERE id = ${tk.client_id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
-          const prevM = Number(cl?.fiber_meters_used ?? 0);
-          if (b.fiberMeters !== prevM) {
-            await tx`UPDATE clients SET fiber_meters_used = ${Math.round(b.fiberMeters)}, version = version + 1 WHERE id = ${tk.client_id}`;
-            await syncClientFiberInventory(tx, user.tenantId, user.userId, tk.client_id, prevM, b.fiberMeters);
-          }
+      if (b.fiberMeters != null && tk.client_id) {
+        const [cl] = await tx<{ fiber_meters_used: number | null }[]>`
+          SELECT fiber_meters_used FROM clients WHERE id = ${tk.client_id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+        const prevM = Number(cl?.fiber_meters_used ?? 0);
+        if (b.fiberMeters !== prevM) {
+          await tx`UPDATE clients SET fiber_meters_used = ${Math.round(b.fiberMeters)}, version = version + 1 WHERE id = ${tk.client_id}`;
+          await syncClientFiberInventory(tx, user.tenantId, user.userId, tk.client_id, prevM, b.fiberMeters);
         }
-        if (tk.is_new_connection && b.installMapLink) {
+      }
+        if (tk.is_new_connection && b.installMapLink && tk.client_id) {
           await tx`UPDATE clients SET google_maps_link = ${b.installMapLink}, version = version + 1 WHERE id = ${tk.client_id}`;
         }
-        if (!tk.is_new_connection && (b.onuMac || b.homeRouterVendor)) {
+        if (!tk.is_new_connection && tk.client_id && (b.onuMac || b.homeRouterVendor)) {
           await tx`
             UPDATE clients
             SET onu_mac = COALESCE(${b.onuMac ?? null}, onu_mac),
@@ -290,7 +290,6 @@ tickets.patch(
                 version = version + 1
             WHERE id = ${tk.client_id}`;
         }
-      }
       await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "ticket.edited", entity: "ticket", entityId: id });
     });
     return c.json({ ok: true });

@@ -5,13 +5,14 @@ import {
   changeClientBillingCycle,
   collectPayment,
   collectPaymentV2,
+  depositClientAdvance,
   enqueue,
   getNetworkAlertsSummary,
   pushClientSecretLive,
   rechargeClientV2,
   tenantTx,
 } from "@isp/db";
-import { addDays, dhakaToday, takaToPaisa } from "@isp/domain";
+import { addDays, calculateAdvanceCoverage, dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -813,5 +814,52 @@ billing.post(
     } catch (e) {
       throw new HTTPException(400, { message: e instanceof Error ? e.message : "Advance apply failed" });
     }
+  },
+);
+
+billing.post(
+  "/advance-deposit",
+  requirePermission("billing.collect"),
+  zValidator("json", z.object({
+    clientId: z.string().uuid(),
+    amountTaka: z.number().positive().max(10_000_000),
+    method: z.enum(["cash", "bkash", "nagad", "bank", "gateway"]).default("cash"),
+    trxId: z.string().trim().max(64).nullable().optional(),
+    autoRechargeWhenFull: z.boolean().default(true),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const b = c.req.valid("json");
+    try {
+      const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        const out = await depositClientAdvance(tx, {
+          tenantId: user.tenantId,
+          actorId: user.userId,
+          clientId: b.clientId,
+          amountPaisa: takaToPaisa(b.amountTaka),
+          method: b.method,
+          trxId: b.trxId ?? null,
+          autoRechargeWhenFull: b.autoRechargeWhenFull,
+          today: dhakaToday(),
+        });
+        if (out.reactivated) {
+          try { await pushClientSecretLive(tx, user.tenantId, b.clientId, c.get("deps").kek); } catch { /* outbox */ }
+        }
+        return out;
+      });
+      return c.json(res, 201);
+    } catch (e) {
+      throw new HTTPException(400, { message: e instanceof Error ? e.message : "Advance deposit failed" });
+    }
+  },
+);
+
+billing.get(
+  "/advance-preview",
+  requirePermission("billing.view"),
+  async (c) => {
+    const amountTaka = Math.max(0, Number(c.req.query("amountTaka") ?? 0));
+    const billTaka = Math.max(0, Number(c.req.query("billTaka") ?? 0));
+    return c.json(calculateAdvanceCoverage(takaToPaisa(amountTaka), takaToPaisa(billTaka)));
   },
 );

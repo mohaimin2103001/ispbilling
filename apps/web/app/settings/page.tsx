@@ -63,6 +63,7 @@ function SettingsInner() {
 
   // Telegram Bot Alert Settings
   const [tgHasToken, setTgHasToken] = useState(false);
+  const [tgConfigured, setTgConfigured] = useState(false);
   const [tgMaskedToken, setTgMaskedToken] = useState<string | null>(null);
   const [tgBotToken, setTgBotToken] = useState("");
   const [tgRecipientsText, setTgRecipientsText] = useState("");
@@ -70,6 +71,14 @@ function SettingsInner() {
   const [tgNotifyUpdate, setTgNotifyUpdate] = useState(true);
   const [tgNotifyRecovery, setTgNotifyRecovery] = useState(true);
   const [tgNotifyAbnormalBw, setTgNotifyAbnormalBw] = useState(true);
+  const [tgThresholds, setTgThresholds] = useState<Record<string, number>>({
+    pon_min_down: 3, pon_pct: 50,
+    box_min_down: 5, box_pct: 50,
+    area_min_down: 10, area_pct: 30,
+    zone_min_down: 10, zone_pct: 30,
+    pop_min_down: 20, pop_pct: 30,
+    abnormal_bw_mult: 3,
+  });
 
   // White-Label Branding Settings
   const [wlActive, setWlActive] = useState(false);
@@ -116,6 +125,7 @@ function SettingsInner() {
         .catch(() => {});
       api<{ items: typeof extras }>("/v1/merchant/settings/extra-services").then((r) => setExtras(r.items)).catch(() => {});
       api<{
+        configured?: boolean;
         hasBotToken: boolean;
         maskedBotToken: string | null;
         recipients: { chatId: string; label?: string }[];
@@ -123,7 +133,9 @@ function SettingsInner() {
         notifyUpdate: boolean;
         notifyRecovery: boolean;
         notifyAbnormalBw: boolean;
+        thresholds?: Record<string, number>;
       }>("/v1/merchant/settings/telegram").then((tg) => {
+        setTgConfigured(Boolean(tg.configured));
         setTgHasToken(tg.hasBotToken);
         setTgMaskedToken(tg.maskedBotToken);
         setTgRecipientsText((tg.recipients ?? []).map((x) => x.chatId).join("\n"));
@@ -131,6 +143,7 @@ function SettingsInner() {
         setTgNotifyUpdate(tg.notifyUpdate);
         setTgNotifyRecovery(tg.notifyRecovery);
         setTgNotifyAbnormalBw(tg.notifyAbnormalBw);
+        if (tg.thresholds) setTgThresholds((prev) => ({ ...prev, ...tg.thresholds }));
       }).catch(() => {});
       api<{ active?: boolean; brandColor: string; customDomain: string | null; subdomainSlug: string | null }>("/v1/merchant/settings/white-label")
         .then((wl) => {
@@ -590,6 +603,7 @@ function SettingsInner() {
                       notifyUpdate: tgNotifyUpdate,
                       notifyRecovery: tgNotifyRecovery,
                       notifyAbnormalBw: tgNotifyAbnormalBw,
+                      thresholds: tgThresholds,
                     },
                   });
                   setTgBotToken("");
@@ -598,9 +612,14 @@ function SettingsInner() {
                 } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
               }}
             >
-              <h3>{t(lang, "telegramSettingsTitle")}</h3>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h3 style={{ margin: 0 }}>{t(lang, "telegramSettingsTitle")}</h3>
+                <span className={`pill ${tgConfigured ? "green" : "amber"}`}>
+                  {tgConfigured ? t(lang, "telegramConfiguredBadge") : t(lang, "telegramNotConfiguredBadge")}
+                </span>
+              </div>
               {tgHasToken && (
-                <div style={{ fontSize: 12.5, color: "var(--muted)" }}>Saved Token: <code>{tgMaskedToken ?? "••••••"}</code></div>
+                <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{t(lang, "savedTokenLabel")}: <code>{tgMaskedToken ?? "••••••"}</code></div>
               )}
               <label>{t(lang, "botTokenLabel")}
                 <input type="password" value={tgBotToken} onChange={(e) => setTgBotToken(e.target.value)} placeholder={tgHasToken ? "••••••" : "123456:ABC-DEF..."} />
@@ -608,10 +627,61 @@ function SettingsInner() {
               <label>{t(lang, "recipientsLabel")}
                 <textarea rows={3} value={tgRecipientsText} onChange={(e) => setTgRecipientsText(e.target.value)} placeholder="-1001234567890" />
               </label>
-              <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyIncident} onChange={(e) => setTgNotifyIncident(e.target.checked)} /> Incident Alerts</label>
-              <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyUpdate} onChange={(e) => setTgNotifyUpdate(e.target.checked)} /> Status Updates</label>
-              <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyRecovery} onChange={(e) => setTgNotifyRecovery(e.target.checked)} /> Recovery Alerts</label>
-              <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyAbnormalBw} onChange={(e) => setTgNotifyAbnormalBw(e.target.checked)} /> {t(lang, "abnormalBwTitle")}</label>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>
+                <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyIncident} onChange={(e) => setTgNotifyIncident(e.target.checked)} /> {t(lang, "tgIncidentAlertsCheck")}</label>
+                <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyUpdate} onChange={(e) => setTgNotifyUpdate(e.target.checked)} /> {t(lang, "tgStatusUpdatesCheck")}</label>
+                <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyRecovery} onChange={(e) => setTgNotifyRecovery(e.target.checked)} /> {t(lang, "tgRecoveryAlertsCheck")}</label>
+                <label style={{ display: "flex", gap: 8, alignItems: "center" }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={tgNotifyAbnormalBw} onChange={(e) => setTgNotifyAbnormalBw(e.target.checked)} /> {t(lang, "abnormalBwTitle")}</label>
+              </div>
+
+              <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 12, marginTop: 6 }}>
+                <strong style={{ fontSize: 13.5 }}>{t(lang, "areaDownThresholdsTitle")}</strong>
+                <div className="wiz-grid" style={{ marginTop: 8 }}>
+                  {(["pon", "box", "area", "zone", "pop"] as const).map((sc) => (
+                    <div key={sc} style={{ display: "flex", gap: 8, alignItems: "center", border: "1px solid var(--line)", borderRadius: 8, padding: 8 }}>
+                      <strong style={{ minWidth: 48, textTransform: "uppercase", fontSize: 12 }}>{sc}</strong>
+                      <label style={{ fontSize: 11.5, flex: 1 }}>
+                        {t(lang, "minDownLabel")}
+                        <input
+                          type="number"
+                          min={1}
+                          value={tgThresholds[`${sc}_min_down`] ?? 3}
+                          onChange={(e) => setTgThresholds((prev) => ({ ...prev, [`${sc}_min_down`]: Math.max(1, Number(e.target.value) || 1) }))}
+                        />
+                      </label>
+                      <label style={{ fontSize: 11.5, flex: 1 }}>
+                        {t(lang, "pctDownLabel")}
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={tgThresholds[`${sc}_pct`] ?? 30}
+                          onChange={(e) => setTgThresholds((prev) => ({ ...prev, [`${sc}_pct`]: Math.min(100, Math.max(1, Number(e.target.value) || 1)) }))}
+                        />
+                      </label>
+                    </div>
+                  ))}
+                  <label style={{ fontSize: 12 }}>
+                    {t(lang, "abnormalBwMultLabel")}
+                    <input
+                      type="number"
+                      min={1}
+                      max={50}
+                      step="0.5"
+                      value={tgThresholds.abnormal_bw_mult ?? 3}
+                      onChange={(e) => setTgThresholds((prev) => ({ ...prev, abnormal_bw_mult: Math.max(1, Number(e.target.value) || 3) }))}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="banner" style={{ marginTop: 8, display: "grid", gap: 4, fontSize: 12.5 }}>
+                <strong>{t(lang, "botFatherGuideTitle")}</strong>
+                <div>{t(lang, "botFatherStep1")}</div>
+                <div>{t(lang, "botFatherStep2")}</div>
+                <div>{t(lang, "botFatherStep3")}</div>
+                <div>{t(lang, "botFatherStep4")}</div>
+              </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
                 <button
@@ -655,7 +725,19 @@ function SettingsInner() {
                 } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
               }}
             >
-              <h3>{t(lang, "whiteLabelTitle")} {wlActive ? <span className="pill green">{t(lang, "activeBadge")}</span> : <span className="pill gray">Extra Service</span>}</h3>
+              <h3>{t(lang, "whiteLabelTitle")} {wlActive ? <span className="pill green">{t(lang, "activeBadge")}</span> : <span className="pill gray">{t(lang, "extraServiceBadge")}</span>}</h3>
+              {wlSubdomainSlug && (
+                <div>
+                  <a
+                    className="sc-btn"
+                    href={`/portal-expire/?slug=${encodeURIComponent(wlSubdomainSlug)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {t(lang, "openHostedExpirePreviewBtn")}
+                  </a>
+                </div>
+              )}
               <label>{t(lang, "brandColorLabel")}
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <input type="color" value={wlBrandColor} onChange={(e) => setWlBrandColor(e.target.value)} style={{ width: 54, padding: 2 }} />

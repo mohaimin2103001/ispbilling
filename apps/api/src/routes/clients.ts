@@ -35,6 +35,7 @@ const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "
   c.bill_day AS "billDay", c.status, c.is_online AS "isOnline",
   c.last_seen_at AS "lastSeenAt", c.last_logout_at AS "lastLogoutAt", c.created_at AS "createdAt",
   c.due_paisa AS "duePaisa", c.advance_paisa AS "advancePaisa",
+  EXISTS (SELECT 1 FROM olt_onus o WHERE o.client_id = c.id AND o.disabled_on_olt = true) AS "disabledOnOlt",
   to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
   (c.expires_on - (now() AT TIME ZONE 'Asia/Dhaka')::date)::int AS "dayLeft",
   c.version`;

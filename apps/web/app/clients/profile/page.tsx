@@ -1,12 +1,15 @@
 "use client";
+import { calculateAdvanceCoverage } from "@isp/domain";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../../components/ClientStatusDot";
 import { DateInput } from "../../../components/DateInput";
+import { LiveBandwidthChart } from "../../../components/LiveBandwidthChart";
+import { RechargeModal } from "../../../components/RechargeModal";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
-import { formatDateTime, formatDisplayDate, formatLastOnline, formatMoney, formatNum, formatStatusLabel, isValidTimestamp } from "../../../lib/format";
+import { formatBytes, formatDateTime, formatDisplayDate, formatLastOnline, formatMoney, formatNum, formatStatusLabel, isValidTimestamp } from "../../../lib/format";
 import { t, type Lang } from "../../../lib/i18n";
 
 interface ClientTicketItem {
@@ -97,7 +100,9 @@ interface ProfileResponse {
   money: { billPaisa: number; duePaisa: number; advancePaisa: number };
   googleMapsUrl: string | null;
   sessionState: { state: string; lastLogoutAt?: string | null; terminateCause?: string | null; probableReasonKey?: string };
+  onu?: { disabledOnOlt?: boolean; oltName?: string | null; ponPort?: string | null } | null;
   payments: PaymentItem[];
+  rechargedMonths?: string[];
   tickets?: ClientTicketItem[];
   navigation: { prevId: string | null; nextId: string | null };
 }
@@ -181,6 +186,8 @@ export default function ClientProfilePage() {
   const [amt, setAmt] = useState("");
   const [method, setMethod] = useState<"cash" | "bkash" | "nagad">("cash");
   const [promiseDate, setPromiseDate] = useState("");
+  const [advMode, setAdvMode] = useState<"deposit" | "apply">("deposit");
+  const [advAutoRecharge, setAdvAutoRecharge] = useState(true);
   const [advTarget, setAdvTarget] = useState<"bill" | "due">("bill");
   const [discType, setDiscType] = useState<"this_month" | "permanent">("this_month");
 
@@ -369,6 +376,7 @@ export default function ClientProfilePage() {
                 <strong style={{ fontSize: 17 }}>{data.client.name}</strong>
                 <span className="pill gray" style={{ fontFamily: "monospace" }}>{data.client.code}</span>
                 <span className="pill green">{formatStatusLabel(data.client.status, lang)}</span>
+                {data.onu?.disabledOnOlt && <span className="pill red">{t(lang, "disabledOnOltBadge")}</span>}
                 <span className="pill blue">{t(lang, "ownerLabel")}: {data.client.ownerName ?? "Merchant"}</span>
               </div>
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginTop: 6, fontSize: 13 }}>
@@ -454,7 +462,13 @@ export default function ClientProfilePage() {
               setAmt(String(pay)); setErr(null); setActiveModal("recharge");
             }}>{t(lang, "rechargeBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.duePaisa / 100)); setPromiseDate(""); setErr(null); setActiveModal("due"); }}>{t(lang, "duePromiseTitle")}</button>
-            <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.advancePaisa / 100)); setErr(null); setActiveModal("advance"); }}>{t(lang, "advanceApplyTitle")}</button>
+            <button type="button" className="sc-btn" onClick={() => {
+              setAdvMode(data.money.advancePaisa > 0 ? "apply" : "deposit");
+              setAmt(data.money.advancePaisa > 0 ? String(data.money.advancePaisa / 100) : "500");
+              setAdvAutoRecharge(true);
+              setErr(null);
+              setActiveModal("advance");
+            }}>{t(lang, "advanceBucketLabel")}</button>
             <button type="button" className="sc-btn" onClick={() => { setAmt(""); setErr(null); setActiveModal("discount"); }}>{t(lang, "discountTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOnBtn"), { enabled: true })}>{t(lang, "lineOnBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOffBtn"), { enabled: false })}>{t(lang, "lineOffBtn")}</button>
@@ -717,9 +731,10 @@ export default function ClientProfilePage() {
           </div>
 
           <div className="grid-2" style={{ marginTop: 16 }}>
-            {/* Bandwidth Usage */}
+            {/* Bandwidth Usage (Real-Time SSE + Monthly Totals using unified 1024^3 GB conversion) */}
             <div className="card">
               <h3>{t(lang, "bandwidthUsageTitle")}</h3>
+              {clientId && <div style={{ marginTop: 8 }}><LiveBandwidthChart clientId={clientId} lang={lang} /></div>}
               {totalUsage === 0 && (data.usage.lifetimeSessions ?? 0) === 0 && data.usage.liveRxBps == null && data.usage.liveTxBps == null ? (
                 <p style={{ color: "var(--muted)", marginTop: 10 }}>{t(lang, "noLiveDataMsg")}</p>
               ) : (
@@ -732,9 +747,9 @@ export default function ClientProfilePage() {
                         Upload {data.usage.liveTxBps != null ? `${formatNum(Math.round(data.usage.liveTxBps / 1000), lang)} Kbps` : "—"}
                       </div>
                     )}
-                    <div><strong>{t(lang, "thisMonthLabel")}:</strong> Upload {fmtBytes(data.usage.thisMonthUploadBytes)} · Download {fmtBytes(data.usage.thisMonthDownloadBytes)}</div>
-                    <div><strong>{t(lang, "lastMonthLabel")}:</strong> Upload {fmtBytes(data.usage.lastMonthUploadBytes)} · Download {fmtBytes(data.usage.lastMonthDownloadBytes)}</div>
-                    <div><strong>{t(lang, "lifetimeLabel")}:</strong> Upload {fmtBytes(data.usage.lifetimeUploadBytes)} · Download {fmtBytes(data.usage.lifetimeDownloadBytes)}</div>
+                    <div><strong>{t(lang, "thisMonthLabel")}:</strong> Upload {formatBytes(data.usage.thisMonthUploadBytes, lang)} · Download {formatBytes(data.usage.thisMonthDownloadBytes, lang)}</div>
+                    <div><strong>{t(lang, "lastMonthLabel")}:</strong> Upload {formatBytes(data.usage.lastMonthUploadBytes, lang)} · Download {formatBytes(data.usage.lastMonthDownloadBytes, lang)}</div>
+                    <div><strong>{t(lang, "lifetimeLabel")}:</strong> Upload {formatBytes(data.usage.lifetimeUploadBytes, lang)} · Download {formatBytes(data.usage.lifetimeDownloadBytes, lang)}</div>
                   </div>
                   {totalUsage > 0 && (
                     <div className="bars" style={{ marginTop: 12, height: 80 }}>
@@ -956,50 +971,29 @@ export default function ClientProfilePage() {
         </>
       )}
 
-      {/* Recharge Modal */}
-      {activeModal === "recharge" && data && (
-        <div className="modal-backdrop">
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "rechargeBtn")}</h3>
-              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
-            </div>
-            <form className="form" onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                const uiMethod = method === "bkash" ? "bkash_personal" : method === "nagad" ? "nagad_personal" : "cash";
-                await api("/v1/merchant/billing/recharge", {
-                  method: "POST",
-                  headers: { "idempotency-key": `prof-rech-${clientId}-${Date.now()}` },
-                  json: {
-                    clientId,
-                    paidAmountTaka: Number(amt),
-                    method: uiMethod,
-                    ...(rechargeVoucher.trim() ? { voucherCode: rechargeVoucher.trim().toUpperCase(), voucherDoor: "office" } : {}),
-                  },
-                });
-                setActiveModal(null);
-                setRechargeVoucher("");
-                setNotice(`${t(lang, "rechargeBtn")} ✓`);
-                load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-            }}>
-              <label>{t(lang, "amountTakaLabel")}<input type="number" required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
-              <label>{t(lang, "voucherCodeFieldLabel")}<input value={rechargeVoucher} onChange={(e) => setRechargeVoucher(e.target.value)} placeholder="ANQ-..." /></label>
-              <label>{t(lang, "paymentMethodLabel")}
-                <select value={method} onChange={(e) => setMethod(e.target.value as typeof method)}>
-                  <option value="cash">{t(lang, "cashMethod")}</option>
-                  <option value="bkash">{t(lang, "bkashMethod")}</option>
-                  <option value="nagad">{t(lang, "nagadMethod")}</option>
-                </select>
-              </label>
-              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
-                <button type="submit" className="sc-btn primary">{t(lang, "rechargeBtn")}</button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {/* Recharge Modal (shared full variant engine: Partial, Overpay, Voucher+VAT, Same-Month Advance) */}
+      {activeModal === "recharge" && data && clientId && (
+        <RechargeModal
+          client={{
+            id: clientId,
+            name: String(data.client.name),
+            pppoeUsername: String(data.client.pppoeUsername),
+            isOnline: Boolean(data.client.isOnline),
+            monthlyBillPaisa: Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa ?? 0)),
+            duePaisa: data.money.duePaisa,
+            advancePaisa: data.money.advancePaisa,
+            expiresOn: data.client.expiresOn ? String(data.client.expiresOn) : null,
+            rechargedMonths: data.rechargedMonths ?? [],
+          }}
+          lang={lang}
+          receivedByName={me?.name ?? "Staff"}
+          partialDueCapPaisa={Number((me as { partialDueCapPaisa?: number } | null)?.partialDueCapPaisa ?? 20000)}
+          onClose={() => setActiveModal(null)}
+          onSuccess={() => {
+            setNotice(`${t(lang, "rechargeBtn")} ✓`);
+            load(clientId);
+          }}
+        />
       )}
 
       {/* Due / Promise Date Modal */}
@@ -1038,41 +1032,87 @@ export default function ClientProfilePage() {
         </div>
       )}
 
-      {/* Advance Apply Modal */}
-      {activeModal === "advance" && data && (
-        <div className="modal-backdrop">
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "advanceApplyTitle")}</h3>
-              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
-            </div>
-            <form className="form" onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                await api("/v1/merchant/billing/advance-apply", {
-                  method: "POST",
-                  json: { clientId, target: advTarget, amountTaka: Number(amt) },
-                });
-                setActiveModal(null);
-                setNotice(`${t(lang, "advanceApplyTitle")} ✓`);
-                load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-            }}>
-              <label>{t(lang, "applyTargetLabel")}
-                <select value={advTarget} onChange={(e) => setAdvTarget(e.target.value as "bill" | "due")}>
-                  <option value="bill">{t(lang, "applyToBillOption")}</option>
-                  <option value="due">{t(lang, "applyToDueOption")}</option>
-                </select>
-              </label>
-              <label>{t(lang, "amountTakaLabel")}<input type="number" min="1" max={data.money.advancePaisa / 100} required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
-              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
-                <button type="submit" className="sc-btn primary">{t(lang, "applyAdvanceBtn")}</button>
+      {/* Advance Modal (Deposit Advance with Auto Months/Days + Apply Advance) */}
+      {activeModal === "advance" && data && (() => {
+        const monthlyBillPaisa = Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa ?? 0));
+        const draftAmtPaisa = Math.max(0, Math.round((Number(amt) || 0) * 100));
+        const previewPool = advMode === "deposit" ? data.money.advancePaisa + draftAmtPaisa : draftAmtPaisa;
+        const cov = calculateAdvanceCoverage(previewPool, monthlyBillPaisa);
+        return (
+          <div className="modal-backdrop">
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <h3 style={{ margin: 0 }}>{advMode === "deposit" ? t(lang, "depositAdvanceMode") : t(lang, "applyAdvanceMode")}</h3>
+                <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
               </div>
-            </form>
+              <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+                <button type="button" className={`sc-btn ${advMode === "deposit" ? "primary" : ""}`} onClick={() => { setAdvMode("deposit"); if (!amt || Number(amt) <= 0) setAmt("500"); }}>
+                  {t(lang, "depositAdvanceMode")}
+                </button>
+                <button type="button" className={`sc-btn ${advMode === "apply" ? "primary" : ""}`} disabled={data.money.advancePaisa <= 0} onClick={() => { setAdvMode("apply"); setAmt(String(data.money.advancePaisa / 100)); }}>
+                  {t(lang, "applyAdvanceMode")}
+                </button>
+              </div>
+              {advMode === "deposit" ? (
+                <form className="form" onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    const res = await api<{ monthsExtended: number; coverage: { months: number; days: number } }>("/v1/merchant/billing/advance-deposit", {
+                      method: "POST",
+                      json: { clientId, amountTaka: Number(amt), method, autoRechargeWhenFull: advAutoRecharge },
+                    });
+                    setActiveModal(null);
+                    setNotice(`${t(lang, "depositAdvanceMode")} ✓ (${formatNum(res.coverage.months, lang)} ${t(lang, "monthsUnitWord")} ${formatNum(res.coverage.days, lang)} ${t(lang, "daysUnitWord")})`);
+                    load(clientId!);
+                  } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                }}>
+                  <label>{t(lang, "amountTakaLabel")}<input type="number" min="1" required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
+                  <div className="notice" style={{ fontSize: 12.5 }}>
+                    <div><strong>{t(lang, "autoCalcPreviewLabel")}:</strong> {formatNum(cov.months, lang)} {t(lang, "monthsUnitWord")} {formatNum(cov.days, lang)} {t(lang, "daysUnitWord")}</div>
+                    {!cov.fullBillAccumulated && <div style={{ color: "var(--muted)", marginTop: 4 }}>{t(lang, "holdsUntilFullBillNote")}</div>}
+                  </div>
+                  <label style={{ display: "flex", flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <input type="checkbox" style={{ width: "auto" }} checked={advAutoRecharge} onChange={(e) => setAdvAutoRecharge(e.target.checked)} />
+                    <span>{t(lang, "autoRechargeFullCheck")}</span>
+                  </label>
+                  <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                    <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                    <button type="submit" className="sc-btn primary">{t(lang, "depositAdvanceMode")}</button>
+                  </div>
+                </form>
+              ) : (
+                <form className="form" onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    await api("/v1/merchant/billing/advance-apply", {
+                      method: "POST",
+                      json: { clientId, target: advTarget, amountTaka: Number(amt) },
+                    });
+                    setActiveModal(null);
+                    setNotice(`${t(lang, "advanceApplyTitle")} ✓`);
+                    load(clientId!);
+                  } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                }}>
+                  <label>{t(lang, "applyTargetLabel")}
+                    <select value={advTarget} onChange={(e) => setAdvTarget(e.target.value as "bill" | "due")}>
+                      <option value="bill">{t(lang, "applyToBillOption")}</option>
+                      <option value="due">{t(lang, "applyToDueOption")}</option>
+                    </select>
+                  </label>
+                  <label>{t(lang, "amountTakaLabel")}<input type="number" min="1" max={data.money.advancePaisa / 100} required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
+                  <div className="notice" style={{ fontSize: 12.5 }}>
+                    <strong>{t(lang, "autoCalcPreviewLabel")}:</strong> {formatNum(cov.months, lang)} {t(lang, "monthsUnitWord")} {formatNum(cov.days, lang)} {t(lang, "daysUnitWord")}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                    <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                    <button type="submit" className="sc-btn primary">{t(lang, "applyAdvanceBtn")}</button>
+                  </div>
+                </form>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Discount Modal */}
       {activeModal === "discount" && data && (

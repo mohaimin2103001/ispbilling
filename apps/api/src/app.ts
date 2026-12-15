@@ -1,7 +1,11 @@
+import { collectPaymentV2, pushClientSecretLive, rechargeClientV2, tenantTx } from "@isp/db";
+import { dhakaToday, takaToPaisa } from "@isp/domain";
+import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
+import { z } from "zod";
 import type { AppEnv, Deps } from "./context.js";
 import { csrfOriginCheck, isAllowedWebOrigin, requireAuth } from "./middleware.js";
 import { auth } from "./routes/auth.js";
@@ -82,12 +86,14 @@ export function createApp(deps: Deps) {
   merchant.route("/", platformOps);
   app.route("/v1/merchant", merchant);
 
-  // §17 Hosted Expire Page public subscriber lookup (scoped by PPPoE username + tenant slug; read-only safe info)
+  // §17 Hosted Expire Page public subscriber lookup + Quick Pay (scoped by PPPoE username + tenant slug)
   app.get("/v1/public/expire-lookup", async (c) => {
     const pppoe = (c.req.query("pppoe") ?? "").trim();
     const slug = (c.req.query("slug") ?? "").trim();
     if (!pppoe) throw new HTTPException(400, { message: "pppoe username required" });
     const rows = await deps.sql<{
+      clientId: string;
+      tenantId: string;
       clientName: string;
       status: string;
       duePaisa: string;
@@ -96,10 +102,99 @@ export function createApp(deps: Deps) {
       companyName: string | null;
       supportPhone: string | null;
       brandColor: string | null;
+      defaultLang: string | null;
     }[]>`SELECT * FROM public_expire_lookup(${pppoe}, ${slug || null})`;
     if (!rows[0]) throw new HTTPException(404, { message: "Subscriber not found" });
-    return c.json(rows[0]);
+    const { tenantId: _t, clientId: _c, ...safe } = rows[0];
+    return c.json(safe);
   });
+
+  app.post(
+    "/v1/public/expire-pay",
+    zValidator("json", z.object({
+      pppoe: z.string().trim().min(1).max(64),
+      slug: z.string().trim().max(80).optional(),
+      method: z.enum(["bkash_personal", "nagad_personal", "gateway"]).default("bkash_personal"),
+      payMode: z.enum(["recharge", "due"]).default("recharge"),
+      amountTaka: z.number().positive().max(10_000_000).optional(),
+      voucherCode: z.string().trim().max(16).nullable().optional(),
+      trxId: z.string().trim().max(64).nullable().optional(),
+    })),
+    async (c) => {
+      const b = c.req.valid("json");
+      const rows = await deps.sql<{
+        clientId: string;
+        tenantId: string;
+        clientName: string;
+        status: string;
+        duePaisa: string;
+        monthlyBillPaisa: string;
+      }[]>`SELECT * FROM public_expire_lookup(${b.pppoe}, ${b.slug || null})`;
+      const target = rows[0];
+      if (!target) throw new HTTPException(404, { message: "Subscriber not found" });
+
+      const today = dhakaToday();
+      const out = await tenantTx(deps.sql, { tenantId: target.tenantId }, async (tx) => {
+        const [owner] = await tx<{ id: string }[]>`
+          SELECT id FROM users WHERE role = 'merchant' AND active = true ORDER BY created_at ASC LIMIT 1`;
+        if (!owner) throw new HTTPException(500, { message: "Merchant owner not configured" });
+
+        if (b.payMode === "due") {
+          const amtPaisa = b.amountTaka !== undefined ? takaToPaisa(b.amountTaka) : Number(target.duePaisa);
+          if (amtPaisa <= 0) throw new HTTPException(400, { message: "No due balance to pay" });
+          const res = await collectPaymentV2(tx, {
+            tenantId: target.tenantId,
+            clientId: target.clientId,
+            amountPaisa: amtPaisa,
+            method: b.method === "nagad_personal" ? "nagad" : b.method === "gateway" ? "gateway" : "bkash",
+            channel: b.method === "gateway" ? "gateway" : "pay_system",
+            collectorId: owner.id,
+            trxId: b.trxId ?? `EXP-${Date.now().toString().slice(-6)}`,
+            paymentDate: today,
+            idempotencyKey: `exp-due:${target.clientId}:${crypto.randomUUID()}`,
+            mode: "due",
+          });
+          return {
+            paymentId: res.paymentId,
+            amountPaidPaisa: amtPaisa,
+            newExpiresOn: res.newExpiresOn,
+            newDuePaisa: res.remainingDuePaisa,
+            reactivated: res.reactivated,
+          };
+        }
+
+        const billPaisa = Math.max(0, Number(target.monthlyBillPaisa));
+        const paidPaisa = b.amountTaka !== undefined ? takaToPaisa(b.amountTaka) : billPaisa;
+        const r = await rechargeClientV2(tx, {
+          tenantId: target.tenantId,
+          clientId: target.clientId,
+          collectorId: owner.id,
+          billingMonth: today.slice(0, 7),
+          paymentMethodUi: b.method,
+          paidAmountPaisa: paidPaisa,
+          voucherCode: b.voucherCode ?? null,
+          voucherDoor: "portal",
+          trxId: b.trxId ?? `EXP-${Date.now().toString().slice(-6)}`,
+          paymentDate: today,
+          idempotencyKey: `exp-rch:${target.clientId}:${crypto.randomUUID()}`,
+        });
+        if ((r as any).reactivated) {
+          try { await pushClientSecretLive(tx, target.tenantId, target.clientId, deps.kek); } catch { /* outbox */ }
+        }
+        return {
+          paymentId: (r as any).paymentId,
+          amountPaidPaisa: (r as any).totalCollectedPaisa,
+          newExpiresOn: (r as any).newExpiresOn,
+          newDuePaisa: (r as any).newDuePaisa,
+          reactivated: Boolean((r as any).reactivated),
+        };
+      });
+
+      const refreshed = await deps.sql`SELECT * FROM public_expire_lookup(${b.pppoe}, ${b.slug || null})`;
+      const { tenantId: _t, clientId: _c, ...safeSnapshot } = (refreshed[0] ?? {}) as Record<string, unknown>;
+      return c.json({ ok: true, ...out, snapshot: safeSnapshot }, 201);
+    },
+  );
 
   // Machine-to-machine, authenticated by HMAC signature instead of a session.
   app.route("/v1/hooks", hooks);

@@ -77,7 +77,7 @@ export async function createTicket(
       ? input.checklistProgress
       : steps.map(() => false);
 
-  const fiberVal = isNewConn && input.fiberMeters != null ? Math.max(0, Number(input.fiberMeters)) : null;
+  const fiberVal = input.fiberMeters != null ? Math.max(0, Number(input.fiberMeters)) : null;
   const mapVal = isNewConn && input.installMapLink ? input.installMapLink.trim() : null;
   const onuMacVal = !isNewConn && input.onuMac ? input.onuMac.trim() : null;
   const routerVendorVal = !isNewConn && input.homeRouterVendor ? input.homeRouterVendor.trim() : null;

@@ -1,7 +1,8 @@
 "use client";
-import { formatMoney, formatNum } from "../../lib/format";
+import { formatDisplayDate, formatMoney, formatNum } from "../../lib/format";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { CopyIdField } from "../../components/CopyIdBadge";
+import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { t } from "../../lib/i18n";
@@ -19,6 +20,10 @@ interface ResellerItem {
   clientCount: number;
   balancePaisa: number;
   panelStatus: string;
+  joinDate?: string | null;
+  nextInvoiceDate?: string | null;
+  extendedUntil?: string | null;
+  monthlyFeePaisa?: number;
   phone?: string | null;
   address?: string | null;
   nidNumber?: string | null;
@@ -96,6 +101,13 @@ export default function ResellersPage() {
   const [payRow, setPayRow] = useState<ResellerItem | null>(null);
   const [payAmt, setPayAmt] = useState("");
   const [payMethod, setPayMethod] = useState<"cash" | "bkash" | "nagad" | "bank">("cash");
+
+  // Pro-rata invoice & Date Extend Modal
+  const [cycleRow, setCycleRow] = useState<ResellerItem | null>(null);
+  const [cycleMode, setCycleMode] = useState<"invoice" | "extend">("invoice");
+  const [cycleAmt, setCycleAmt] = useState("1000");
+  const [cycleJoinDate, setCycleJoinDate] = useState(new Date().toISOString().slice(0, 10));
+  const [cycleExtendDate, setCycleExtendDate] = useState("");
 
   const { lang, me } = useAppShell();
 
@@ -245,6 +257,10 @@ export default function ResellersPage() {
           <span className={`pill ${docsCount === 3 ? "green" : "amber"}`}>{formatNum(docsCount, lang)}/{formatNum(3, lang)}</span>
         </td>
         <td>{formatNum(r.maxExtendDays, lang)}{t(lang, "daysShortUnit")} · {formatNum(r.freeLineLimit, lang)}</td>
+        <td style={{ fontSize: 12 }}>
+          <div>{formatDisplayDate(r.joinDate ?? null, lang)}</div>
+          <div style={{ color: "var(--muted)" }}>→ {formatDisplayDate(r.extendedUntil ?? r.nextInvoiceDate ?? null, lang)}</div>
+        </td>
         <td style={{ fontWeight: 700, color: r.balancePaisa > 0 ? "var(--red)" : "var(--green-600)" }}>
           {formatMoney(r.balancePaisa, lang)}
         </td>
@@ -264,8 +280,48 @@ export default function ResellersPage() {
           </button>
         </td>
         <td>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button type="button" className="sc-btn" onClick={() => openEdit(r)}>{t(lang, "editBtn")}</button>
+            <button
+              type="button"
+              className="sc-btn"
+              onClick={() => {
+                setCycleRow(r);
+                setCycleMode("invoice");
+                setCycleJoinDate(r.joinDate ?? new Date().toISOString().slice(0, 10));
+                setCycleExtendDate(r.extendedUntil ?? r.nextInvoiceDate ?? new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10));
+                setCycleAmt(r.monthlyFeePaisa && r.monthlyFeePaisa > 0 ? String(Math.round(r.monthlyFeePaisa / 100)) : "1000");
+                setErr(null);
+              }}
+            >
+              {t(lang, "proRataInvoiceBtn")}
+            </button>
+            {me?.role === "merchant" && (
+              <button
+                type="button"
+                className="sc-btn"
+                onClick={() => {
+                  setCycleRow(r);
+                  setCycleMode("extend");
+                  setCycleExtendDate(r.extendedUntil ?? r.nextInvoiceDate ?? new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10));
+                  setErr(null);
+                }}
+              >
+                {t(lang, "extendDateBtn")}
+              </button>
+            )}
+            {me?.role === "merchant" && r.permLoginAs !== false && (
+              <button
+                type="button"
+                className="sc-btn"
+                onClick={async () => {
+                  await api(`/v1/merchant/resellers/${r.id}/impersonate`, { method: "POST" });
+                  window.location.href = "/";
+                }}
+              >
+                {t(lang, "loginAsBtn")}
+              </button>
+            )}
             <button
               type="button"
               className="sc-btn"
@@ -314,6 +370,7 @@ export default function ResellersPage() {
               <th>{t(lang, "clientsCountCol")}</th>
               <th>{t(lang, "documentsCol")}</th>
               <th>{t(lang, "capsCol")}</th>
+              <th>{t(lang, "joinNextBillCol")}</th>
               <th>{t(lang, "dueBalanceCol")}</th>
               <th>{t(lang, "panelCol")}</th>
               <th>{t(lang, "actionsCol")}</th>
@@ -327,7 +384,7 @@ export default function ResellersPage() {
                 ...(expanded.has(r.id) ? subs.map((s) => renderRow(s, true)) : []),
               ];
             })}
-            {directResellers.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noResellersYet")}</td></tr>}
+            {directResellers.length === 0 && <tr><td colSpan={9} style={{ color: "var(--muted)" }}>{t(lang, "noResellersYet")}</td></tr>}
           </tbody>
         </table>
       </div>
@@ -525,6 +582,59 @@ export default function ResellersPage() {
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {cycleRow && (
+        <div className="modal-backdrop">
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{cycleMode === "invoice" ? t(lang, "proRataInvoiceBtn") : t(lang, "extendDateBtn")}: {cycleRow.name}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setCycleRow(null)}>×</button>
+            </div>
+            {cycleMode === "invoice" ? (
+              <form
+                className="form"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const r = await api<{ periodStart: string; periodEnd: string }>(`/v1/merchant/resellers/${cycleRow.id}/pro-rata-invoice`, {
+                    method: "POST",
+                    json: { amountTaka: Number(cycleAmt) || 0, joinDate: cycleJoinDate },
+                  });
+                  setCycleRow(null);
+                  setMsg(`${cycleRow.name}: ${r.periodStart} → ${r.periodEnd} ✓`);
+                  load();
+                }}
+              >
+                <label>{t(lang, "joinDateLabel")}<DateInput required value={cycleJoinDate} onChange={setCycleJoinDate} /></label>
+                <label>{t(lang, "monthlyFeeLabel")}<input type="number" min={1} required value={cycleAmt} onChange={(e) => setCycleAmt(e.target.value)} /></label>
+                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                  <button type="button" className="sc-btn" onClick={() => setCycleRow(null)}>{t(lang, "cancel")}</button>
+                  <button type="submit" className="sc-btn primary">{t(lang, "proRataInvoiceBtn")}</button>
+                </div>
+              </form>
+            ) : (
+              <form
+                className="form"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await api(`/v1/merchant/resellers/${cycleRow.id}/extend-date`, {
+                    method: "PATCH",
+                    json: { extendToDate: cycleExtendDate },
+                  });
+                  setCycleRow(null);
+                  setMsg(`${cycleRow.name}: → ${cycleExtendDate} ✓`);
+                  load();
+                }}
+              >
+                <label>{t(lang, "extendToDateLabel")}<DateInput required value={cycleExtendDate} onChange={setCycleExtendDate} /></label>
+                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                  <button type="button" className="sc-btn" onClick={() => setCycleRow(null)}>{t(lang, "cancel")}</button>
+                  <button type="submit" className="sc-btn primary">{t(lang, "extendDateBtn")}</button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

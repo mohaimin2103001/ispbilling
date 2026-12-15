@@ -1,10 +1,11 @@
 "use client";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { LiveBandwidthChart } from "../../components/LiveBandwidthChart";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDateTime, formatDisplayDate, formatNum } from "../../lib/format";
-import { t, type Lang } from "../../lib/i18n";
+import { formatBytes, formatDateTime, formatDisplayDate, formatNum, formatRateBps } from "../../lib/format";
+import { t } from "../../lib/i18n";
 
 interface DayRow {
   day: string;
@@ -70,26 +71,6 @@ interface ClientLivePayload {
   }[];
 }
 
-function fmtBytes(b: number, lang: Lang): string {
-  if (!b || b <= 0) return `${formatNum(0, lang)} B`;
-  const u = ["B", "KB", "MB", "GB", "TB"];
-  let v = b;
-  let i = 0;
-  while (v >= 1024 && i < u.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  const num = v >= 10 || i === 0 ? Math.round(v) : Number(v.toFixed(1));
-  return `${formatNum(num, lang)} ${u[i]}`;
-}
-
-function fmtBps(bps: number | null, lang: Lang): string {
-  if (bps === null || bps < 0) return "—";
-  if (bps >= 1_000_000) return `${formatNum(Number((bps / 1_000_000).toFixed(2)), lang)} Mbps`;
-  if (bps >= 1_000) return `${formatNum(Math.round(bps / 1_000), lang)} Kbps`;
-  return `${formatNum(bps, lang)} bps`;
-}
-
 export default function BandwidthPage() {
   const { lang } = useAppShell();
   const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
@@ -150,19 +131,21 @@ export default function BandwidthPage() {
 
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
+      <LiveBandwidthChart clientId={liveClient?.client.id ?? null} lang={lang} />
+
       {/* Part 1: Summary Cards */}
       <div className="stats" style={{ marginBottom: 16 }}>
         <div className="stat">
           <div className="k">{t(lang, "bwTotalDownload")}</div>
-          <div className="v" style={{ color: "var(--green-600)" }}>{fmtBytes(data?.summary.totalDownloadBytes ?? 0, lang)}</div>
+          <div className="v" style={{ color: "var(--green-600)" }}>{formatBytes(data?.summary.totalDownloadBytes ?? 0, lang)}</div>
         </div>
         <div className="stat">
           <div className="k">{t(lang, "bwTotalUpload")}</div>
-          <div className="v" style={{ color: "#3b82f6" }}>{fmtBytes(data?.summary.totalUploadBytes ?? 0, lang)}</div>
+          <div className="v" style={{ color: "#3b82f6" }}>{formatBytes(data?.summary.totalUploadBytes ?? 0, lang)}</div>
         </div>
         <div className="stat">
           <div className="k">{t(lang, "bwTotalUsage")}</div>
-          <div className="v">{fmtBytes(data?.summary.totalUsageBytes ?? 0, lang)}</div>
+          <div className="v">{formatBytes(data?.summary.totalUsageBytes ?? 0, lang)}</div>
         </div>
         <div className="stat">
           <div className="k">{t(lang, "bwActiveUsers")}</div>
@@ -176,7 +159,7 @@ export default function BandwidthPage() {
                 <Link href={`/clients/profile/?id=${data.summary.topUser.id}`} style={{ color: "var(--green-600)" }}>
                   {data.summary.topUser.name}
                 </Link>{" "}
-                ({fmtBytes(data.summary.topUser.totalBytes, lang)})
+                ({formatBytes(data.summary.topUser.totalBytes, lang)})
               </>
             ) : (
               t(lang, "bwNoLiveData")
@@ -203,7 +186,7 @@ export default function BandwidthPage() {
               <div
                 key={date}
                 style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-end", height: "100%" }}
-                title={row ? `${date}: Download ${fmtBytes(row.downloadBytes, lang)} · Upload ${fmtBytes(row.uploadBytes, lang)}` : `${date}: ${t(lang, "bwNoLiveData")}`}
+                title={row ? `${date}: Download ${formatBytes(row.downloadBytes, lang)} · Upload ${formatBytes(row.uploadBytes, lang)}` : `${date}: ${t(lang, "bwNoLiveData")}`}
               >
                 {row ? (
                   <div style={{ display: "flex", gap: 2, alignItems: "flex-end", width: "100%", justifyContent: "center" }}>
@@ -234,9 +217,9 @@ export default function BandwidthPage() {
               {days.map((d) => (
                 <tr key={d.day}>
                   <td>{formatDisplayDate(d.day, lang)}</td>
-                  <td style={{ color: "var(--green-600)" }}>{fmtBytes(d.downloadBytes, lang)}</td>
-                  <td style={{ color: "#3b82f6" }}>{fmtBytes(d.uploadBytes, lang)}</td>
-                  <td><strong>{fmtBytes(d.totalBytes, lang)}</strong></td>
+                  <td style={{ color: "var(--green-600)" }}>{formatBytes(d.downloadBytes, lang)}</td>
+                  <td style={{ color: "#3b82f6" }}>{formatBytes(d.uploadBytes, lang)}</td>
+                  <td><strong>{formatBytes(d.totalBytes, lang)}</strong></td>
                 </tr>
               ))}
               {days.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "bwNoLiveData")}</td></tr>}
@@ -269,7 +252,7 @@ export default function BandwidthPage() {
                     </Link>
                   </td>
                   <td>{u.packageName}</td>
-                  <td><strong>{fmtBytes(u.totalBytes, lang)}</strong></td>
+                  <td><strong>{formatBytes(u.totalBytes, lang)}</strong></td>
                   <td style={{ minWidth: 160 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <div style={{ flex: 1, height: 8, background: "var(--surface2)", borderRadius: 99, overflow: "hidden" }}>
@@ -301,8 +284,8 @@ export default function BandwidthPage() {
                 <div key={idx} style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13.5 }}>
                   <span>{t(lang, "mikrotikRouter")}: <strong>{s.routerName ?? "—"}</strong></span>
                   <span>IP: <code>{s.assignedIp}</code></span>
-                  <span style={{ color: "var(--green-600)" }}>{t(lang, "downloadLabel")}: <strong>{s.rxBps !== null ? fmtBps(s.rxBps, lang) : fmtBytes(s.downloadBytes, lang)}</strong></span>
-                  <span style={{ color: "#3b82f6" }}>{t(lang, "uploadLabel")}: <strong>{s.txBps !== null ? fmtBps(s.txBps, lang) : fmtBytes(s.uploadBytes, lang)}</strong></span>
+                  <span style={{ color: "var(--green-600)" }}>{t(lang, "downloadLabel")}: <strong>{s.rxBps !== null ? formatRateBps(s.rxBps, lang) : formatBytes(s.downloadBytes, lang)}</strong></span>
+                  <span style={{ color: "#3b82f6" }}>{t(lang, "uploadLabel")}: <strong>{s.txBps !== null ? formatRateBps(s.txBps, lang) : formatBytes(s.uploadBytes, lang)}</strong></span>
                 </div>
               ))}
             </div>
@@ -352,14 +335,14 @@ export default function BandwidthPage() {
                     </div>
                   </td>
                   <td>{cl.packageName}</td>
-                  <td>{cl.hasMonthData ? fmtBytes(cl.uploadBytes, lang) : t(lang, "bwNoLiveData")}</td>
-                  <td>{cl.hasMonthData ? fmtBytes(cl.downloadBytes, lang) : t(lang, "bwNoLiveData")}</td>
-                  <td><strong>{cl.hasMonthData ? fmtBytes(cl.totalBytes, lang) : t(lang, "bwNoLiveData")}</strong></td>
+                  <td>{cl.hasMonthData ? formatBytes(cl.uploadBytes, lang) : t(lang, "bwNoLiveData")}</td>
+                  <td>{cl.hasMonthData ? formatBytes(cl.downloadBytes, lang) : t(lang, "bwNoLiveData")}</td>
+                  <td><strong>{cl.hasMonthData ? formatBytes(cl.totalBytes, lang) : t(lang, "bwNoLiveData")}</strong></td>
                   <td>{formatNum(cl.sessions, lang)}</td>
                   <td style={{ fontSize: 12 }}>
                     {cl.lastLoggedOutAt ? formatDateTime(cl.lastLoggedOutAt, lang) : "—"}
                   </td>
-                  <td><strong>{cl.lifetimeBytes > 0 || cl.hasMonthData ? fmtBytes(cl.lifetimeBytes, lang) : t(lang, "bwNoLiveData")}</strong></td>
+                  <td><strong>{cl.lifetimeBytes > 0 || cl.hasMonthData ? formatBytes(cl.lifetimeBytes, lang) : t(lang, "bwNoLiveData")}</strong></td>
                 </tr>
               ))}
               {(data?.clients ?? []).length === 0 && (

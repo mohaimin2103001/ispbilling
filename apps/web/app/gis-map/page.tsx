@@ -38,6 +38,7 @@ export default function GisMapPage() {
     let cancelled = false;
     (async () => {
       const L = (await import("leaflet")).default;
+      (globalThis as unknown as { L: typeof L }).L = L;
       await import("leaflet.markercluster");
       // Bundled CSS (no external CDN requests)
       await Promise.all([
@@ -155,9 +156,9 @@ export default function GisMapPage() {
             <option value="expired">{formatStatusLabel("expired", lang)}</option>
           </select>
           <select value={layer} onChange={(e) => setLayer(e.target.value as typeof layer)}>
-            <option value="street">Esri Street (Max Zoom 17)</option>
-            <option value="satellite">Esri Satellite (Zoom 19)</option>
-            <option value="fallback">OSM.de Tiles</option>
+            <option value="street">{t(lang, "esriStreetLayerLabel")}</option>
+            <option value="satellite">{t(lang, "esriSatLayerLabel")}</option>
+            <option value="fallback">{t(lang, "osmFallbackLayerLabel")}</option>
           </select>
         </div>
       </div>
@@ -188,11 +189,11 @@ export default function GisMapPage() {
               if ((kind === "pop" || kind === "box") && id) setPickTarget({ kind, id });
             }}
           >
-            <option value="">Map-Click Place POP / Box...</option>
+            <option value="">{t(lang, "mapClickPlaceOpt")}</option>
             {data.allPops.map((p) => <option key={`pop:${p.id}`} value={`pop:${p.id}`}>POP: {p.name}</option>)}
             {data.allBoxes.map((b) => <option key={`box:${b.id}`} value={`box:${b.id}`}>Box: {b.name}</option>)}
           </select>
-          {pickTarget && <span className="pill amber">Click on map to set coordinates</span>}
+          {pickTarget && <span className="pill amber">{t(lang, "clickMapSetCoords")}</span>}
           {pickedMsg && <span className="pill green">{pickedMsg}</span>}
         </div>
       )}

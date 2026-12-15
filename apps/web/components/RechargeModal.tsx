@@ -1,7 +1,8 @@
 "use client";
+import { calculateAdvanceCoverage } from "@isp/domain";
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
-import { formatMoney, formatNum } from "../lib/format";
+import { formatDisplayDate, formatMoney, formatNum } from "../lib/format";
 import { t, type Lang } from "../lib/i18n";
 import { ClientStatusDot } from "./ClientStatusDot";
 
@@ -14,6 +15,7 @@ export interface RechargeClientInfo {
   duePaisa: number;
   advancePaisa?: number;
   expiresOn?: string | null;
+  rechargedMonths?: string[];
 }
 
 export function RechargeModal({
@@ -39,12 +41,7 @@ export function RechargeModal({
   const [discountPaisa, setDiscountPaisa] = useState(0);
   const [couponMsg, setCouponMsg] = useState<string | null>(null);
   const [vatCfg, setVatCfg] = useState<{ vatEnabled: boolean; vatPercent: number }>({ vatEnabled: false, vatPercent: 0 });
-
-  useEffect(() => {
-    api<{ vatEnabled?: boolean; vatPercent?: number }>("/v1/merchant/settings/invoice")
-      .then((r) => setVatCfg({ vatEnabled: Boolean(r.vatEnabled), vatPercent: Number(r.vatPercent ?? 0) }))
-      .catch(() => {});
-  }, []);
+  const [paidTouched, setPaidTouched] = useState(false);
 
   const billTaka = Math.max(0, Math.round(client.monthlyBillPaisa / 100));
   const afterDiscountPaisa = Math.max(0, client.monthlyBillPaisa - discountPaisa);
@@ -52,13 +49,29 @@ export function RechargeModal({
   const payablePaisa = afterDiscountPaisa + vatPaisa;
   const payableTaka = Math.round(payablePaisa / 100);
 
-  const [paidTaka, setPaidTaka] = useState(String(payableTaka));
+  const [paidTaka, setPaidTaka] = useState(String(Math.round(client.monthlyBillPaisa / 100)));
   const [advanceTaka, setAdvanceTaka] = useState("0");
   const [includeDue, setIncludeDue] = useState(false);
   const [payDueTaka, setPayDueTaka] = useState(String(Math.round(client.duePaisa / 100)));
   const [trxId, setTrxId] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    api<{ vatEnabled?: boolean; vatPercent?: number }>("/v1/merchant/settings/invoice")
+      .then((r) => {
+        const nextCfg = { vatEnabled: Boolean(r.vatEnabled), vatPercent: Number(r.vatPercent ?? 0) };
+        setVatCfg(nextCfg);
+        if (!paidTouched && nextCfg.vatEnabled && nextCfg.vatPercent > 0) {
+          const rem = Math.max(0, client.monthlyBillPaisa - discountPaisa);
+          const v = Math.round((rem * nextCfg.vatPercent) / 100);
+          setPaidTaka(String(Math.round((rem + v) / 100)));
+        }
+      })
+      .catch(() => {});
+  }, [client.monthlyBillPaisa, discountPaisa, paidTouched]);
+
+  const isSecondSameMonth = Boolean(client.rechargedMonths?.includes(billingMonth));
 
   // Part 10.1: Coupon allowed on ALL payment methods inside software
   const couponEnabled = true;
@@ -99,13 +112,15 @@ export function RechargeModal({
   };
 
   const paidPaisa = Math.max(0, Math.round((Number(paidTaka) || 0) * 100));
-  const partialShortfall = Math.max(0, payablePaisa - paidPaisa);
-  const capExceeded = partialShortfall > partialDueCapPaisa;
+  const partialShortfall = isSecondSameMonth ? 0 : Math.max(0, payablePaisa - paidPaisa);
+  const capExceeded = !isSecondSameMonth && partialShortfall > partialDueCapPaisa;
 
+  const overpaymentPaisa = isSecondSameMonth ? paidPaisa : Math.max(0, paidPaisa - payablePaisa);
   const advInputPaisa = Math.max(0, Math.round((Number(advanceTaka) || 0) * 100));
-  const advPoolPaisa = (client.advancePaisa ?? 0) + advInputPaisa;
-  const advMonths = client.monthlyBillPaisa > 0 ? Math.floor(advPoolPaisa / client.monthlyBillPaisa) : 0;
-  const advRemainder = client.monthlyBillPaisa > 0 ? advPoolPaisa % client.monthlyBillPaisa : advPoolPaisa;
+  const advPoolPaisa = (client.advancePaisa ?? 0) + overpaymentPaisa + advInputPaisa;
+  const advCoverage = calculateAdvanceCoverage(advPoolPaisa, client.monthlyBillPaisa);
+  const advMonths = isSecondSameMonth ? 0 : advCoverage.months;
+  const advRemainder = isSecondSameMonth ? advPoolPaisa : advCoverage.remainingPaisa;
 
   const payDuePaisa = includeDue ? Math.min(client.duePaisa, Math.max(0, Math.round((Number(payDueTaka) || 0) * 100))) : 0;
   const newDuePreviewPaisa = Math.max(0, client.duePaisa - payDuePaisa) + partialShortfall;
@@ -173,6 +188,12 @@ export function RechargeModal({
           </div>
         </div>
 
+        {isSecondSameMonth && (
+          <div className="banner" style={{ marginBottom: 10, borderColor: "var(--amber)", fontSize: 12.5 }}>
+            {t(lang, "secondRechargeAdvWarn")} ({formatDisplayDate(`${billingMonth}-01`, lang).slice(0, 8)})
+          </div>
+        )}
+
         {err && <div className="error" style={{ marginBottom: 10 }}>{err}</div>}
 
         <form className="form" style={{ maxWidth: "100%" }} onSubmit={submit}>
@@ -205,23 +226,28 @@ export function RechargeModal({
               </button>
             </div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
-              {couponMsg ?? `${formatMoney(discountPaisa, lang)}${vatPaisa > 0 ? ` · ${t(lang, "vatLineLabel")} (${vatCfg.vatPercent}%): ${formatMoney(vatPaisa, lang)}` : ""} · ${formatMoney(payablePaisa, lang)}`}
+              {couponMsg ?? `${t(lang, "subtotalAfterDiscLabel")}: ${formatMoney(afterDiscountPaisa, lang)}${vatPaisa > 0 ? ` · ${t(lang, "vatPercentRateLabel")} (${formatNum(vatCfg.vatPercent, lang)}%): ${formatMoney(vatPaisa, lang)}` : ""} · ${t(lang, "payableTotalLabel")}: ${formatMoney(payablePaisa, lang)}`}
             </div>
           </div>
 
           <div className="wiz-grid">
             <label>{t(lang, "paidAmountLabel")}
-              <input type="number" min={0} step="1" value={paidTaka} onChange={(e) => setPaidTaka(e.target.value)} required />
+              <input type="number" min={0} step="1" value={paidTaka} onChange={(e) => { setPaidTouched(true); setPaidTaka(e.target.value); }} required />
               {partialShortfall > 0 && (
                 <span style={{ fontSize: 11.5, color: capExceeded ? "var(--red)" : "var(--amber)" }}>
                   +{formatMoney(partialShortfall, lang)} (≤ {formatMoney(partialDueCapPaisa, lang)})
+                </span>
+              )}
+              {overpaymentPaisa > 0 && !isSecondSameMonth && (
+                <span style={{ fontSize: 11.5, color: "var(--green-600)" }}>
+                  {t(lang, "overpaymentAdvPreview")} +{formatNum(advMonths, lang)}{t(lang, "monthsUnitWord")} · {formatMoney(advRemainder, lang)}
                 </span>
               )}
             </label>
             <label>{t(lang, "advanceAmountLabel")}
               <input type="number" min={0} step="1" value={advanceTaka} onChange={(e) => setAdvanceTaka(e.target.value)} />
               <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                +{formatNum(advMonths, lang)}m · {formatMoney(advRemainder, lang)}
+                +{formatNum(advMonths, lang)}{t(lang, "monthsUnitWord")} ({formatNum(advCoverage.days, lang)}{t(lang, "daysUnitWord")}) · {formatMoney(advRemainder, lang)}
               </span>
             </label>
           </div>

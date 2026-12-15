@@ -20,6 +20,7 @@ interface Me {
   role: string;
   lang: Lang;
   theme: "dark" | "light";
+  impersonatingFrom?: { id: string; name: string } | null;
   maxDiscountPaisa: number;
   maxExtendDays?: number;
   partialDueCapPaisa?: number;
@@ -294,8 +295,10 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [branchErr, setBranchErr] = useState<string | null>(null);
 
   const loadContext = () => {
-    if (me?.branchId) setCurrentBranchId(me.branchId);
-    if (me && me.role !== "reseller" && me.role !== "sub_reseller" && me.role !== "retailer") {
+    if (!me) return;
+    const has = (p: string) => me.role === "merchant" || me.permissions.includes(p);
+    if (me.branchId) setCurrentBranchId(me.branchId);
+    if (me.role !== "reseller" && me.role !== "sub_reseller" && me.role !== "retailer") {
       api<{ currentBranchId: string | null; items: BranchItem[] }>("/v1/merchant/branches/accessible")
         .then((b) => {
           setBranches(b.items);
@@ -319,37 +322,45 @@ function ShellInner({ children }: { children: ReactNode }) {
       })
       .catch(() => {});
 
-    api<{ summary: { activeAlerts: number; critical: number } }>("/v1/merchant/alerts")
-      .then((a) => {
-        setActiveAlertsCount(a.summary.activeAlerts);
-        setCriticalAlertsCount(a.summary.critical);
-      })
-      .catch(() => {});
+    if (has("mikrotik.view") || has("olt.view")) {
+      api<{ summary: { activeAlerts: number; critical: number } }>("/v1/merchant/alerts")
+        .then((a) => {
+          setActiveAlertsCount(a.summary.activeAlerts);
+          setCriticalAlertsCount(a.summary.critical);
+        })
+        .catch(() => {});
+    }
 
-    api<{ profile: { companyName: string; logoDataUrl: string | null; planName: string; brandColor?: string | null }; usedClients: number; effectiveClientLimit: number }>("/v1/merchant/profile")
-      .then((p) => {
-        if (p.profile.companyName) setBizName(p.profile.companyName);
-        if (p.profile.logoDataUrl) {
-          setLogoUrl(p.profile.logoDataUrl);
-          setLogoBroken(false);
-        }
-        if (p.profile.brandColor && typeof document !== "undefined") {
-          document.documentElement.style.setProperty("--green-600", p.profile.brandColor);
-        }
-        setPlanInfo({
-          planName: p.profile.planName,
-          usedClients: p.usedClients,
-          effectiveClientLimit: p.effectiveClientLimit,
-        });
-      })
-      .catch(() => {});
+    if (has("settings.manage") || has("settings.view")) {
+      api<{ profile: { companyName: string; logoDataUrl: string | null; planName: string; brandColor?: string | null }; usedClients: number; effectiveClientLimit: number }>("/v1/merchant/profile")
+        .then((p) => {
+          if (p.profile.companyName) setBizName(p.profile.companyName);
+          if (p.profile.logoDataUrl) {
+            setLogoUrl(p.profile.logoDataUrl);
+            setLogoBroken(false);
+          }
+          if (p.profile.brandColor && typeof document !== "undefined") {
+            document.documentElement.style.setProperty("--green-600", p.profile.brandColor);
+          }
+          setPlanInfo({
+            planName: p.profile.planName,
+            usedClients: p.usedClients,
+            effectiveClientLimit: p.effectiveClientLimit,
+          });
+        })
+        .catch(() => {});
+    }
 
-    api<{ items: typeof panelNotifs }>("/v1/merchant/accounts/notifications")
-      .then((n) => setPanelNotifs(n.items ?? []))
-      .catch(() => {});
+    if (has("accounts.view")) {
+      api<{ items: typeof panelNotifs }>("/v1/merchant/accounts/notifications")
+        .then((n) => setPanelNotifs(n.items ?? []))
+        .catch(() => {});
+    }
   };
 
   const pollScreenPop = () => {
+    if (!me || me.role === "reseller" || me.role === "sub_reseller" || me.role === "retailer") return;
+    if (!(me.role === "merchant" || me.permissions.includes("tickets.view") || me.permissions.includes("clients.view"))) return;
     api<typeof screenPop>("/v1/merchant/cti/screen-pop/active")
       .then((r) => {
         setScreenPop(r);
@@ -363,8 +374,10 @@ function ShellInner({ children }: { children: ReactNode }) {
   useEffect(() => {
     const savedCol = typeof window !== "undefined" && localStorage.getItem("isp_sidebar_collapsed") === "1";
     if (savedCol) setSidebarCollapsed(true);
+    if (!me) return;
     loadContext();
     const onAlertsUpdated = () => {
+      if (!(me.role === "merchant" || me.permissions.includes("mikrotik.view") || me.permissions.includes("olt.view"))) return;
       api<{ summary: { activeAlerts: number; critical: number } }>("/v1/merchant/alerts")
         .then((a) => {
           setActiveAlertsCount(a.summary.activeAlerts);
@@ -817,6 +830,24 @@ function ShellInner({ children }: { children: ReactNode }) {
               </div>
             </div>
           </header>
+
+          {me?.impersonatingFrom && (
+            <div className="banner" style={{ margin: "10px 20px 0", borderColor: "var(--amber)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <span>
+                <strong>{t(lang, "impersonatingBanner")}:</strong> {me.name} ({me.role})
+              </span>
+              <button
+                type="button"
+                className="sc-btn primary"
+                onClick={async () => {
+                  await api("/v1/auth/stop-impersonate", { method: "POST" });
+                  window.location.href = "/resellers/";
+                }}
+              >
+                {t(lang, "returnToMerchantBtn")}
+              </button>
+            </div>
+          )}
 
           <main className="content">{children}</main>
         </div>

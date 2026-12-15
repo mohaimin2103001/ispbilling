@@ -3,6 +3,7 @@ import { dhakaToday, matchTransfer, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
+import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
 import { requirePermission } from "../middleware.js";
@@ -788,6 +789,87 @@ platformOps.get("/bandwidth/client/:clientId/live", requirePermission("bandwidth
     };
   });
   return c.json(out);
+});
+
+platformOps.get("/bandwidth/live-stream", requirePermission("bandwidth.view"), async (c) => {
+  const user = c.get("user");
+  const clientId = c.req.query("clientId") || null;
+  const sql = c.get("deps").sql;
+
+  return streamSSE(c, async (stream) => {
+    const prevCounters = new Map<string, { up: number; down: number; ts: number }>();
+    let aborted = false;
+    stream.onAbort(() => {
+      aborted = true;
+    });
+
+    for (let tick = 0; tick < 20 && !aborted; tick++) {
+      const rows = await tenantTx(sql, user, (tx) => tx<{
+        id: string;
+        clientId: string | null;
+        routerName: string | null;
+        uploadBytes: string;
+        downloadBytes: string;
+        rxBps: string | null;
+        txBps: string | null;
+      }[]>`
+        SELECT os.id, os.client_id AS "clientId", r.name AS "routerName",
+               os.upload_bytes::text AS "uploadBytes",
+               os.download_bytes::text AS "downloadBytes",
+               os.rx_bps::text AS "rxBps", os.tx_bps::text AS "txBps"
+        FROM open_sessions os
+        LEFT JOIN routers r ON r.id = os.router_id
+        WHERE (${clientId}::uuid IS NULL OR os.client_id = ${clientId}::uuid)
+          AND r.poll_reachable IS DISTINCT FROM FALSE`);
+
+      const nowMs = Date.now();
+      let totalRxBps = 0;
+      let totalTxBps = 0;
+      let totalUpBytes = 0;
+      let totalDownBytes = 0;
+      let hasRateOrBytes = false;
+
+      for (const r of rows) {
+        const up = Number(r.uploadBytes || 0);
+        const down = Number(r.downloadBytes || 0);
+        totalUpBytes += up;
+        totalDownBytes += down;
+
+        const prev = prevCounters.get(r.id);
+        let dRx = 0;
+        let dTx = 0;
+        if (prev && nowMs > prev.ts) {
+          const dtSec = (nowMs - prev.ts) / 1000;
+          // Handle session counter reset honestly: if counter wrapped/reset (< prev), use current value
+          const deltaDown = down >= prev.down ? down - prev.down : down;
+          const deltaUp = up >= prev.up ? up - prev.up : up;
+          dRx = Math.round((deltaDown * 8) / dtSec);
+          dTx = Math.round((deltaUp * 8) / dtSec);
+        }
+        prevCounters.set(r.id, { up, down, ts: nowMs });
+
+        const dbRx = r.rxBps !== null ? Number(r.rxBps) : null;
+        const dbTx = r.txBps !== null ? Number(r.txBps) : null;
+        if (dRx > 0 || dTx > 0 || dbRx !== null || dbTx !== null || up > 0 || down > 0) {
+          hasRateOrBytes = true;
+        }
+        totalRxBps += dRx > 0 ? dRx : (dbRx ?? 0);
+        totalTxBps += dTx > 0 ? dTx : (dbTx ?? 0);
+      }
+
+      const payload = {
+        ts: new Date(nowMs).toISOString(),
+        hasLiveData: rows.length > 0 && hasRateOrBytes,
+        sessionCount: rows.length,
+        rxBps: rows.length > 0 && hasRateOrBytes ? totalRxBps : null,
+        txBps: rows.length > 0 && hasRateOrBytes ? totalTxBps : null,
+        totalUploadBytes: totalUpBytes,
+        totalDownloadBytes: totalDownBytes,
+      };
+      await stream.writeSSE({ data: JSON.stringify(payload), event: "bandwidth", id: String(tick) });
+      if (tick < 19 && !aborted) await stream.sleep(1500);
+    }
+  });
 });
 
 /* ───────── 6. Customer App & Portal Settings ───────── */

@@ -27,3 +27,24 @@ const BN_DIGITS = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮"
 export function toBanglaDigits(s: string): string {
   return s.replace(/\d/g, (d) => BN_DIGITS[Number(d)] ?? d);
 }
+
+/**
+ * Auto-calculates equivalent months & days for any Advance amount against monthly bill.
+ * Advance never triggers a recharge until a full monthly bill (months >= 1) accumulates.
+ */
+export function calculateAdvanceCoverage(amountPaisa: number, monthlyBillPaisa: number): {
+  months: number;
+  days: number;
+  remainingPaisa: number;
+  fullBillAccumulated: boolean;
+} {
+  const cleanAmt = Math.max(0, Math.round(amountPaisa));
+  const cleanBill = Math.max(0, Math.round(monthlyBillPaisa));
+  if (cleanBill <= 0) {
+    return { months: 0, days: 0, remainingPaisa: cleanAmt, fullBillAccumulated: false };
+  }
+  const months = Math.floor(cleanAmt / cleanBill);
+  const remainingPaisa = cleanAmt % cleanBill;
+  const days = Math.round((remainingPaisa / cleanBill) * 30);
+  return { months, days, remainingPaisa, fullBillAccumulated: months >= 1 };
+}

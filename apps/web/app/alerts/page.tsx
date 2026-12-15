@@ -3,7 +3,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDateTime, formatNum } from "../../lib/format";
+import { formatDateTime, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 interface AlertSummary {
@@ -164,6 +164,8 @@ export default function AlertsPage() {
   }[]>([]);
   const [tab, setTab] = useState<FilterTab>("all");
   const [ackingId, setAckingId] = useState<string | null>(null);
+  const [tgConfigured, setTgConfigured] = useState<boolean | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const canAck = !me || me.role === "merchant" || me.permissions.includes("mikrotik.manage") || me.permissions.includes("olt.manage");
@@ -179,6 +181,7 @@ export default function AlertsPage() {
       .catch((e: Error) => setErr(e.message));
     api<{ items: typeof incidents }>("/v1/merchant/incidents/area-down").then((r) => setIncidents(r.items ?? [])).catch(() => {});
     api<{ items: typeof abnormalBw }>("/v1/merchant/alerts/abnormal-bandwidth").then((r) => setAbnormalBw(r.items ?? [])).catch(() => {});
+    api<{ configured?: boolean }>("/v1/merchant/settings/telegram").then((r) => setTgConfigured(Boolean(r.configured))).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -217,13 +220,32 @@ export default function AlertsPage() {
     <Shell>
       <div className="toolbar" style={{ marginBottom: 14, alignItems: "center" }}>
         <h2 style={{ margin: 0 }}>{t(lang, "alertsTitle")}</h2>
+        {tgConfigured !== null && (
+          <Link href="/settings/?tab=telegram" className={`pill ${tgConfigured ? "green" : "amber"}`} style={{ textDecoration: "none" }}>
+            {tgConfigured ? t(lang, "telegramConfiguredBadge") : t(lang, "telegramNotConfiguredBadge")}
+          </Link>
+        )}
         <div style={{ marginLeft: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="sc-btn primary"
+            onClick={async () => {
+              setNotice(null);
+              const r = await api<{ checkedBuckets: number; triggeredCount: number; telegramConfigured: boolean }>("/v1/merchant/incidents/area-down/evaluate", { method: "POST" });
+              setNotice(`${t(lang, "evaluateNowBtn")}: ${formatNum(r.triggeredCount, lang)} · ${r.telegramConfigured ? t(lang, "telegramConfiguredBadge") : t(lang, "telegramSkippedNotConfiguredNote")}`);
+              load();
+            }}
+          >
+            {t(lang, "evaluateNowBtn")}
+          </button>
+          <Link className="sc-btn" href="/settings/?tab=telegram">{t(lang, "telegramSettingsTitle")}</Link>
           <Link className="sc-btn" href="/olt/">{t(lang, "olt")}</Link>
           <Link className="sc-btn" href="/network-diagram/">{t(lang, "networkDiagramNav")}</Link>
           <Link className="sc-btn" href="/mikrotik/">{t(lang, "mikrotik")}</Link>
         </div>
       </div>
 
+      {notice && <div className="notice" style={{ marginBottom: 12 }}>{notice}</div>}
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
       {/* Part 1: 5 Summary Cards */}
@@ -307,20 +329,35 @@ export default function AlertsPage() {
                     <td>{formatNum(inc.downCount, lang)} / {formatNum(inc.totalCount, lang)}</td>
                     <td>{inc.probableCause ?? "—"}</td>
                     <td>{inc.cutLocation ?? "—"}</td>
-                    <td><span className={`pill ${inc.state === "recovered" ? "green" : inc.state === "acknowledged" ? "gray" : "red"}`}>{inc.state}</span></td>
+                    <td><span className={`pill ${inc.state === "recovered" ? "green" : inc.state === "acknowledged" ? "gray" : "red"}`}>{formatStatusLabel(inc.state, lang)}</span></td>
                     <td>
-                      {inc.state === "open" && canAck && (
-                        <button
-                          type="button"
-                          className="sc-btn"
-                          onClick={async () => {
-                            await api(`/v1/merchant/incidents/area-down/${inc.id}/acknowledge`, { method: "POST" });
-                            load();
-                          }}
-                        >
-                          {t(lang, "ackBtn")}
-                        </button>
-                      )}
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {inc.state === "open" && canAck && (
+                          <button
+                            type="button"
+                            className="sc-btn"
+                            onClick={async () => {
+                              await api(`/v1/merchant/incidents/area-down/${inc.id}/acknowledge`, { method: "POST" });
+                              load();
+                            }}
+                          >
+                            {t(lang, "ackBtn")}
+                          </button>
+                        )}
+                        {inc.state !== "recovered" && canAck && (
+                          <button
+                            type="button"
+                            className="sc-btn"
+                            onClick={async () => {
+                              const r = await api<{ telegramConfigured?: boolean }>(`/v1/merchant/incidents/area-down/${inc.id}/recover`, { method: "POST" });
+                              setNotice(r.telegramConfigured ? t(lang, "tgRecoveryAlertsCheck") + " ✓" : t(lang, "telegramSkippedNotConfiguredNote"));
+                              load();
+                            }}
+                          >
+                            {t(lang, "markRecoveredBtn")}
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}

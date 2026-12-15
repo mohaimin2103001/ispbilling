@@ -155,6 +155,14 @@ export function formatStatusLabel(status: string, lang: Lang = "en"): string {
     unmatched: "Unmatched",
     suspicious: "Suspicious",
     acknowledged: "Acknowledged",
+    recovered: "Recovered",
+    new: "New",
+    good: "Good",
+    issued: "Issued",
+    damaged: "Damaged",
+    scrapped: "Scrapped",
+    medium: "Medium",
+    risk: "Risk",
   };
   const bn: Record<string, string> = {
     blocked: "লকড",
@@ -186,6 +194,14 @@ export function formatStatusLabel(status: string, lang: Lang = "en"): string {
     unmatched: "অমিল",
     suspicious: "সন্দেহজনক",
     acknowledged: "স্বীকৃত",
+    recovered: "পুনরুদ্ধার",
+    new: "নতুন",
+    good: "ভালো",
+    issued: "ইস্যু করা",
+    damaged: "ক্ষতিগ্রস্ত",
+    scrapped: "বাতিল",
+    medium: "মাঝারি",
+    risk: "ঝুঁকিপূর্ণ",
   };
   const map = lang === "bn" ? bn : en;
   return map[status] ?? status;
@@ -195,4 +211,26 @@ export function formatPriorityLabel(priority: string, lang: Lang = "en"): string
   const en: Record<string, string> = { low: "Low", medium: "Medium", high: "High", urgent: "Urgent", critical: "Critical", warning: "Warning", info: "Info" };
   const bn: Record<string, string> = { low: "কম", medium: "মাঝারি", high: "উচ্চ", urgent: "জরুরি", critical: "গুরুতর", warning: "সতর্কতা", info: "তথ্য" };
   return (lang === "bn" ? bn : en)[priority] ?? priority;
+}
+
+/** Single consistent binary GB conversion (1 KB = 1024 B, 1 MB = 1024^2 B, 1 GB = 1024^3 B). */
+export function formatBytes(bytes: number | null | undefined, lang: Lang = "en"): string {
+  const b = Number(bytes ?? 0);
+  if (!Number.isFinite(b) || b <= 0) return `${formatNum(0, lang)} B`;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = b;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  const num = i >= 3 ? Number(v.toFixed(2)) : v >= 10 || i === 0 ? Math.round(v) : Number(v.toFixed(1));
+  return `${formatNum(num, lang)} ${units[i]}`;
+}
+
+export function formatRateBps(bps: number | null | undefined, lang: Lang = "en"): string {
+  if (bps === null || bps === undefined || !Number.isFinite(bps) || bps < 0) return "—";
+  if (bps >= 1_000_000) return `${formatNum(Number((bps / 1_000_000).toFixed(2)), lang)} Mbps`;
+  if (bps >= 1_000) return `${formatNum(Math.round(bps / 1_000), lang)} Kbps`;
+  return `${formatNum(Math.round(bps), lang)} bps`;
 }

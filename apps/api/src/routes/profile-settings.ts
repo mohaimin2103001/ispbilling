@@ -1,5 +1,5 @@
 import { decrypt, encrypt, hashPassword, sha256Hex, verifyPassword } from "@isp/crypto";
-import { appendActivity, enqueue, sendTelegramBotMessage, tenantTx } from "@isp/db";
+import { appendActivity, DEFAULT_THRESHOLDS, enqueue, sendTelegramBotMessage, tenantTx } from "@isp/db";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -945,15 +945,18 @@ profileSettings.get("/settings/telegram", requirePermission("settings.view"), as
         maskedToken = "••••••";
       }
     }
+    const recs = Array.isArray(row?.telegram_recipients) ? row.telegram_recipients : [];
+    const hasChat = recs.some((x: { chatId?: string }) => Boolean(x?.chatId));
     return {
+      configured: Boolean(row?.telegram_bot_token_enc && hasChat),
       hasBotToken: Boolean(row?.telegram_bot_token_enc),
       maskedBotToken: maskedToken,
-      recipients: Array.isArray(row?.telegram_recipients) ? row.telegram_recipients : [],
+      recipients: recs,
       notifyIncident: row?.telegram_notify_incident ?? true,
       notifyUpdate: row?.telegram_notify_update ?? true,
       notifyRecovery: row?.telegram_notify_recovery ?? true,
       notifyAbnormalBw: row?.telegram_notify_abnormal_bw ?? true,
-      thresholds: row?.alert_thresholds ?? {},
+      thresholds: { ...DEFAULT_THRESHOLDS, ...(row?.alert_thresholds ?? {}) },
     };
   });
   return c.json(data);

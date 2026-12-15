@@ -129,7 +129,8 @@ export default function TicketsPage() {
 
   async function create(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const f = new FormData(e.currentTarget);
+    const form = e.currentTarget;
+    const f = new FormData(form);
     const topicVal = selectedTopicId || (f.get("topicId") as string);
     try {
       const payload =
@@ -165,7 +166,7 @@ export default function TicketsPage() {
         json: payload,
       });
       setMsg(`${r.ticketNo} ${t(lang, "ticketCreatedMsg")}${r.recentTickets.length ? ` · ${t(lang, "recentTicketsMsg")} ${formatNum(r.recentTickets.length, lang)}` : ""}`);
-      e.currentTarget.reset();
+      form.reset();
       setBackupAssigneeId("");
       setCompanionIds([]);
       setCreateFiberMeters("");

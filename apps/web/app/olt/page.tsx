@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
@@ -653,8 +653,8 @@ export default function OltPage() {
                   const rxGrade = rxGradeInfo(u.rxPowerDbm, lang);
                   const isExp = expandedOnuId === u.id;
                   return (
-                    <>
-                      <tr key={u.id}>
+                    <Fragment key={u.id}>
+                      <tr>
                         <td>{u.ponPort}</td>
                         <td>{formatNum(u.onuIndex, lang)}</td>
                         <td>
@@ -693,6 +693,7 @@ export default function OltPage() {
                             "—"
                           )}
                           {u.isExtraUser && <span className="pill amber" style={{ marginLeft: 6 }}>{t(lang, "oltExtraUsersTab")}</span>}
+                          {u.disabledOnOlt && <span className="pill red" style={{ marginLeft: 6 }}>{t(lang, "disabledOnOltBadge")}</span>}
                         </td>
                         <td>{u.runState === "online" ? "—" : (u.offlineReason ?? causeText(u.downCause))}</td>
                         <td>
@@ -767,7 +768,7 @@ export default function OltPage() {
                           </td>
                         </tr>
                       )}
-                    </>
+                    </Fragment>
                   );
                 })}
                 {onus.length === 0 && (
