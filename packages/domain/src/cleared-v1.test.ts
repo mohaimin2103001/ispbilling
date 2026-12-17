@@ -36,9 +36,10 @@ describe("Cleared Modules v1 — Money & Billing Rules", () => {
     // Early in Feb (28 days): expires 2026-02-10, paid 2026-02-01 -> +28 days = 2026-03-10
     expect(computeFixedDateRenewal(10, "2026-02-01", "2026-02-10", 1)).toBe("2026-03-10");
 
-    // 2026-12-09 Part 4: cycle 5, current expire 30-12-2026 -> next cycle date is 05-01-2027 regardless of pay day
+    // 2026-12-09 Part 4: active early payment preserves cycle day; expired recharge gives full next cycle (>= 28 days, never +16 days)
     expect(computeFixedDateRenewal(5, "2026-12-20", "2026-12-30", 1)).toBe("2027-01-05");
-    expect(computeFixedDateRenewal(5, "2027-01-02", "2026-12-30", 1)).toBe("2027-01-05");
+    expect(computeFixedDateRenewal(5, "2027-01-02", "2026-12-30", 1)).toBe("2027-02-05");
+    expect(computeFixedDateRenewal(5, "2026-12-20", "2026-12-10", 1)).toBe("2027-02-05");
     expect(computeFixedDateRenewal(31, "2026-01-20", "2026-01-31", 1)).toBe("2026-02-28");
     expect(computeDateToDateRenewal("2026-12-15", "2026-12-20", 1)).toBe("2027-01-20");
   });

@@ -195,23 +195,14 @@ describe("Client Section Backend — Parts 1 to 4 Self-Checks", () => {
     };
     expect(rep.transactions.some((t) => t.receivedBy?.role === "merchant" && t.receivedBy?.panel === "merchant")).toBe(true);
 
-    // Pending import approval flow + 11:59 skip
+    // Direct imports go straight in; dead /pending-imports & /approve-imports endpoints removed (reseller CSV pending stays under /resellers/pending-clients)
     const [pendingRow] = await tenantTx(db.admin, { tenantId }, (tx) => tx<{ id: string }[]>`
       INSERT INTO clients (tenant_id, code, name, phone, pppoe_username, package_id, bill_day, status, due_paisa, expires_on, approval_status, no_expire)
       VALUES (${tenantId}, 'C-99901', 'Pending User', '+8801799999901', 'pend_u1', ${packageId}, 1, 'active', 50000, '2020-01-01', 'pending', true)
       RETURNING id`);
     await tenantTx(db.admin, { tenantId }, (tx) => runAutoExpire1159(tx, tenantId, "2026-12-06"));
-    const pendList = await (await app.request("/v1/merchant/clients/pending-imports", { headers: h })).json() as {
-      items: { id: string }[];
-    };
-    expect(pendList.items.some((x) => x.id === pendingRow!.id)).toBe(true);
-
-    const appRes = await (await app.request("/v1/merchant/clients/approve-imports", {
-      method: "POST",
-      headers: h,
-      body: JSON.stringify({ clientIds: [pendingRow!.id] }),
-    })).json() as { approvedCount: number };
-    expect(appRes.approvedCount).toBe(1);
+    expect((await app.request("/v1/merchant/clients/pending-imports", { headers: h })).status).toBe(404);
+    expect((await app.request("/v1/merchant/clients/approve-imports", { method: "POST", headers: h, body: JSON.stringify({ clientIds: [pendingRow!.id] }) })).status).toBe(404);
 
     // Bulk Data update reports unmatched
     const bd = await (await app.request("/v1/merchant/clients/bulk-data", {

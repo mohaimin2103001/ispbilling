@@ -1,4 +1,4 @@
-import { computeTotp, generateKey } from "@isp/crypto";
+import { generateKey } from "@isp/crypto";
 import { seedDemoMerchant, tenantTx } from "@isp/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
@@ -186,23 +186,15 @@ describe("Merchant Profile, Payment Settings & Total Collection — Acceptance T
     expect(extras.json.items.some((x: any) => x.code === "extra_branch" && Number(x.pricePaisa) === 0)).toBe(true);
     expect(extras.json.items.some((x: any) => x.code === "white_label" && Number(x.pricePaisa) === 500000)).toBe(true);
 
-    // 2FA setup, enable, login with TOTP, and disable
-    const tfaSetup = await call("POST", "/v1/auth/2fa/setup", { token });
-    expect(tfaSetup.status).toBe(200);
-    const code = computeTotp(tfaSetup.json.secret, Math.floor(Date.now() / 30_000));
-    const tfaEnable = await call("POST", "/v1/auth/2fa/enable", { token, body: { code } });
-    expect(tfaEnable.status).toBe(200);
+    // Dead 2FA endpoints removed; password-only login works directly
+    expect((await call("POST", "/v1/auth/2fa/setup", { token })).status).toBe(404);
+    expect((await call("POST", "/v1/auth/2fa/enable", { token, body: { code: "000000" } })).status).toBe(404);
+    expect((await call("POST", "/v1/auth/2fa/disable", { token, body: { password: "DemoMerchant!2026", code: "000000" } })).status).toBe(404);
 
     // Point 28: Password-only login succeeds directly with no 2FA prompt gate
     const loginPwOnly = await call("POST", "/v1/auth/login", {
       body: { email: "owner@profacc.test", password: "DemoMerchant!2026", rememberMe: true },
     });
     expect(loginPwOnly.status).toBe(200);
-
-    const tfaDisable = await call("POST", "/v1/auth/2fa/disable", {
-      token: loginPwOnly.json.token,
-      body: { password: "DemoMerchant!2026", code },
-    });
-    expect(tfaDisable.status).toBe(200);
   });
 });

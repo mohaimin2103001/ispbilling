@@ -1,4 +1,4 @@
-import { addExpense, appendActivity, createItemType, DEFAULT_SMS_TEMPLATES, expenseMonth, getCashBalancePaisa, markSmsFailed, monthlyProfitReport, monthSummary, moveStock, profitByType, queueSms, sendTemplated, SMS_TEMPLATE_VARIABLES, stockReport, tenantTx, walletBalance } from "@isp/db";
+import { addExpense, appendActivity, createItemType, DEFAULT_SMS_TEMPLATES, expenseMonth, getCashBalancePaisa, markSmsFailed, monthlyProfitReport, monthSummary, moveStock, profitByType, queueSms, queueVoiceSms, sendTemplated, SMS_TEMPLATE_VARIABLES, stockReport, tenantTx, walletBalance } from "@isp/db";
 import { renderTemplate, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -12,7 +12,7 @@ const dup = (e: unknown) => {
   throw e;
 };
 const fail = (e: Error): never => {
-  if (/insufficient/.test(e.message)) throw new HTTPException(422, { message: e.message });
+  if (/insufficient|disabled/.test(e.message)) throw new HTTPException(422, { message: e.message });
   if (/not found|invalid|2 levels|empty/.test(e.message)) throw new HTTPException(422, { message: e.message });
   throw e;
 };
@@ -294,7 +294,12 @@ accounts.get("/summary", requirePermission("accounts.view"), zValidator("query",
 /* ───────── SMS ───────── */
 export const sms = new Hono<AppEnv>();
 
-sms.get("/wallet", requirePermission("sms.view"), async (c) =>
+sms.get("/wallet", requirePermission("sms.view"), async (c) => {
+  const w = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => walletBalance(tx));
+  return c.json({ balancePaisa: w.balancePaisa, ratePaisa: w.ratePaisa });
+});
+
+sms.get("/wallet/summary", requirePermission("sms.view"), async (c) =>
   c.json(await tenantTx(c.get("deps").sql, c.get("user"), (tx) => walletBalance(tx))));
 
 sms.get("/messages", requirePermission("sms.view"), async (c) =>
@@ -362,3 +367,208 @@ sms.post("/send-template", requirePermission("sms.send"), zValidator("json", z.o
 export async function smsDeliveryFailed(sql: Parameters<typeof tenantTx>[0], tenantId: string, messageId: string) {
   return tenantTx(sql, { tenantId }, (tx) => markSmsFailed(tx, tenantId, messageId));
 }
+
+/* ─── Voice SMS (Item 3) ─── */
+sms.get("/voice/config", requirePermission("sms.view"), async (c) => {
+  const row = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
+    const [r] = await tx`
+      SELECT voice_enabled AS "voiceEnabled", voice_rate_paisa AS "voiceRatePaisa",
+             audio_mode AS "audioMode", audio_filename AS "audioFilename",
+             audio_mime AS "audioMime", audio_data_url AS "audioDataUrl",
+             remind_before_expiry AS "remindBeforeExpiry", before_days AS "beforeDays",
+             remind_after_expiry AS "remindAfterExpiry", after_days AS "afterDays",
+             due_voice_enabled AS "dueVoiceEnabled", reseller_voice_enabled AS "resellerVoiceEnabled"
+      FROM sms_voice_configs`;
+    return r ?? {
+      voiceEnabled: false,
+      voiceRatePaisa: 60,
+      audioMode: "system_default",
+      audioFilename: null,
+      audioMime: null,
+      audioDataUrl: null,
+      remindBeforeExpiry: true,
+      beforeDays: 3,
+      remindAfterExpiry: false,
+      afterDays: 2,
+      dueVoiceEnabled: false,
+      resellerVoiceEnabled: false,
+    };
+  });
+  return c.json(row);
+});
+
+sms.put(
+  "/voice/config",
+  requirePermission("sms.manage"),
+  zValidator("json", z.object({
+    voiceEnabled: z.boolean(),
+    voiceRatePaisa: z.number().int().min(0).max(5000).optional(),
+    audioMode: z.enum(["system_default", "uploaded"]).default("system_default"),
+    audioFilename: z.string().max(120).nullable().optional(),
+    audioMime: z.string().max(60).nullable().optional(),
+    audioDataUrl: z.string().max(1_500_000).nullable().optional(),
+    remindBeforeExpiry: z.boolean().default(true),
+    beforeDays: z.number().int().min(1).max(7).default(3),
+    remindAfterExpiry: z.boolean().default(false),
+    afterDays: z.number().int().min(1).max(7).default(2),
+    dueVoiceEnabled: z.boolean().default(false),
+    resellerVoiceEnabled: z.boolean().default(false),
+  })),
+  async (c) => {
+    const u = c.get("user");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, u, async (tx) => {
+      await tx`
+        INSERT INTO sms_voice_configs (
+          tenant_id, voice_enabled, voice_rate_paisa, audio_mode, audio_filename, audio_mime, audio_data_url,
+          remind_before_expiry, before_days, remind_after_expiry, after_days, due_voice_enabled, reseller_voice_enabled, updated_at
+        )
+        VALUES (
+          ${u.tenantId}, ${b.voiceEnabled}, ${b.voiceRatePaisa ?? 60}, ${b.audioMode},
+          ${b.audioFilename ?? null}, ${b.audioMime ?? null}, ${b.audioDataUrl ?? null},
+          ${b.remindBeforeExpiry}, ${b.beforeDays}, ${b.remindAfterExpiry}, ${b.afterDays},
+          ${b.dueVoiceEnabled}, ${b.resellerVoiceEnabled}, now()
+        )
+        ON CONFLICT (tenant_id) DO UPDATE SET
+          voice_enabled = EXCLUDED.voice_enabled,
+          voice_rate_paisa = EXCLUDED.voice_rate_paisa,
+          audio_mode = EXCLUDED.audio_mode,
+          audio_filename = COALESCE(EXCLUDED.audio_filename, sms_voice_configs.audio_filename),
+          audio_mime = COALESCE(EXCLUDED.audio_mime, sms_voice_configs.audio_mime),
+          audio_data_url = COALESCE(EXCLUDED.audio_data_url, sms_voice_configs.audio_data_url),
+          remind_before_expiry = EXCLUDED.remind_before_expiry,
+          before_days = EXCLUDED.before_days,
+          remind_after_expiry = EXCLUDED.remind_after_expiry,
+          after_days = EXCLUDED.after_days,
+          due_voice_enabled = EXCLUDED.due_voice_enabled,
+          reseller_voice_enabled = EXCLUDED.reseller_voice_enabled,
+          updated_at = now()`;
+      await appendActivity(tx, u.tenantId, {
+        actorId: u.userId,
+        action: "sms.voice_config_updated",
+        entity: "sms_voice_config",
+        entityId: u.tenantId,
+        diff: { voiceEnabled: b.voiceEnabled, beforeDays: b.beforeDays, afterDays: b.afterDays, audioMode: b.audioMode },
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+sms.get("/voice/logs", requirePermission("sms.view"), async (c) => {
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT id, to_phone AS "toPhone", recipient_name AS "recipientName", trigger_type AS "triggerType",
+           audio_source AS "audioSource", duration_sec AS "durationSec", cost_paisa AS "costPaisa",
+           status, created_at AS "createdAt"
+    FROM sms_voice_logs ORDER BY created_at DESC LIMIT 100`);
+  return c.json({ items });
+});
+
+sms.post(
+  "/voice/send",
+  requirePermission("sms.send"),
+  zValidator("json", z.object({
+    to: z.string().max(20),
+    recipientName: z.string().max(100).optional(),
+    triggerType: z.enum(["manual", "before_expiry", "after_expiry", "due_voice", "reseller_voice"]).default("manual"),
+    targetRole: z.enum(["client", "reseller", "employee", "bill_confirmation"]).optional(),
+  })),
+  async (c) => {
+    const u = c.get("user");
+    const b = c.req.valid("json");
+    if (b.targetRole === "employee" || b.targetRole === "bill_confirmation") {
+      throw new HTTPException(400, { message: "Voice calls are never sent for bill confirmation or employees" });
+    }
+    const out = await tenantTx(c.get("deps").sql, u, (tx) =>
+      queueVoiceSms(tx, u.tenantId, u.userId, {
+        to: b.to,
+        recipientName: b.recipientName ?? null,
+        triggerType: b.triggerType,
+      }),
+    ).catch(fail);
+    return c.json(out, 201);
+  },
+);
+
+sms.post("/voice/run-reminders", requirePermission("sms.send"), async (c) => {
+  const u = c.get("user");
+  const out = await tenantTx(c.get("deps").sql, u, async (tx) => {
+    const [vc] = await tx<{
+      voice_enabled: boolean;
+      remind_before_expiry: boolean;
+      before_days: number;
+      remind_after_expiry: boolean;
+      after_days: number;
+      due_voice_enabled: boolean;
+      reseller_voice_enabled: boolean;
+    }[]>`SELECT voice_enabled, remind_before_expiry, before_days, remind_after_expiry, after_days, due_voice_enabled, reseller_voice_enabled FROM sms_voice_configs WHERE tenant_id = ${u.tenantId}`;
+    if (!vc?.voice_enabled) return { sent: 0, stoppedReason: "voice_disabled" };
+
+    let sent = 0;
+    let stoppedReason: string | null = null;
+    if (vc.remind_before_expiry) {
+      const beforeClients = await tx<{ id: string; name: string; phone: string }[]>`
+        SELECT id, name, phone FROM clients
+        WHERE deleted_at IS NULL AND client_type <> 'free' AND expires_on = ((now() AT TIME ZONE 'Asia/Dhaka')::date + ${vc.before_days}::int)
+        LIMIT 25`;
+      for (const cl of beforeClients) {
+        try {
+          await queueVoiceSms(tx, u.tenantId, u.userId, { to: cl.phone, recipientName: cl.name, clientId: cl.id, triggerType: "before_expiry" });
+          sent++;
+        } catch (ex) {
+          stoppedReason = ex instanceof Error ? ex.message : "insufficient voice balance";
+          break;
+        }
+      }
+    }
+    if (!stoppedReason && vc.remind_after_expiry) {
+      const afterClients = await tx<{ id: string; name: string; phone: string }[]>`
+        SELECT id, name, phone FROM clients
+        WHERE deleted_at IS NULL AND client_type <> 'free' AND expires_on = ((now() AT TIME ZONE 'Asia/Dhaka')::date - ${vc.after_days}::int)
+        LIMIT 25`;
+      for (const cl of afterClients) {
+        try {
+          await queueVoiceSms(tx, u.tenantId, u.userId, { to: cl.phone, recipientName: cl.name, clientId: cl.id, triggerType: "after_expiry" });
+          sent++;
+        } catch (ex) {
+          stoppedReason = ex instanceof Error ? ex.message : "insufficient voice balance";
+          break;
+        }
+      }
+    }
+    if (!stoppedReason && vc.due_voice_enabled) {
+      const dueClients = await tx<{ id: string; name: string; phone: string }[]>`
+        SELECT id, name, phone FROM clients
+        WHERE deleted_at IS NULL AND client_type <> 'free' AND due_paisa > 0
+        LIMIT 25`;
+      for (const cl of dueClients) {
+        try {
+          await queueVoiceSms(tx, u.tenantId, u.userId, { to: cl.phone, recipientName: cl.name, clientId: cl.id, triggerType: "due_voice" });
+          sent++;
+        } catch (ex) {
+          stoppedReason = ex instanceof Error ? ex.message : "insufficient voice balance";
+          break;
+        }
+      }
+    }
+    if (!stoppedReason && vc.reseller_voice_enabled) {
+      const resellersDue = await tx<{ id: string; name: string; phone: string | null }[]>`
+        SELECT u2.id, u2.name, u2.phone FROM users u2
+        JOIN reseller_profiles rp ON rp.user_id = u2.id
+        WHERE u2.active = true AND u2.phone IS NOT NULL AND rp.due_paisa > 0
+        LIMIT 25`;
+      for (const rs of resellersDue) {
+        if (!rs.phone) continue;
+        try {
+          await queueVoiceSms(tx, u.tenantId, u.userId, { to: rs.phone, recipientName: rs.name, resellerId: rs.id, triggerType: "reseller_voice" });
+          sent++;
+        } catch (ex) {
+          stoppedReason = ex instanceof Error ? ex.message : "insufficient voice balance";
+          break;
+        }
+      }
+    }
+    return { sent, stoppedReason };
+  });
+  return c.json(out);
+});

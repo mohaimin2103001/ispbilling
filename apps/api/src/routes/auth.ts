@@ -1,15 +1,9 @@
 import { isResellerRole } from "@isp/authz";
 import {
-  buildTotpUri,
-  decrypt,
-  encrypt,
-  generateBackupCodes,
-  generateTotpSecret,
   hashPassword,
   newSessionToken,
   sha256Hex,
   verifyPassword,
-  verifyTotp,
 } from "@isp/crypto";
 import { appendActivity, tenantTx } from "@isp/db";
 import { zValidator } from "@hono/zod-validator";
@@ -19,7 +13,6 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
 import { permissionsFor, requireAuth, SESSION_COOKIE } from "../middleware.js";
-import { tenantDek } from "../secrets.js";
 
 const SESSION_DAYS = 7;
 const REMEMBER_SESSION_DAYS = 30;
@@ -237,76 +230,7 @@ auth.post("/logout", requireAuth, async (c) => {
   return c.json({ ok: true });
 });
 
-/* ───────── 2FA, Active Sessions & Login History ───────── */
-auth.post("/2fa/setup", requireAuth, async (c) => {
-  const u = c.get("user");
-  const { sql, kek } = c.get("deps");
-  const secret = generateTotpSecret();
-  const backupCodes = generateBackupCodes(8);
-  const backupHashes = backupCodes.map((code) => sha256Hex(code));
-
-  await tenantTx(sql, u, async (tx) => {
-    const dek = await tenantDek(tx, u.tenantId, kek);
-    const enc = encrypt(secret, dek);
-    await tx`
-      INSERT INTO user_2fa (user_id, tenant_id, totp_secret_enc, enabled, backup_codes_hash)
-      VALUES (${u.userId}, ${u.tenantId}, ${enc}, false, ${backupHashes})
-      ON CONFLICT (user_id) DO UPDATE SET totp_secret_enc = EXCLUDED.totp_secret_enc, enabled = false, backup_codes_hash = EXCLUDED.backup_codes_hash`;
-  });
-
-  return c.json({
-    secret,
-    otpauthUri: buildTotpUri(secret, u.name),
-    backupCodes,
-  });
-});
-
-auth.post(
-  "/2fa/enable",
-  requireAuth,
-  zValidator("json", z.object({ code: z.string().trim().min(6).max(6) })),
-  async (c) => {
-    const u = c.get("user");
-    const { code } = c.req.valid("json");
-    const { sql, kek } = c.get("deps");
-    await tenantTx(sql, u, async (tx) => {
-      const [row] = await tx<{ totp_secret_enc: Buffer }[]>`SELECT totp_secret_enc FROM user_2fa WHERE user_id = ${u.userId}`;
-      if (!row) throw new HTTPException(400, { message: "2fa not set up" });
-      const dek = await tenantDek(tx, u.tenantId, kek);
-      const secret = decrypt(row.totp_secret_enc, dek).toString("utf8");
-      if (!verifyTotp(secret, code)) throw new HTTPException(400, { message: "invalid 2fa code" });
-      await tx`UPDATE user_2fa SET enabled = true WHERE user_id = ${u.userId}`;
-      await appendActivity(tx, u.tenantId, { actorId: u.userId, action: "auth.2fa_enabled", entity: "user", entityId: u.userId });
-    });
-    return c.json({ ok: true, enabled: true });
-  },
-);
-
-auth.post(
-  "/2fa/disable",
-  requireAuth,
-  zValidator("json", z.object({ password: z.string().min(1), code: z.string().trim().min(6).max(6) })),
-  async (c) => {
-    const u = c.get("user");
-    const { password, code } = c.req.valid("json");
-    const { sql, kek } = c.get("deps");
-    await tenantTx(sql, u, async (tx) => {
-      const [usr] = await tx<{ password_hash: string }[]>`SELECT password_hash FROM users WHERE id = ${u.userId}`;
-      if (!usr || !(await verifyPassword(password, usr.password_hash))) {
-        throw new HTTPException(403, { message: "invalid password" });
-      }
-      const [row] = await tx<{ totp_secret_enc: Buffer; enabled: boolean }[]>`
-        SELECT totp_secret_enc, enabled FROM user_2fa WHERE user_id = ${u.userId}`;
-      if (!row?.enabled) throw new HTTPException(400, { message: "2fa is not enabled" });
-      const dek = await tenantDek(tx, u.tenantId, kek);
-      const secret = decrypt(row.totp_secret_enc, dek).toString("utf8");
-      if (!verifyTotp(secret, code)) throw new HTTPException(400, { message: "invalid 2fa code" });
-      await tx`UPDATE user_2fa SET enabled = false WHERE user_id = ${u.userId}`;
-      await appendActivity(tx, u.tenantId, { actorId: u.userId, action: "auth.2fa_disabled", entity: "user", entityId: u.userId });
-    });
-    return c.json({ ok: true, enabled: false });
-  },
-);
+/* ───────── Active Sessions & Login History (2FA removed per spec) ───────── */
 
 auth.get("/sessions", requireAuth, async (c) => {
   const u = c.get("user");

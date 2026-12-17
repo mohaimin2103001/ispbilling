@@ -104,6 +104,9 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
   if (!client) throw new Error("client not found");
 
   const monthlyBillPaisa = Math.max(0, Number(client.price_paisa) - Number(client.discount_paisa) - (p.discountPaisa ?? 0));
+  if ((p.discountPaisa ?? 0) > Math.max(0, Number(client.price_paisa) - Number(client.discount_paisa))) {
+    throw new RangeError("Discount cannot exceed the bill");
+  }
 
   // Open invoices: oldest earlier months = priorDue; latest open = currentMonthBill
   const openInvoices = await tx<{ id: string; due_paisa: string; period: string }[]>`
@@ -909,7 +912,10 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
       LIMIT 1`;
     if (!cpn) throw new Error("Invalid or expired coupon code");
     if (monthlyBill < Number(cpn.min_bill_paisa)) throw new Error("Bill does not meet coupon minimum");
-    couponDiscount = Math.min(monthlyBill, Number(cpn.discount_paisa));
+    if (Number(cpn.discount_paisa) > monthlyBill) {
+      throw new RangeError("Coupon discount cannot exceed the monthly bill");
+    }
+    couponDiscount = Number(cpn.discount_paisa);
     appliedCoupon = cpn.code;
   } else if (p.voucherCode && p.voucherCode.trim()) {
     const vRes = await redeemOfferVoucher(tx, {
@@ -927,7 +933,10 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
   }
 
   // Point 20 & §6.1: Coupon/Discount once, then VAT = (Bill - Discount) * vat_percent when VAT enabled (> 0)
-  const discountPaisa = couponDiscount > 0 ? couponDiscount : Math.min(monthlyBill, p.manualDiscountPaisa ?? 0);
+  if ((p.manualDiscountPaisa ?? 0) > monthlyBill) {
+    throw new RangeError("Discount cannot exceed the bill");
+  }
+  const discountPaisa = couponDiscount > 0 ? couponDiscount : (p.manualDiscountPaisa ?? 0);
   const subtotalAfterDiscount = Math.max(0, monthlyBill - discountPaisa);
   const [mpVat] = await tx<{ vat_enabled: boolean; vat_percent: string }[]>`
     SELECT COALESCE(vat_enabled, false) AS vat_enabled, COALESCE(vat_percent, 0)::text AS vat_percent

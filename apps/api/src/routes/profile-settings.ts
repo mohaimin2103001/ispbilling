@@ -5,7 +5,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { requirePermission } from "../middleware.js";
+import { requireAnyPermission, requirePermission } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
 export const profileSettings = new Hono<AppEnv>();
@@ -320,21 +320,28 @@ profileSettings.get("/client-app/info", requirePermission("settings.view"), asyn
 
 /* ───────── B. Settings (Invoice, Payment, Currency/Language, Extra Services) ───────── */
 
-profileSettings.get("/settings/invoice", requirePermission("settings.view"), async (c) => {
+profileSettings.get("/settings/invoice", requireAnyPermission("settings.view", "billing.collect"), async (c) => {
   const user = c.get("user");
-  if (user.role !== "merchant") {
-    throw new HTTPException(403, { message: "Only Merchant can view Invoice settings" });
-  }
   const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    await ensureProfileRow(tx, user.tenantId, user.userId);
+    if (user.role === "merchant") {
+      await ensureProfileRow(tx, user.tenantId, user.userId);
+    }
     return tx`
-      SELECT invoice_show_logo AS "showLogo", invoice_show_address AS "showAddress",
-             invoice_show_mobile AS "showMobile", invoice_footer_note AS "footerNote",
-             COALESCE(vat_enabled, false) AS "vatEnabled",
-             vat_percent::float AS "vatPercent"
-      FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
+      SELECT COALESCE(mp.invoice_show_logo, true) AS "showLogo",
+             COALESCE(mp.invoice_show_address, true) AS "showAddress",
+             COALESCE(mp.invoice_show_mobile, true) AS "showMobile",
+             COALESCE(mp.invoice_footer_note, '') AS "footerNote",
+             COALESCE(mp.vat_enabled, false) AS "vatEnabled",
+             COALESCE(mp.vat_percent, 0)::float AS "vatPercent",
+             COALESCE(t.partial_due_cap_paisa, 20000)::bigint AS "partialDueCapPaisa"
+      FROM tenants t
+      LEFT JOIN merchant_profiles mp ON mp.tenant_id = t.id
+      WHERE t.id = ${user.tenantId}`;
   });
-  return c.json(row);
+  return c.json({
+    ...row,
+    partialDueCapPaisa: Number(row?.partialDueCapPaisa ?? 20000),
+  });
 });
 
 profileSettings.patch(

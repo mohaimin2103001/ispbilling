@@ -265,6 +265,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [routers, setRouters] = useState<{ id: string; name: string; host: string }[]>([]);
   const [pppoeUsername, setPppoeUsername] = useState("");
   const [pppoePassword, setPppoePassword] = useState("");
+  const [showShortPass, setShowShortPass] = useState(false);
   const [fullName, setFullName] = useState("");
   const [phone, setPhone] = useState("");
   const [packageId, setPackageId] = useState("");
@@ -423,8 +424,12 @@ function ShellInner({ children }: { children: ReactNode }) {
     if (typeof window !== "undefined") localStorage.setItem("isp_sidebar_collapsed", next ? "1" : "0");
   };
 
-  const switchBranch = async (branchId: string) => {
-    await api("/v1/merchant/branches/enter", { method: "POST", json: { branchId } });
+  const switchBranch = async (branchId: string | null) => {
+    if (branchId === null) {
+      await api("/v1/merchant/branches/exit", { method: "POST" });
+    } else {
+      await api("/v1/merchant/branches/enter", { method: "POST", json: { branchId } });
+    }
     setMenuOpen(false);
     setBranchSubOpen(false);
     window.location.reload();
@@ -479,7 +484,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         })
         .catch(() => {});
     }
-    if (routers.length === 0) {
+    if (routers.length === 0 && (me?.role === "merchant" || me?.permissions.includes("mikrotik.view"))) {
       api<{ items: typeof routers }>("/v1/merchant/routers")
         .then((r) => {
           setRouters(r.items);
@@ -522,7 +527,55 @@ function ShellInner({ children }: { children: ReactNode }) {
   };
 
   const isReseller = me?.role === "reseller" || me?.role === "sub_reseller" || me?.role === "retailer";
-  const currentBranchName = branches.find((b) => b.id === currentBranchId)?.name ?? "Main Branch";
+  const hasPerm = (p: string) => !me || me.role === "merchant" || me.permissions.includes(p);
+  const canSeeGroup = (g: NavGroup): boolean => {
+    if (!me || me.role === "merchant") return true;
+    if (g.id === "dashboard") return hasPerm("dashboard.view");
+    if (g.id === "clients") return hasPerm("clients.view");
+    if (g.id === "billing") return hasPerm("billing.view") || hasPerm("billing.collect") || hasPerm("collection.view");
+    if (g.id === "network") {
+      return hasPerm("mikrotik.view") || hasPerm("olt.view") || hasPerm("packages.view") || hasPerm("bandwidth.view") || hasPerm("iplog.view") || hasPerm("settings.view");
+    }
+    if (g.id === "tickets") return hasPerm("tickets.view");
+    if (g.id === "schedule") return hasPerm("schedule.view");
+    if (g.id === "expiry") return hasPerm("billing.view");
+    if (g.id === "resellers") return !isReseller && hasPerm("resellers.view");
+    if (g.id === "employees") return hasPerm("employees.view");
+    if (g.id === "accounts") return hasPerm("accounts.view");
+    if (g.id === "assets") return hasPerm("assets.view");
+    if (g.id === "call_center") return !isReseller && hasPerm("clients.view");
+    if (g.id === "portal") return hasPerm("settings.view");
+    if (g.id === "sms") return hasPerm("sms.view");
+    if (g.id === "inventory") return hasPerm("inventory.view");
+    if (g.id === "activity") return hasPerm("activity.view");
+    if (g.id === "settings") return hasPerm("settings.view");
+    return false;
+  };
+  const visibleChildren = (g: NavGroup): NavChild[] => {
+    if (!g.children) return [];
+    if (!me || me.role === "merchant") return g.children;
+    return g.children.filter((ch) => {
+      if (ch.href.startsWith("/mikrotik/")) return hasPerm("mikrotik.view");
+      if (ch.href.startsWith("/packages/")) return hasPerm("packages.view");
+      if (ch.href.startsWith("/olt/")) return hasPerm("olt.view");
+      if (ch.href.startsWith("/network-diagram/")) return hasPerm("olt.view");
+      if (ch.href.startsWith("/gis-map/")) return !isReseller && (hasPerm("mikrotik.view") || hasPerm("clients.view"));
+      if (ch.href.startsWith("/online/")) return hasPerm("clients.view");
+      if (ch.href.startsWith("/hierarchy/")) return hasPerm("settings.view");
+      if (ch.href.startsWith("/bandwidth/")) return hasPerm("bandwidth.view");
+      if (ch.href.startsWith("/alerts/")) return hasPerm("mikrotik.view") || hasPerm("olt.view");
+      if (ch.href.startsWith("/ip-logs/")) return hasPerm("iplog.view");
+      if (ch.href === "/payments/") return hasPerm("payments.unmatched.manage");
+      if (ch.href === "/vouchers/") return hasPerm("vouchers.manage") || hasPerm("vouchers.unlock");
+      if (ch.href.includes("tab=resellers")) return !isReseller && hasPerm("resellers.view");
+      if (ch.href.includes("tab=deposits")) return !isReseller && hasPerm("collection.view");
+      if (ch.href.includes("tab=vat") || ch.href.includes("tab=refunds")) return hasPerm("billing.view");
+      return true;
+    });
+  };
+  const currentBranchName = currentBranchId
+    ? (branches.find((b) => b.id === currentBranchId)?.name ?? "Main Branch")
+    : (lang === "bn" ? "সব ব্রাঞ্চ" : "All Branches");
   const otherBranches = branches.filter((b) => b.id !== currentBranchId);
   const initials = (bizName || me?.name || "AN").slice(0, 2).toUpperCase();
   const unreadPanelNotifs = panelNotifs.filter((n) => !n.readAt).length;
@@ -543,7 +596,7 @@ function ShellInner({ children }: { children: ReactNode }) {
       <div className="app">
         <aside className={`sidebar${sidebarCollapsed ? " collapsed" : ""}`}>
           <nav className="nav">
-            {NAV_GROUPS.map((g) => {
+            {NAV_GROUPS.filter((g) => canSeeGroup(g)).map((g) => {
               if (!g.children) {
                 const active = pathname === g.href;
                 return (
@@ -558,7 +611,9 @@ function ShellInner({ children }: { children: ReactNode }) {
                   </Link>
                 );
               }
-              const groupActive = g.children.some((ch) => isChildActive(ch.href));
+              const kids = visibleChildren(g);
+              if (kids.length === 0) return null;
+              const groupActive = kids.some((ch) => isChildActive(ch.href));
               const isOpen = openGroup === g.id;
               return (
                 <div key={g.id} className="nav-group">
@@ -582,7 +637,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                   </button>
                   {isOpen && !sidebarCollapsed && (
                     <div className="nav-sub">
-                      {g.children.map((ch) => (
+                      {kids.map((ch) => (
                         <Link
                           key={ch.href + ch.key}
                           href={ch.href}
@@ -662,7 +717,7 @@ function ShellInner({ children }: { children: ReactNode }) {
             </div>
 
             <div className="topbar-right">
-              <Link className="icon-btn" href="/tickets/" title={t(lang, "supportTicket")}>🎫</Link>
+              {hasPerm("tickets.view") && <Link className="icon-btn" href="/tickets/" title={t(lang, "supportTicket")}>🎫</Link>}
 
               <div className="lang-pill">
                 <button type="button" className={lang === "en" ? "active" : ""} onClick={() => setLanguage("en")}>EN</button>
@@ -682,11 +737,13 @@ function ShellInner({ children }: { children: ReactNode }) {
               </button>
 
               {/* Point 15: Short Add directly on + button */}
-              <button type="button" className="icon-btn green" title={t(lang, "lessInfoTitle")} onClick={openAddModal}>+</button>
+              {hasPerm("clients.create") && <button type="button" className="icon-btn green" title={t(lang, "lessInfoTitle")} onClick={openAddModal}>+</button>}
 
-              <Link className="sms-pill" style={{ textDecoration: "none" }} href="/sms/">
-                {t(lang, "smsBalance")} : {smsBalancePaisa !== null ? formatMoney(smsBalancePaisa, lang) : "—"}
-              </Link>
+              {!isReseller && hasPerm("sms.view") && (
+                <Link className="sms-pill" style={{ textDecoration: "none" }} href="/sms/">
+                  {t(lang, "smsBalance")} : {smsBalancePaisa !== null ? formatMoney(smsBalancePaisa, lang) : "—"}
+                </Link>
+              )}
 
               <div style={{ position: "relative" }}>
                 <button type="button" className="icon-btn" onClick={() => { setNotifOpen(!notifOpen); setMenuOpen(false); }}>
@@ -753,18 +810,16 @@ function ShellInner({ children }: { children: ReactNode }) {
                       </div>
                     </div>
 
-                    {/* Points 45, 51, 52: Only Current Branch + Switch Branch (2 = direct click toggle; >2 = arrow submenu) + Add Branch inside */}
+                    {/* Points 45, 51, 52: Only Current Branch + Switch Branch + All Branches return */}
                     {!isReseller && (
                       <>
-                        {branches.length === 2 && otherBranches[0] ? (
-                          <button type="button" className="pm-item" onClick={() => switchBranch(otherBranches[0]!.id)}>
-                            <span>
-                              <span style={{ fontSize: 11, color: "var(--muted)", display: "block" }}>{t(lang, "switchBranch")}</span>
-                              <strong>{otherBranches[0].name}</strong>
-                            </span>
+                        {me?.role === "merchant" && currentBranchId !== null && (
+                          <button type="button" className="pm-item" onClick={() => void switchBranch(null)}>
+                            <span><strong>{lang === "bn" ? "সব ব্রাঞ্চ (মার্চেন্ট ভিউ)" : "All Branches (Merchant View)"}</strong></span>
                             <span>⇄</span>
                           </button>
-                        ) : branches.length > 2 ? (
+                        )}
+                        {branches.length >= 1 && otherBranches.length >= 1 && (
                           <div>
                             <button type="button" className="pm-item" onClick={() => setBranchSubOpen(!branchSubOpen)}>
                               <span>{t(lang, "switchBranch")}</span>
@@ -784,7 +839,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                               </div>
                             )}
                           </div>
-                        ) : null}
+                        )}
 
                         {me?.role === "merchant" && (
                           <button type="button" className="pm-item" style={{ color: "var(--green-600)", fontWeight: 700 }} onClick={openAddBranchModal}>
@@ -875,8 +930,15 @@ function ShellInner({ children }: { children: ReactNode }) {
               {useCustomClientId && (
                 <label>{t(lang, "clientIdCol")} *<input required value={customClientId} onChange={(e) => setCustomClientId(e.target.value)} /></label>
               )}
-              <label>{t(lang, "pppoeUsername")} *<input required value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} /></label>
-              <label>{t(lang, "pppoePassword")} *<input required type="password" value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} /></label>
+              <label>{t(lang, "pppoeUsername")} *<input required autoComplete="off" value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} /></label>
+              <label>{t(lang, "pppoePassword")} *
+                <div style={{ position: "relative" }}>
+                  <input required type={showShortPass ? "text" : "password"} autoComplete="new-password" value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} style={{ width: "100%", paddingRight: 38 }} />
+                  <button type="button" onClick={() => setShowShortPass((v) => !v)} aria-label="Toggle Password" style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", padding: 4 }}>
+                    {showShortPass ? "🙈" : "👁"}
+                  </button>
+                </div>
+              </label>
               <label>{t(lang, "fullName")} *<input required value={fullName} onChange={(e) => setFullName(e.target.value)} /></label>
               <label>{t(lang, "phone")} *<input required value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+88017..." /></label>
               <label>{t(lang, "mikrotikRouter")}

@@ -28,7 +28,7 @@ import {
   parseCsvMatrix,
   serializeCsvDocument,
 } from "../lib/csv.js";
-import { getBranchScope, requirePermission, sanitizeForReseller } from "../middleware.js";
+import { assertClientInScope, getBranchScope, getResellerScopeIds, requirePermission, sanitizeForReseller } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
 export const clientsV2 = new Hono<AppEnv>();
@@ -127,8 +127,6 @@ clientsV2.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const branchId = getBranchScope(user);
-    const resellerId = user.role === "reseller" ? user.userId : (isResellerRole(user.role) ? null : (b.resellerId ?? null));
-    const subResellerId = user.role === "sub_reseller" ? user.userId : (b.subResellerId ?? null);
     const billDay = b.billDay ?? Number(b.expireDate.slice(8, 10));
 
     let lat: number | null = b.latitude ?? null;
@@ -142,6 +140,25 @@ clientsV2.post(
     }
 
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      let resellerId = user.role === "reseller" ? user.userId : (isResellerRole(user.role) ? null : (b.resellerId ?? null));
+      let subResellerId = b.subResellerId ?? null;
+      if (user.role === "sub_reseller" || user.role === "retailer") {
+        const [meU] = await tx<{ parent_user_id: string | null }[]>`SELECT parent_user_id FROM users WHERE id = ${user.userId}`;
+        resellerId = meU?.parent_user_id ?? user.userId;
+        subResellerId = user.userId;
+      } else if (user.role === "reseller") {
+        if (b.subResellerId) {
+          const [kid] = await tx<{ id: string }[]>`SELECT id FROM users WHERE id = ${b.subResellerId} AND parent_user_id = ${user.userId}`;
+          if (!kid) throw new HTTPException(403, { message: "Forbidden: sub-reseller does not belong to you" });
+        }
+        resellerId = user.userId;
+      }
+      const approvalStatus = isResellerRole(user.role)
+        ? (await (async () => {
+            const [rp] = await tx<{ perm_clients: boolean }[]>`SELECT COALESCE(perm_clients, true) AS perm_clients FROM reseller_profiles WHERE user_id = ${user.userId}`;
+            return rp?.perm_clients === false && !user.permissions.has("reseller.csv_import_direct") ? "pending" : "approved";
+          })())
+        : "approved";
       const [limRow] = await tx<{ cnt: string; max_clients: number }[]>`
         SELECT (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS cnt,
                COALESCE((SELECT client_limit FROM merchant_profiles WHERE tenant_id = ${user.tenantId}), 500) AS max_clients`;
@@ -181,30 +198,36 @@ clientsV2.post(
         throw new HTTPException(400, { message: e.message });
       });
 
+      const initialStatus =
+        b.clientType === "vip" || b.clientType === "free"
+          ? "active"
+          : b.expireDate < dhakaToday()
+            ? "expired"
+            : "active";
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
           tenant_id, branch_id, reseller_id, sub_reseller_id, router_id, pop_id, zone_id, area_id, sub_area,
           code, name, phone, alt_phone, email, address, division, district, thana, pppoe_username,
-          package_id, bill_day, expires_on, grace_days, client_type, billing_system, creation_mode,
+          package_id, bill_day, expires_on, grace_days, status, client_type, billing_system, creation_mode,
           is_mac_user, mac_address, discount_paisa, connection_date, connection_fee_paisa,
           latitude, longitude, google_maps_link,
           nid_enc, nid_last4, photo_data_url, nid_doc_enc, onu_vendor, onu_mac,
-          home_router_vendor, home_router_remote_ip, fiber_meters_used, notes
+          home_router_vendor, home_router_remote_ip, fiber_meters_used, notes, approval_status
         )
         VALUES (
           ${user.tenantId}, ${resolved.branchId ?? branchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null},
           ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${b.subArea ?? null},
           ${code}, ${b.name}, ${b.phone}, ${b.altPhone ?? null}, ${b.email ?? null}, ${b.address ?? null},
           ${b.division ?? null}, ${b.district ?? null}, ${b.thana ?? null},
-          ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate}, ${promiseDays},
-          ${b.clientType}, ${b.billingSystem}, 'full',
+          ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
+          ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'full',
           ${b.connectionType === "mac"}, ${b.macAddress ?? null}, ${takaToPaisa(b.permanentDiscountTaka)},
           ${b.connectionDate ?? null}::date, ${takaToPaisa(b.connectionFeeTaka)},
           ${lat}, ${lng}, ${b.googleMapsLink ?? null},
           ${nidEnc}, ${nidLast4}, ${b.photoDataUrl ?? null}, ${nidDocEnc},
           ${b.onuVendor ?? null}, ${b.onuMac ?? null},
           ${b.homeRouterVendor ?? null}, ${b.homeRouterRemoteIp ?? null},
-          ${b.fiberMetersUsed ?? null}, ${b.notes ?? null}
+          ${b.fiberMetersUsed ?? null}, ${b.notes ?? null}, ${approvalStatus}
         )
         RETURNING id`;
 
@@ -281,11 +304,22 @@ clientsV2.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const branchId = getBranchScope(user);
-    const resellerId = user.role === "reseller" ? user.userId : null;
-    const subResellerId = user.role === "sub_reseller" ? user.userId : null;
     const billDay = Number(b.expireDate.slice(8, 10));
 
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      let resellerId = user.role === "reseller" ? user.userId : null;
+      let subResellerId: string | null = null;
+      if (user.role === "sub_reseller" || user.role === "retailer") {
+        const [meU] = await tx<{ parent_user_id: string | null }[]>`SELECT parent_user_id FROM users WHERE id = ${user.userId}`;
+        resellerId = meU?.parent_user_id ?? user.userId;
+        subResellerId = user.userId;
+      }
+      const approvalStatus = isResellerRole(user.role)
+        ? (await (async () => {
+            const [rp] = await tx<{ perm_clients: boolean }[]>`SELECT COALESCE(perm_clients, true) AS perm_clients FROM reseller_profiles WHERE user_id = ${user.userId}`;
+            return rp?.perm_clients === false && !user.permissions.has("reseller.csv_import_direct") ? "pending" : "approved";
+          })())
+        : "approved";
       const [limRow] = await tx<{ cnt: string; max_clients: number }[]>`
         SELECT (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS cnt,
                COALESCE((SELECT client_limit FROM merchant_profiles WHERE tenant_id = ${user.tenantId}), 500) AS max_clients`;
@@ -306,15 +340,21 @@ clientsV2.post(
       });
       const promiseDays = await resolveOwnerPromiseDays(tx, user.tenantId, resellerId, subResellerId);
 
+      const initialStatus =
+        b.clientType === "vip" || b.clientType === "free"
+          ? "active"
+          : b.expireDate < dhakaToday()
+            ? "expired"
+            : "active";
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
           tenant_id, branch_id, reseller_id, sub_reseller_id, router_id, static_ip, code, name, phone, pppoe_username,
-          package_id, bill_day, expires_on, grace_days, client_type, billing_system, creation_mode
+          package_id, bill_day, expires_on, grace_days, status, client_type, billing_system, creation_mode, approval_status
         )
         VALUES (
           ${user.tenantId}, ${branchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null}, ${b.staticIp ?? null}::inet,
-          ${code}, ${b.name}, ${b.phone}, ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.expireDate}, ${promiseDays},
-          ${b.clientType}, ${b.billingSystem}, 'less_info'
+          ${code}, ${b.name}, ${b.phone}, ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
+          ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'less_info', ${approvalStatus}
         )
         RETURNING id`;
 
@@ -382,10 +422,8 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
   const resellerScope = isResellerRole(user.role) ? user.userId : null;
 
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const [empScope] = user.role !== "merchant" && !isResellerRole(user.role)
-      ? await tx<{ specific_clients_only: boolean }[]>`SELECT specific_clients_only FROM users WHERE id = ${user.userId}`
-      : [];
-    const specificUid = empScope?.specific_clients_only ? user.userId : null;
+    await assertClientInScope(tx, user, id);
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
     const [cl] = await tx<Record<string, unknown>[]>`
       SELECT c.id, c.code, c.name, c.phone, c.alt_phone AS "altPhone", c.email, c.address,
              c.division, c.district, c.thana, c.sub_area AS "subArea", c.pppoe_username AS "pppoeUsername",
@@ -438,10 +476,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       LEFT JOIN users rs ON rs.id = c.reseller_id
       LEFT JOIN users sr ON sr.id = c.sub_reseller_id
       LEFT JOIN routers r ON r.id = c.router_id
-      WHERE c.id = ${id} AND c.deleted_at IS NULL
-        AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope} OR c.sub_reseller_id = ${resellerScope})
-        AND (${specificUid}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = ${specificUid} AND ec.client_id = c.id))`;
+      WHERE c.id = ${id} AND c.deleted_at IS NULL`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
 
     let nidDocDataUrl: string | null = null;
@@ -500,6 +535,8 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     const payments = await tx<{
       id: string;
       amountPaisa: string;
+      vatPercent: number | null;
+      vatPaisa: string;
       method: string;
       channel: string;
       trxId: string | null;
@@ -509,7 +546,10 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       receivedByRole: string | null;
       receivedByPanel: string | null;
     }[]>`
-      SELECT p.id, p.amount_paisa AS "amountPaisa", p.method, p.channel, p.trx_id AS "trxId",
+      SELECT p.id, p.amount_paisa AS "amountPaisa",
+             p.vat_percent::float AS "vatPercent",
+             COALESCE(p.vat_paisa, 0)::text AS "vatPaisa",
+             p.method, p.channel, p.trx_id AS "trxId",
              p.discount_paisa AS "discountPaisa", p.received_at AS "receivedAt",
              COALESCE(p.received_by_name, u.name) AS "receivedByName",
              COALESCE(p.received_by_role, u.role) AS "receivedByRole",
@@ -590,11 +630,11 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       SELECT
         (SELECT id FROM clients WHERE deleted_at IS NULL AND code < ${String(cl["code"])}
            AND (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
-           AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
+           AND (${ownerIds}::uuid[] IS NULL OR sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND reseller_id = ANY(${ownerIds}::uuid[]) AND sub_reseller_id IS NULL))
          ORDER BY code DESC LIMIT 1) AS prev_id,
         (SELECT id FROM clients WHERE deleted_at IS NULL AND code > ${String(cl["code"])}
            AND (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
-           AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
+           AND (${ownerIds}::uuid[] IS NULL OR sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND reseller_id = ANY(${ownerIds}::uuid[]) AND sub_reseller_id IS NULL))
          ORDER BY code ASC LIMIT 1) AS next_id`;
 
     const eligiblePackages = await getEligiblePackagesForClient(tx, user.tenantId, id);
@@ -608,6 +648,8 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       payments: payments.map((p) => ({
         id: p.id,
         amountPaisa: p.amountPaisa,
+        vatPercent: p.vatPercent ?? 0,
+        vatPaisa: p.vatPaisa ?? "0",
         method: p.method,
         channel: p.channel,
         trxId: p.trxId,
@@ -634,7 +676,9 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         liveTxBps: liveSess?.txBps != null ? Number(liveSess.txBps) : null,
       },
       clientNotes,
-      billPaisa: Number(curInv?.due_paisa ?? 0),
+      billPaisa: String(cl["clientType"]) === "free"
+        ? 0
+        : Math.max(0, Number(cl["packagePricePaisa"] ?? 0) - Number(cl["discountPaisa"] ?? 0)),
       activities,
       tickets: ticketHistory,
       nav: { prevId: nav?.prev_id ?? null, nextId: nav?.next_id ?? null },
@@ -754,6 +798,7 @@ clientsV2.post("/:id/inactive", requirePermission("clients.edit"), async (c) => 
   const user = c.get("user");
   const id = c.req.param("id");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await assertClientInScope(tx, user, id);
     const [cl] = await tx<{ is_blocked: boolean }[]>`
       SELECT is_blocked FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
@@ -773,6 +818,7 @@ clientsV2.post("/:id/reactivate", requirePermission("clients.edit"), async (c) =
   const user = c.get("user");
   const id = c.req.param("id");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await assertClientInScope(tx, user, id);
     const [cl] = await tx<{ is_blocked: boolean }[]>`
       SELECT is_blocked FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
@@ -802,6 +848,7 @@ clientsV2.post(
     const id = c.req.param("id");
     const { newPassword } = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, id);
       const [cl] = await tx<{ pppoe_username: string }[]>`
         SELECT pppoe_username FROM clients WHERE id = ${id} AND deleted_at IS NULL`;
       if (!cl) throw new HTTPException(404, { message: "client not found" });
@@ -838,6 +885,7 @@ clientsV2.post(
     const id = c.req.param("id");
     const b = c.req.valid("json");
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, id);
       const [cl] = await tx<{ id: string; mac_address: string | null; last_caller_id_mac: string | null; mac_bind_mode: string }[]>`
         SELECT id, mac_address, last_caller_id_mac, mac_bind_mode FROM clients WHERE id = ${id} AND deleted_at IS NULL`;
       if (!cl) throw new HTTPException(404, { message: "client not found" });
@@ -883,6 +931,7 @@ clientsV2.get("/:id/subscriber-form", requirePermission("clients.view"), async (
   const user = c.get("user");
   const id = c.req.param("id");
   const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await assertClientInScope(tx, user, id);
     const [cl] = await tx`
       SELECT c.code, c.name, c.phone, c.address, c.pppoe_username AS "pppoeUsername",
              p.name AS "packageName", p.display_speed_mbps AS "displaySpeedMbps", p.price_paisa AS "pricePaisa"
@@ -1038,15 +1087,14 @@ clientsV2.post("/:id/lock", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
   assertCanLockUnlock(user);
   const id = c.req.param("id");
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
 
   await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await assertClientInScope(tx, user, id);
     const [cl] = await tx<{ id: string }[]>`
       UPDATE clients
       SET is_blocked = true, blocked_at = now(), blocked_by = ${user.userId},
           status = 'blocked', version = version + 1
       WHERE id = ${id} AND deleted_at IS NULL
-        AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
       RETURNING id`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
     await enqueue(tx, user.tenantId, "net.disable", { clientId: id, reason: "locked" });
@@ -1060,16 +1108,15 @@ clientsV2.post("/:id/unlock", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
   assertCanLockUnlock(user);
   const id = c.req.param("id");
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
 
   await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await assertClientInScope(tx, user, id);
     const [cl] = await tx<{ is_inactive: boolean }[]>`
       UPDATE clients
       SET is_blocked = false, blocked_at = NULL, blocked_by = NULL,
           status = CASE WHEN is_inactive THEN 'inactive' ELSE 'active' END,
           version = version + 1
       WHERE id = ${id} AND deleted_at IS NULL
-        AND (${resellerScope}::uuid IS NULL OR reseller_id = ${resellerScope})
       RETURNING is_inactive`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
     if (!cl.is_inactive) {
@@ -1080,61 +1127,6 @@ clientsV2.post("/:id/unlock", requirePermission("clients.view"), async (c) => {
   });
   return c.json({ ok: true });
 });
-
-/**
- * Part 4.1 — Pending-approval MikroTik imports (Super Admin / Merchant only).
- */
-clientsV2.get("/pending-imports", requirePermission("clients.view"), async (c) => {
-  const user = c.get("user");
-  if (user.role !== "merchant") throw new HTTPException(403, { message: "only super admin can view pending imports" });
-  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-    SELECT c.id, c.code, c.name, c.pppoe_username AS "pppoeUsername", c.phone,
-           c.status, p.name AS "packageName", c.created_at AS "createdAt"
-    FROM clients c
-    JOIN packages p ON p.id = c.package_id
-    WHERE c.deleted_at IS NULL AND c.approval_status = 'pending'
-    ORDER BY c.created_at DESC`);
-  return c.json({ items });
-});
-
-clientsV2.post(
-  "/approve-imports",
-  requirePermission("clients.edit"),
-  zValidator("json", z.object({ clientIds: z.array(z.string().uuid()).min(1).max(500) })),
-  async (c) => {
-    const user = c.get("user");
-    if (user.role !== "merchant") throw new HTTPException(403, { message: "only super admin can approve imports" });
-    const { clientIds } = c.req.valid("json");
-    const today = dhakaToday();
-    const billDay = Number(today.slice(8, 10));
-    const firstExpire = computeFixedDateRenewal(billDay, today, null, 1);
-
-    const approved = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const rows = await tx<{ id: string }[]>`
-        UPDATE clients
-        SET approval_status = 'approved',
-            approved_at = now(),
-            approved_by = ${user.userId},
-            no_expire = false,
-            bill_day = ${billDay},
-            expires_on = COALESCE(expires_on, ${firstExpire}::date),
-            version = version + 1
-        WHERE id = ANY(${clientIds}::uuid[])
-          AND deleted_at IS NULL
-          AND approval_status = 'pending'
-        RETURNING id`;
-      await appendActivity(tx, user.tenantId, {
-        actorId: user.userId,
-        action: "clients.imports_approved",
-        entity: "client",
-        diff: { approvedCount: rows.length, firstExpire },
-      });
-      return rows.length;
-    });
-
-    return c.json({ ok: true, approvedCount: approved, expiresOn: firstExpire });
-  },
-);
 
 /**
  * Part 4.2 — Bulk Data (Excel) update matched by PPPoE Username.
@@ -1172,6 +1164,12 @@ clientsV2.post(
           WHERE LOWER(pppoe_username::text) = LOWER(${r.pppoeUsername}) AND deleted_at IS NULL`;
         if (!cl) {
           unmatched.push({ pppoeUsername: r.pppoeUsername, reason: "pppoe_username_not_found" });
+          continue;
+        }
+        try {
+          await assertClientInScope(tx, user, cl.id);
+        } catch {
+          unmatched.push({ pppoeUsername: r.pppoeUsername, reason: "forbidden_other_owner" });
           continue;
         }
         if (r.packageId) {
@@ -1265,11 +1263,15 @@ clientsV2.post(
     const user = c.get("user");
     const { action, clientIds } = c.req.valid("json");
     const preview = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const branchScope = getBranchScope(user);
+      const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
       const cls = await tx<{ id: string; price_paisa: string; discount_paisa: string }[]>`
         SELECT c.id, p.price_paisa, c.discount_paisa
         FROM clients c
         JOIN packages p ON p.id = c.package_id
-        WHERE c.id = ANY(${clientIds}::uuid[]) AND c.deleted_at IS NULL`;
+        WHERE c.id = ANY(${clientIds}::uuid[]) AND c.deleted_at IS NULL
+          AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
+          AND (${ownerIds}::uuid[] IS NULL OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[]) AND c.sub_reseller_id IS NULL))`;
       const grandTotalPaisa =
         action === "bulk_recharge"
           ? cls.reduce((sum, r) => sum + Math.max(0, Number(r.price_paisa) - Number(r.discount_paisa)), 0)
@@ -1320,6 +1322,7 @@ clientsV2.post(
 
       for (const cid of b.clientIds) {
         try {
+          await assertClientInScope(tx, user, cid);
           const [cl] = await tx<{
             id: string;
             is_blocked: boolean;
@@ -1471,6 +1474,7 @@ clientsV2.post(
       throw new HTTPException(400, { message: "Owner or hierarchy field is required" });
     }
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, id);
       const [prev] = await tx<{ reseller_id: string | null; sub_reseller_id: string | null; pop_id: string | null; zone_id: string | null; area_id: string | null; branch_id: string | null; due_paisa: string }[]>`
         SELECT reseller_id, sub_reseller_id, pop_id, zone_id, area_id, branch_id, due_paisa FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
       if (!prev) throw new HTTPException(404, { message: "client not found" });
@@ -1538,6 +1542,7 @@ clientsV2.post(
     const id = c.req.param("id");
     const b = c.req.valid("json");
     const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, id);
       const [ins] = await tx`
         INSERT INTO client_notes (tenant_id, client_id, note_type, body, created_by)
         VALUES (${user.tenantId}, ${id}, ${b.noteType}, ${b.body}, ${user.userId})
@@ -1567,6 +1572,7 @@ clientsV2.post(
     const id = c.req.param("id");
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, id);
       if (b.docType === "nid" && user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
         throw new HTTPException(403, { message: "Missing NID edit permission (clients.edit.nid)" });
       }
@@ -1628,6 +1634,7 @@ clientsV2.patch(
       throw new HTTPException(403, { message: "Missing NID edit permission (clients.edit.nid)" });
     }
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, id);
       const [prev] = await tx<{
         fiber_meters_used: number | null;
         pop_id: string | null;
@@ -1713,12 +1720,17 @@ clientsV2.get("/bulk-csv/template", requirePermission("clients.view"), async (c)
 
 clientsV2.get("/bulk-csv/export", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
+  if (user.role !== "merchant" && !isResellerRole(user.role)) {
+    throw new HTTPException(403, { message: "Employees cannot export client CSV data" });
+  }
   const status = c.req.query("status") || null;
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
-  const canRevealPass = user.role === "merchant" || user.permissions.has("clients.password.reveal");
+  const includePasswords = c.req.query("includePasswords") === "true";
+  const branchScope = getBranchScope(user);
+  const canRevealPass = includePasswords && user.role === "merchant";
   const canViewNid = user.role === "merchant" || user.permissions.has("clients.edit.nid");
   const rows = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
     const items = await tx<{
       code: string;
       pppoe_username: string;
@@ -1758,7 +1770,8 @@ clientsV2.get("/bulk-csv/export", requirePermission("clients.view"), async (c) =
       LEFT JOIN client_secrets cs ON cs.client_id = c.id
       WHERE c.tenant_id = ${user.tenantId}
         AND c.deleted_at IS NULL
-        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope} OR c.sub_reseller_id = ${resellerScope})
+        AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
+        AND (${ownerIds}::uuid[] IS NULL OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[]) AND c.sub_reseller_id IS NULL))
         AND (${status}::text IS NULL OR c.status = ${status})
       ORDER BY c.created_at DESC`;
 
@@ -2010,8 +2023,31 @@ clientsV2.post(
           }
 
           try {
-            const effResellerId = resellerIdCell || (user.role === "reseller" ? user.userId : null);
-            const effSubId = subResellerIdCell || (user.role === "sub_reseller" ? user.userId : null);
+            let effResellerId = resellerIdCell || null;
+            let effSubId = subResellerIdCell || null;
+            if (user.role === "sub_reseller" || user.role === "retailer") {
+              const [meU] = await tx<{ parent_user_id: string | null }[]>`SELECT parent_user_id FROM users WHERE id = ${user.userId}`;
+              if ((resellerIdCell && resellerIdCell !== (meU?.parent_user_id ?? user.userId)) || (subResellerIdCell && subResellerIdCell !== user.userId)) {
+                failRow("Forbidden: cannot assign another owner");
+                continue;
+              }
+              effResellerId = meU?.parent_user_id ?? user.userId;
+              effSubId = user.userId;
+            } else if (user.role === "reseller") {
+              if (resellerIdCell && resellerIdCell !== user.userId) {
+                failRow("Forbidden: cannot assign client to another reseller");
+                continue;
+              }
+              if (subResellerIdCell) {
+                const subRow = resMap.get(subResellerIdCell);
+                if (!subRow || subRow.parent_user_id !== user.userId) {
+                  failRow("Forbidden: sub-reseller does not belong to you");
+                  continue;
+                }
+              }
+              effResellerId = user.userId;
+              effSubId = subResellerIdCell || null;
+            }
             const code = await allocateClientCode(tx, user.tenantId, {
               pppoeUsername: pppoeUser,
               explicitCode: clientIdCell || null,
@@ -2185,6 +2221,10 @@ clientsV2.post(
 
 clientsV2.get("/btrc-export", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can download/export reports" });
+  }
+  const branchScope = getBranchScope(user);
   const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<{
     name: string;
     phone: string;
@@ -2205,6 +2245,7 @@ clientsV2.get("/btrc-export", requirePermission("clients.view"), async (c) => {
     FROM clients c
     JOIN packages p ON p.id = c.package_id
     WHERE c.deleted_at IS NULL AND c.approval_status = 'approved'
+      AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
     ORDER BY c.code ASC`);
   const csv = serializeCsvDocument(
     ["Client Name", "Phone", "Address", "Division", "District", "Thana", "Package", "Bandwidth (Mbps)", "Monthly Bill (BDT)", "Connection Date", "Status"],
@@ -2227,6 +2268,7 @@ clientsV2.post(
     const id = c.req.param("id");
     const { enabled } = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, id);
       const [cl] = await tx<{ is_blocked: boolean; status: string }[]>`
         SELECT is_blocked, status FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
       if (!cl) throw new HTTPException(404, { message: "client not found" });

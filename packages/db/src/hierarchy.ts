@@ -132,12 +132,12 @@ export async function getHierarchyOverview(
       COALESCE(z.pop_id, a.pop_id, cl.pop_id) AS "popId",
       COALESCE(p.branch_id, cl.branch_id) AS "branchId",
       CASE WHEN cl.client_type = 'free' THEN '0' ELSE cl.due_paisa::text END AS "duePaisa",
-      COALESCE((SELECT SUM(pay.amount_paisa) FROM payments pay WHERE pay.client_id = cl.id), 0)::text AS "paidPaisa"
+      COALESCE((SELECT SUM(pay.amount_paisa) FROM payments pay WHERE pay.client_id = cl.id AND COALESCE(pay.is_reversed, false) = false), 0)::text AS "paidPaisa"
     FROM clients cl
     LEFT JOIN areas a ON a.id = cl.area_id
     LEFT JOIN zones z ON z.id = COALESCE(a.zone_id, cl.zone_id)
     LEFT JOIN pops p ON p.id = COALESCE(z.pop_id, a.pop_id, cl.pop_id)
-    WHERE cl.tenant_id = ${tenantId} AND cl.deleted_at IS NULL`;
+    WHERE cl.tenant_id = ${tenantId} AND cl.deleted_at IS NULL AND cl.approval_status = 'approved'`;
 
   const popMap = new Map<string, { clients: number; col: number; due: number; zoneCount: number }>();
   const zoneMap = new Map<string, { clients: number; col: number; due: number; areaCount: number }>();

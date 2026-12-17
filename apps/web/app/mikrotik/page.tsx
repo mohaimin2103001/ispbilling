@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { CustomCalendarModal } from "../../components/CustomCalendar";
+import { PasswordInput } from "../../components/PasswordInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
@@ -904,10 +905,10 @@ export default function MikrotikPage() {
                   </button>
                 </td>
                 <td style={{ fontSize: 12 }}>
-                  {r.lastSyncAt ? formatDateTime(r.lastSyncAt, lang) : t(lang, "neverSyncedLabel")}
+                  {r.lastSyncAt ? formatDateTime(r.lastSyncAt, lang) : t(lang, "neverSynced")}
                 </td>
                 <td style={{ position: "relative" }}>
-                  <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", maxWidth: 230 }}>
                     <button type="button" className="sc-btn" onClick={() => testSavedRouter(r.id)}>{t(lang, "testBtn")}</button>
                     <button
                       type="button"
@@ -998,7 +999,6 @@ export default function MikrotikPage() {
                         onClick={() => {
                           setOpenRouterMenuId(null);
                           loadProfilesForRouter(r.id);
-                          setTimeout(() => document.getElementById("package-sync-section")?.scrollIntoView({ behavior: "smooth" }), 80);
                         }}
                       >
                         ⇅ {t(lang, "packageSyncMenuLabel")}
@@ -1029,149 +1029,151 @@ export default function MikrotikPage() {
         </div>
       </div>
 
-      {/* Part 3: Package Sync (Select MikroTik First -> Checkboxes + Price + Speed + Match) */}
-      <div id="package-sync-section" className="card" style={{ marginBottom: 16 }}>
-        <div className="toolbar" style={{ marginBottom: 10 }}>
-          <h3 style={{ margin: 0 }}>{t(lang, "packageSyncTitle")}</h3>
-          <select value={syncRouterId} onChange={(e) => loadProfilesForRouter(e.target.value)}>
-            <option value="">{t(lang, "selectRouterOpt")}</option>
-            {routers.map((r) => <option key={r.id} value={r.id}>{r.name} ({r.host})</option>)}
-          </select>
-        </div>
+      {/* Package Sync Modal — opened ONLY from each router's ⋮ menu (single sync path) */}
+      {syncRouterId && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(760px, 96vw)", maxHeight: "88vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>
+                {t(lang, "packageSyncMenuLabel")} — {routers.find((rt) => rt.id === syncRouterId)?.name ?? ""}
+              </h3>
+              <button type="button" className="sc-btn" onClick={() => setSyncRouterId("")} aria-label={t(lang, "closeBtn")}>×</button>
+            </div>
 
-        {loadingProfiles && <p style={{ color: "var(--muted)" }}>{t(lang, "testingConnection")}</p>}
+            {loadingProfiles && <p style={{ color: "var(--muted)" }}>{t(lang, "testingConnection")}</p>}
 
-        {syncRouterId && !loadingProfiles && profiles.length > 0 && (
-          <>
-            <div className="table-wrap" style={{ marginTop: 10 }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th />
-                    <th>{t(lang, "profileNameLabel")}</th>
-                    <th>{t(lang, "priceTakaLabel")}</th>
-                    <th>{t(lang, "profileSpeedMbpsLabel")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {profiles.map((p) => {
-                    const checked = checkedProfiles.has(p.name);
-                    return (
-                      <tr key={p.name}>
-                        <td>
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              const next = new Set(checkedProfiles);
-                              if (e.target.checked) next.add(p.name);
-                              else next.delete(p.name);
-                              setCheckedProfiles(next);
-                            }}
-                          />
-                        </td>
-                        <td><strong>{p.name}</strong> {p.rateLimit ? <span style={{ color: "var(--muted)", fontSize: 12 }}>({p.rateLimit})</span> : ""}</td>
-                        <td>
-                          <input
-                            type="number"
-                            min="0"
-                            style={{ width: 100 }}
-                            value={profilePrices[p.name] ?? "500"}
-                            onChange={(e) => setProfilePrices((prev) => ({ ...prev, [p.name]: e.target.value }))}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="number"
-                            min="1"
-                            style={{ width: 90 }}
-                            value={profileSpeeds[p.name] ?? "10"}
-                            onChange={(e) => setProfileSpeeds((prev) => ({ ...prev, [p.name]: e.target.value }))}
-                          />
-                        </td>
+            {!loadingProfiles && profiles.length > 0 && (
+              <>
+                <div className="table-wrap" style={{ marginTop: 10 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th />
+                        <th>{t(lang, "profileNameLabel")}</th>
+                        <th>{t(lang, "priceTakaLabel")}</th>
+                        <th>{t(lang, "profileSpeedMbpsLabel")}</th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-            <div style={{ marginTop: 10 }}>
-              <button type="button" className="sc-btn primary" disabled={checkedProfiles.size === 0} onClick={importCheckedProfiles}>
-                {t(lang, "importCheckedBtn")} ({formatNum(checkedProfiles.size, lang)})
-              </button>
-            </div>
-          </>
-        )}
+                    </thead>
+                    <tbody>
+                      {profiles.map((p) => {
+                        const checked = checkedProfiles.has(p.name);
+                        return (
+                          <tr key={p.name}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const next = new Set(checkedProfiles);
+                                  if (e.target.checked) next.add(p.name);
+                                  else next.delete(p.name);
+                                  setCheckedProfiles(next);
+                                }}
+                              />
+                            </td>
+                            <td><strong>{p.name}</strong> {p.rateLimit ? <span style={{ color: "var(--muted)", fontSize: 12 }}>({p.rateLimit})</span> : ""}</td>
+                            <td>
+                              <input
+                                type="number"
+                                min="0"
+                                style={{ width: 100 }}
+                                value={profilePrices[p.name] ?? "500"}
+                                onChange={(e) => setProfilePrices((prev) => ({ ...prev, [p.name]: e.target.value }))}
+                              />
+                            </td>
+                            <td>
+                              <input
+                                type="number"
+                                min="1"
+                                style={{ width: 90 }}
+                                value={profileSpeeds[p.name] ?? "10"}
+                                onChange={(e) => setProfileSpeeds((prev) => ({ ...prev, [p.name]: e.target.value }))}
+                              />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div style={{ marginTop: 10 }}>
+                  <button type="button" className="sc-btn primary" disabled={checkedProfiles.size === 0} onClick={importCheckedProfiles}>
+                    {t(lang, "importCheckedBtn")} ({formatNum(checkedProfiles.size, lang)})
+                  </button>
+                </div>
+              </>
+            )}
 
-        {/* Package Matching Report with (a) Create on Router & (b) Map to Existing Profile */}
-        {syncRouterId && mismatchReport && (
-          <div style={{ marginTop: 16 }}>
-            <h4 style={{ marginBottom: 8 }}>{t(lang, "pkgMatchTitle")}</h4>
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>{t(lang, "packageIdCol")}</th>
-                    <th>{t(lang, "nameCol")}</th>
-                    <th>{t(lang, "profileNameLabel")}</th>
-                    <th>{t(lang, "statusCol")}</th>
-                    <th>{t(lang, "actionsCol")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {mismatchReport.matched.map((m) => (
-                    <tr key={m.packageId}>
-                      <td><code style={{ fontSize: 11 }}>{m.packageId}</code></td>
-                      <td>{m.packageName}</td>
-                      <td><code>{m.profileName}</code></td>
-                      <td><span className="pill green">{t(lang, "matchedPill")}</span></td>
-                      <td>—</td>
-                    </tr>
-                  ))}
-                  {mismatchReport.missingOnRouter.map((m) => (
-                    <tr key={m.packageId}>
-                      <td><code style={{ fontSize: 11 }}>{m.packageId}</code></td>
-                      <td>{m.packageName}</td>
-                      <td><code>{m.profileName}</code></td>
-                      <td><span className="pill amber">{t(lang, "notMatchedPill")}</span></td>
-                      <td style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                        <button
-                          type="button"
-                          className="sc-btn"
-                          onClick={async () => {
-                            await api(`/v1/merchant/routers/${syncRouterId}/create-profile`, { method: "POST", json: { packageId: m.packageId } });
-                            loadProfilesForRouter(syncRouterId);
-                          }}
-                        >
-                          {t(lang, "createOnRouterBtn")}
-                        </button>
-                        <select value={mapChoice[m.packageId] ?? ""} onChange={(e) => setMapChoice((prev) => ({ ...prev, [m.packageId]: e.target.value }))}>
-                          <option value="">{t(lang, "selectShort")}</option>
-                          {profiles.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
-                        </select>
-                        <button
-                          type="button"
-                          className="sc-btn"
-                          disabled={!mapChoice[m.packageId]}
-                          onClick={async () => {
-                            await api(`/v1/merchant/routers/${syncRouterId}/map-package`, {
-                              method: "POST",
-                              json: { packageId: m.packageId, routerProfileName: mapChoice[m.packageId] },
-                            });
-                            loadProfilesForRouter(syncRouterId);
-                          }}
-                        >
-                          {t(lang, "mapToProfileBtn")}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            {mismatchReport && (
+              <div style={{ marginTop: 16 }}>
+                <h4 style={{ marginBottom: 8 }}>{t(lang, "pkgMatchTitle")}</h4>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>{t(lang, "packageIdCol")}</th>
+                        <th>{t(lang, "nameCol")}</th>
+                        <th>{t(lang, "profileNameLabel")}</th>
+                        <th>{t(lang, "statusCol")}</th>
+                        <th>{t(lang, "actionsCol")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {mismatchReport.matched.map((m) => (
+                        <tr key={m.packageId}>
+                          <td><code style={{ fontSize: 11 }}>{m.packageId}</code></td>
+                          <td>{m.packageName}</td>
+                          <td><code>{m.profileName}</code></td>
+                          <td><span className="pill green">{t(lang, "matchedPill")}</span></td>
+                          <td>—</td>
+                        </tr>
+                      ))}
+                      {mismatchReport.missingOnRouter.map((m) => (
+                        <tr key={m.packageId}>
+                          <td><code style={{ fontSize: 11 }}>{m.packageId}</code></td>
+                          <td>{m.packageName}</td>
+                          <td><code>{m.profileName}</code></td>
+                          <td><span className="pill amber">{t(lang, "notMatchedPill")}</span></td>
+                          <td style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            <button
+                              type="button"
+                              className="sc-btn"
+                              onClick={async () => {
+                                await api(`/v1/merchant/routers/${syncRouterId}/create-profile`, { method: "POST", json: { packageId: m.packageId } });
+                                loadProfilesForRouter(syncRouterId);
+                              }}
+                            >
+                              {t(lang, "createOnRouterBtn")}
+                            </button>
+                            <select value={mapChoice[m.packageId] ?? ""} onChange={(e) => setMapChoice((prev) => ({ ...prev, [m.packageId]: e.target.value }))}>
+                              <option value="">{t(lang, "selectShort")}</option>
+                              {profiles.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
+                            </select>
+                            <button
+                              type="button"
+                              className="sc-btn"
+                              disabled={!mapChoice[m.packageId]}
+                              onClick={async () => {
+                                await api(`/v1/merchant/routers/${syncRouterId}/map-package`, {
+                                  method: "POST",
+                                  json: { packageId: m.packageId, routerProfileName: mapChoice[m.packageId] },
+                                });
+                                loadProfilesForRouter(syncRouterId);
+                              }}
+                            >
+                              {t(lang, "mapToProfileBtn")}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Synced Packages DB ID Reference Table */}
       {allPackages.length > 0 && (
@@ -1836,11 +1838,10 @@ export default function MikrotikPage() {
                 <input type="checkbox" checked={useTls} onChange={(e) => { setUseTls(e.target.checked); setTestedStatus("unknown"); }} style={{ width: "auto" }} />
                 <span>{t(lang, "useTlsLabel")}</span>
               </label>
-              <label>{t(lang, "routerUserLabel")} *<input required value={username} onChange={(e) => { setUsername(e.target.value); setTestedStatus("unknown"); }} /></label>
+              <label>{t(lang, "routerUserLabel")} *<input required autoComplete="off" value={username} onChange={(e) => { setUsername(e.target.value); setTestedStatus("unknown"); }} /></label>
               <label>
                 {t(lang, "routerPassLabel")}
-                <input
-                  type="password"
+                <PasswordInput
                   placeholder={editingId ? t(lang, "keepPassPlaceholder") : "••••••"}
                   value={password}
                   onChange={(e) => { setPassword(e.target.value); setTestedStatus("unknown"); }}

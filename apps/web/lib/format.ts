@@ -163,6 +163,11 @@ export function formatStatusLabel(status: string, lang: Lang = "en"): string {
     scrapped: "Scrapped",
     medium: "Medium",
     risk: "Risk",
+    scheduled: "Scheduled",
+    worker_finished: "Worker Finished",
+    completed: "Completed",
+    rescheduled: "Rescheduled",
+    cancelled: "Cancelled",
   };
   const bn: Record<string, string> = {
     blocked: "লকড",
@@ -202,14 +207,19 @@ export function formatStatusLabel(status: string, lang: Lang = "en"): string {
     scrapped: "বাতিল",
     medium: "মাঝারি",
     risk: "ঝুঁকিপূর্ণ",
+    scheduled: "নির্ধারিত",
+    worker_finished: "কর্মীর কাজ শেষ",
+    completed: "সম্পন্ন",
+    rescheduled: "পুনঃনির্ধারিত",
+    cancelled: "বাতিল",
   };
   const map = lang === "bn" ? bn : en;
   return map[status] ?? status;
 }
 
 export function formatPriorityLabel(priority: string, lang: Lang = "en"): string {
-  const en: Record<string, string> = { low: "Low", medium: "Medium", high: "High", urgent: "Urgent", critical: "Critical", warning: "Warning", info: "Info" };
-  const bn: Record<string, string> = { low: "কম", medium: "মাঝারি", high: "উচ্চ", urgent: "জরুরি", critical: "গুরুতর", warning: "সতর্কতা", info: "তথ্য" };
+  const en: Record<string, string> = { low: "Low", medium: "Medium", high: "High", very_high: "Very High", urgent: "Urgent", critical: "Critical", warning: "Warning", info: "Info" };
+  const bn: Record<string, string> = { low: "কম", medium: "মাঝারি", high: "উচ্চ", very_high: "অতি উচ্চ", urgent: "জরুরি", critical: "গুরুতর", warning: "সতর্কতা", info: "তথ্য" };
   return (lang === "bn" ? bn : en)[priority] ?? priority;
 }
 

@@ -2,8 +2,9 @@ import { isResellerRole } from "@isp/authz";
 import { tenantTx } from "@isp/db";
 import { addDays, dhakaToday } from "@isp/domain";
 import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, requirePermission } from "../middleware.js";
+import { getBranchScope, getResellerScopeIds, requirePermission } from "../middleware.js";
 
 export const reports = new Hono<AppEnv>();
 
@@ -16,30 +17,36 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
   const today = dhakaToday();
   const from = c.req.query("from") ?? addDays(today, -29);
   const to = c.req.query("to") ?? today;
-  const branchId = user.role === "merchant" ? (c.req.query("branchId") || null) : getBranchScope(user);
+  const branchId = user.role === "merchant" ? (c.req.query("branchId") || getBranchScope(user)) : getBranchScope(user);
   const popId = c.req.query("popId") || null;
   const packageId = c.req.query("packageId") || null;
-  const source = c.req.query("source") || null; // cash | gateway | pay_system
+  const source = c.req.query("source") || null; // cash | bkash | nagad | bank | gateway | pay_system
+  const collectorId = c.req.query("collectorId") || null;
   const provider = c.req.query("provider") || null;
   const receivingNumber = c.req.query("receivingNumber") || null;
   const exportFmt = c.req.query("export");
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
-
+  if (exportFmt && user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can download/export reports" });
+  }
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
     const baseWhere = tx`
       (p.received_at AT TIME ZONE 'Asia/Dhaka')::date BETWEEN ${from}::date AND ${to}::date
       AND p.is_reversed = false
       AND (${branchId}::uuid IS NULL OR cl.branch_id = ${branchId})
       AND (${popId}::uuid IS NULL OR cl.pop_id = ${popId})
       AND (${packageId}::uuid IS NULL OR cl.package_id = ${packageId})
-      AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})`;
+      AND (${collectorId}::uuid IS NULL OR p.collector_id = ${collectorId})
+      AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))`;
 
-    // 1. Summary cards (always across all 3 sources for the selected date/branch/pop/package)
+    // 1. Summary cards: Cash counts strictly physical cash (method = 'cash'), NEVER bKash/Nagad/Bank
     const [summary] = await tx<{
       grand_total: string;
       grand_count: string;
       cash_total: string;
       cash_count: string;
+      manual_mfs_total: string;
+      manual_mfs_count: string;
       gateway_total: string;
       gateway_count: string;
       paysys_total: string;
@@ -48,8 +55,10 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       SELECT
         COALESCE(SUM(p.amount_paisa), 0) AS grand_total,
         COUNT(p.id) AS grand_count,
-        COALESCE(SUM(p.amount_paisa) FILTER (WHERE p.channel = 'manual'), 0) AS cash_total,
-        COUNT(p.id) FILTER (WHERE p.channel = 'manual') AS cash_count,
+        COALESCE(SUM(p.amount_paisa) FILTER (WHERE p.channel = 'manual' AND p.method = 'cash'), 0) AS cash_total,
+        COUNT(p.id) FILTER (WHERE p.channel = 'manual' AND p.method = 'cash') AS cash_count,
+        COALESCE(SUM(p.amount_paisa) FILTER (WHERE p.channel = 'manual' AND p.method <> 'cash'), 0) AS manual_mfs_total,
+        COUNT(p.id) FILTER (WHERE p.channel = 'manual' AND p.method <> 'cash') AS manual_mfs_count,
         COALESCE(SUM(p.amount_paisa) FILTER (WHERE p.channel = 'gateway'), 0) AS gateway_total,
         COUNT(p.id) FILTER (WHERE p.channel = 'gateway') AS gateway_count,
         COALESCE(SUM(p.amount_paisa) FILTER (WHERE p.channel IN ('pay_system', 'webhook')), 0) AS paysys_total,
@@ -58,15 +67,24 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       JOIN clients cl ON cl.id = p.client_id
       WHERE ${baseWhere}`;
 
-    // 2. Cash -> per-employee breakdown
+    // 2. Employee Cash In Hand -> physical CASH ONLY (method = 'cash')
     const cashByEmployee = await tx`
       SELECT p.collector_id AS "collectorId", COALESCE(u.name, 'System') AS "collectorName",
              COALESCE(SUM(p.amount_paisa), 0) AS "totalPaisa", COUNT(p.id) AS count
       FROM payments p
       JOIN clients cl ON cl.id = p.client_id
       LEFT JOIN users u ON u.id = p.collector_id
-      WHERE ${baseWhere} AND p.channel = 'manual'
+      WHERE ${baseWhere} AND p.channel = 'manual' AND p.method = 'cash'
       GROUP BY p.collector_id, u.name
+      ORDER BY "totalPaisa" DESC`;
+
+    // 2b. By real payment method (cash, bkash, nagad, bank, gateway, pay_system)
+    const bySourceMethod = await tx`
+      SELECT p.method, p.channel, COALESCE(SUM(p.amount_paisa), 0) AS "totalPaisa", COUNT(p.id) AS count
+      FROM payments p
+      JOIN clients cl ON cl.id = p.client_id
+      WHERE ${baseWhere}
+      GROUP BY p.method, p.channel
       ORDER BY "totalPaisa" DESC`;
 
     // 3. Gateway -> per-provider breakdown
@@ -139,7 +157,10 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       LEFT JOIN incoming_transfers it ON it.payment_id = p.id
       WHERE ${baseWhere}
         AND (${source}::text IS NULL
-             OR (${source} = 'cash' AND p.channel = 'manual')
+             OR (${source} = 'cash' AND p.channel = 'manual' AND p.method = 'cash')
+             OR (${source} = 'bkash' AND p.method = 'bkash')
+             OR (${source} = 'nagad' AND p.method = 'nagad')
+             OR (${source} = 'bank' AND p.method = 'bank')
              OR (${source} = 'gateway' AND p.channel = 'gateway')
              OR (${source} = 'pay_system' AND p.channel IN ('pay_system', 'webhook')))
         AND (${provider}::text IS NULL OR p.method = ${provider})
@@ -150,6 +171,12 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
     return {
       summary: summary!,
       cashByEmployee: cashByEmployee.map((r) => ({ ...r, totalPaisa: Number(r["totalPaisa"]), count: Number(r["count"]) })),
+      bySourceMethod: bySourceMethod.map((r) => ({
+        method: String(r["method"]),
+        channel: String(r["channel"]),
+        totalPaisa: Number(r["totalPaisa"]),
+        count: Number(r["count"]),
+      })),
       gatewayByProvider: gatewayByProvider.map((r) => ({ ...r, totalPaisa: Number(r["totalPaisa"]), count: Number(r["count"]) })),
       paySystemByProvider: paySystemByProvider.map((r) => ({ ...r, totalPaisa: Number(r["totalPaisa"]), count: Number(r["count"]) })),
       paySystemByNumber: paySystemByNumber.map((r) => ({
@@ -198,10 +225,12 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       grandTotalPaisa: Number(data.summary.grand_total),
       grandCount: Number(data.summary.grand_count),
       cash: { totalPaisa: Number(data.summary.cash_total), count: Number(data.summary.cash_count) },
+      manualMfs: { totalPaisa: Number(data.summary.manual_mfs_total), count: Number(data.summary.manual_mfs_count) },
       gateway: { totalPaisa: Number(data.summary.gateway_total), count: Number(data.summary.gateway_count) },
       paySystem: { totalPaisa: Number(data.summary.paysys_total), count: Number(data.summary.paysys_count) },
     },
     cashByEmployee: data.cashByEmployee,
+    bySourceMethod: data.bySourceMethod,
     gatewayByProvider: data.gatewayByProvider,
     paySystemByProvider: data.paySystemByProvider,
     paySystemByNumber: data.paySystemByNumber,

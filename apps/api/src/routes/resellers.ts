@@ -1,13 +1,14 @@
+import { ROLE_PRESETS } from "@isp/authz";
 import { hashPassword, newSessionToken, sha256Hex } from "@isp/crypto";
 import { appendActivity, ensureResellerPrefix, tenantTx } from "@isp/db";
-import { computeDateToDateRenewal, dhakaToday, takaToPaisa } from "@isp/domain";
+import { computeDateToDateRenewal, computeProRataFirstBill, dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { setCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { requirePermission, SESSION_COOKIE } from "../middleware.js";
+import { requireAnyPermission, requirePermission, SESSION_COOKIE } from "../middleware.js";
 
 export const resellers = new Hono<AppEnv>();
 
@@ -52,7 +53,7 @@ resellers.get("/", requirePermission("resellers.view"), async (c) => {
     FROM users u
     LEFT JOIN reseller_profiles rp ON rp.user_id = u.id
     WHERE u.role IN ('reseller', 'sub_reseller', 'retailer')
-      AND u.active = true
+      AND (u.active = true OR (${!isReseller} AND u.panel_status = 'pending') OR u.parent_user_id = ${user.userId})
       AND (${!isReseller} OR u.parent_user_id = ${user.userId} OR u.id = ${user.userId})
     ORDER BY u.name`);
   // Reseller APIs NEVER expose branch fields
@@ -80,7 +81,7 @@ resellers.get("/eligible-packages", requirePermission("resellers.view"), async (
 
 resellers.post(
   "/",
-  requirePermission("resellers.manage"),
+  requireAnyPermission("resellers.manage", "resellers.view"),
   zValidator("json", z.object({
     name: z.string().trim().min(1).max(120),
     email: z.string().email(),
@@ -144,26 +145,37 @@ resellers.post(
         }
       }
       const ownPromise = Math.min(extendMax, b.promiseDays);
+      const canCreateDirect = user.role === "merchant" || user.permissions.has("resellers.manage");
+      const effPanelStatus = isActorReseller && !canCreateDirect ? "pending" : "on";
+      const effActive = isActorReseller && !canCreateDirect ? false : true;
+      const effMikrotikAdd = b.hasOwnMikrotik ? true : b.permMikrotikAdd;
+      const effOltAdd = b.isMacPartner && !b.hasOwnMikrotik ? false : b.permCanAddOlt;
+      const basePreset = new Set<string>(ROLE_PRESETS[roleResolved] ?? ROLE_PRESETS.reseller);
+      if (!b.permBillingReports) basePreset.delete("reports.view");
+      if (!b.permClients) basePreset.delete("clients.create");
+      if (effOltAdd && b.allowedOltIds.length > 0) basePreset.add("olt.view");
+      if (effMikrotikAdd) basePreset.add("mikrotik.view");
 
       const [ins] = await tx<{ id: string }[]>`
         INSERT INTO users (
           tenant_id, parent_user_id, email, name, role, permissions, password_hash,
-          billing_model, commission_percent, max_extend_days, promise_days, max_discount_paisa, free_line_limit
+          billing_model, commission_percent, max_extend_days, promise_days, max_discount_paisa, free_line_limit,
+          panel_status, active
         )
         VALUES (
           ${user.tenantId}, ${parentId}, ${b.email}, ${b.name}, ${roleResolved},
-          ARRAY['dashboard.view','clients.view','clients.list','clients.create','clients.edit','billing.view','billing.collect','collection.view','packages.view','resellers.view','reports.view'],
+          ${[...basePreset]}::text[],
           ${pwHash},
-          ${b.billingModel}, ${b.commissionPercent}, ${extendMax}, ${ownPromise}, ${takaToPaisa(b.maxDiscountTaka)}, ${freeLimit}
+          ${b.billingModel}, ${b.commissionPercent}, ${extendMax}, ${ownPromise}, ${takaToPaisa(b.maxDiscountTaka)}, ${freeLimit},
+          ${effPanelStatus}, ${effActive}
         )
         RETURNING id`;
       // Part 11: MAC partner with own MikroTik auto-grants perm_mikrotik_add; without own MikroTik gets no OLT
-      const effMikrotikAdd = b.hasOwnMikrotik ? true : b.permMikrotikAdd;
-      const effOltAdd = b.isMacPartner && !b.hasOwnMikrotik ? false : b.permCanAddOlt;
       const effOltIds = b.isMacPartner && !b.hasOwnMikrotik ? [] : b.allowedOltIds;
       const joinDate = b.joinDate ?? dhakaToday();
-      const nextInvoiceDate = computeDateToDateRenewal(joinDate, null, 1);
       const monthlyFeePaisa = takaToPaisa(b.monthlyFeeTaka);
+      const joinPr = monthlyFeePaisa > 0 ? computeProRataFirstBill(monthlyFeePaisa, joinDate, 1) : null;
+      const nextInvoiceDate = joinPr ? joinPr.nextBillDate : computeDateToDateRenewal(joinDate, null, 1);
       await tx`
         INSERT INTO reseller_profiles (
           user_id, tenant_id, phone, address, nid_number,
@@ -185,10 +197,10 @@ resellers.post(
           ${b.allowedRouterId ?? null}, ${b.allowedPackageIds}::uuid[], ${effOltIds}::uuid[],
           ${joinDate}::date, ${nextInvoiceDate}::date, ${monthlyFeePaisa}
         )`;
-      if (monthlyFeePaisa > 0) {
+      if (joinPr && joinPr.amountPaisa > 0) {
         await tx`
           INSERT INTO reseller_ledger (tenant_id, reseller_id, kind, amount_paisa, reason, actor_id)
-          VALUES (${user.tenantId}, ${ins!.id}, 'invoice', ${monthlyFeePaisa}, ${`1-month join cycle: ${joinDate} to ${nextInvoiceDate}`}, ${user.userId})`;
+          VALUES (${user.tenantId}, ${ins!.id}, 'invoice', ${joinPr.amountPaisa}, ${`Pro-rata join cycle (${joinPr.days}/${joinPr.monthDays} days): ${joinDate} to ${nextInvoiceDate}`}, ${user.userId})`;
       }
       await ensureResellerPrefix(tx, user.tenantId, ins!.id, b.clientIdCustomName?.trim() || b.name, Boolean(b.clientIdCustomName));
       await appendActivity(tx, user.tenantId, {
@@ -209,6 +221,27 @@ resellers.post(
     return c.json(row, 201);
   },
 );
+
+resellers.post("/:id/approve", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can approve pending sub-resellers" });
+  }
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const r = await tx`
+      UPDATE users SET panel_status = 'on', active = true
+      WHERE id = ${id} AND role IN ('reseller', 'sub_reseller', 'retailer') AND panel_status = 'pending'`;
+    if (!r.count) throw new HTTPException(404, { message: "Pending sub-reseller not found" });
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "reseller.approved",
+      entity: "user",
+      entityId: id,
+    });
+  });
+  return c.json({ ok: true });
+});
 
 resellers.patch(
   "/:id",
@@ -350,6 +383,27 @@ resellers.post(
   },
 );
 
+resellers.post("/:id/approve", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can approve pending sub-resellers" });
+  }
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const r = await tx`
+      UPDATE users SET panel_status = 'on', active = true
+      WHERE id = ${id} AND role IN ('reseller', 'sub_reseller', 'retailer') AND panel_status = 'pending'`;
+    if (!r.count) throw new HTTPException(404, { message: "Pending sub-reseller not found" });
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "reseller.approved",
+      entity: "user",
+      entityId: id,
+    });
+  });
+  return c.json({ ok: true });
+});
+
 resellers.patch(
   "/:id/panel-status",
   requirePermission("resellers.manage"),
@@ -460,31 +514,63 @@ resellers.post(
                to_char(next_invoice_date, 'YYYY-MM-DD') AS next_invoice_date,
                COALESCE(monthly_fee_paisa, 0)::text AS monthly_fee_paisa
         FROM reseller_profiles WHERE user_id = ${id}`;
-      const start = b.joinDate ?? rp?.next_invoice_date ?? rp?.join_date ?? dhakaToday();
-      const end = computeDateToDateRenewal(start, null, 1);
-      const amtPaisa = b.amountTaka !== undefined ? takaToPaisa(b.amountTaka) : Number(rp?.monthly_fee_paisa ?? 0);
-      if (amtPaisa <= 0) throw new HTTPException(400, { message: "Invoice amount must be greater than 0" });
+      const start = b.joinDate ?? rp?.join_date ?? dhakaToday();
+      const monthlyFeePaisa = b.amountTaka !== undefined ? takaToPaisa(b.amountTaka) : Number(rp?.monthly_fee_paisa ?? 0);
+      if (monthlyFeePaisa <= 0) throw new HTTPException(400, { message: "Monthly fee amount must be greater than 0" });
+      const pr = computeProRataFirstBill(monthlyFeePaisa, start, 1);
+      const end = pr.nextBillDate;
+      const amtPaisa = Math.round(pr.amountPaisa / 100) * 100;
+      if (amtPaisa <= 0) throw new HTTPException(400, { message: "Pro-rata invoice amount must be greater than 0" });
       await tx`
         INSERT INTO reseller_ledger (tenant_id, reseller_id, kind, amount_paisa, reason, actor_id)
-        VALUES (${user.tenantId}, ${id}, 'invoice', ${amtPaisa}, ${b.reason ?? `1-month reseller bill (${start} → ${end})`}, ${user.userId})`;
+        VALUES (${user.tenantId}, ${id}, 'invoice', ${amtPaisa}, ${b.reason ?? `Pro-rata reseller bill (${pr.days}/${pr.monthDays} days: ${start} -> ${end})`}, ${user.userId})`;
       await tx`
         UPDATE reseller_profiles
         SET join_date = COALESCE(${b.joinDate ?? null}::date, join_date),
             next_invoice_date = ${end}::date,
-            monthly_fee_paisa = COALESCE(${b.amountTaka !== undefined ? amtPaisa : null}, monthly_fee_paisa)
+            monthly_fee_paisa = ${monthlyFeePaisa}
         WHERE user_id = ${id}`;
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "reseller.pro_rata_invoiced",
         entity: "user",
         entityId: id,
-        diff: { start, end, amountPaisa: amtPaisa },
+        diff: { start, end, daysCharged: pr.days, monthDays: pr.monthDays, monthlyFeePaisa, amountPaisa: amtPaisa },
       });
-      return { ok: true, periodStart: start, periodEnd: end, amountPaisa: amtPaisa };
+      return {
+        ok: true,
+        periodStart: start,
+        periodEnd: end,
+        daysCharged: pr.days,
+        monthDays: pr.monthDays,
+        monthlyFeePaisa,
+        amountPaisa: amtPaisa,
+      };
     });
     return c.json(out, 201);
   },
 );
+
+resellers.post("/:id/approve", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can approve pending sub-resellers" });
+  }
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const r = await tx`
+      UPDATE users SET panel_status = 'on', active = true
+      WHERE id = ${id} AND role IN ('reseller', 'sub_reseller', 'retailer') AND panel_status = 'pending'`;
+    if (!r.count) throw new HTTPException(404, { message: "Pending sub-reseller not found" });
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "reseller.approved",
+      entity: "user",
+      entityId: id,
+    });
+  });
+  return c.json({ ok: true });
+});
 
 resellers.patch(
   "/:id/extend-date",

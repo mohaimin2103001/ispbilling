@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from "react";
 import { CopyIdField } from "../../components/CopyIdBadge";
 import { DateInput } from "../../components/DateInput";
+import { PasswordInput } from "../../components/PasswordInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
@@ -763,8 +764,7 @@ export default function EmployeesPage() {
                   </label>
                   <label>
                     {editingEmp ? `${t(lang, "passwordInputLabel")} (${t(lang, "keepPassPlaceholder")})` : `${t(lang, "passwordInputLabel")} *`}
-                    <input
-                      type="password"
+                    <PasswordInput
                       minLength={8}
                       required={!editingEmp}
                       value={password}

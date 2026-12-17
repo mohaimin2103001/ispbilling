@@ -74,7 +74,7 @@ a{color:var(--green-700)}
 table{width:100%;border-collapse:collapse;font-size:14px;min-width:640px}
 th{text-align:left;background:var(--surface2);color:var(--muted);font-size:12px;letter-spacing:.06em;text-transform:uppercase;padding:11px 14px}
 td{padding:12px 14px;border-top:1px solid var(--line)}
-.pill{display:inline-flex;font-size:12px;font-weight:700;padding:3px 10px;border-radius:99px}
+.pill{display:inline-flex;align-items:center;white-space:nowrap;font-size:12px;font-weight:700;padding:3px 10px;border-radius:99px}
 .pill.green{background:var(--green-100);color:var(--green-800)}
 .pill.red{background:var(--red-bg);color:var(--red)}
 .pill.amber{background:var(--amber-bg);color:var(--amber)}

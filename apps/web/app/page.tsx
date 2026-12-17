@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { DateInput } from "../components/DateInput";
+import { PasswordInput } from "../components/PasswordInput";
 import { Shell, useAppShell } from "../components/Shell";
 import { api } from "../lib/api";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatPercent, formatPriorityLabel, formatStatusLabel } from "../lib/format";
@@ -100,7 +101,9 @@ export default function DashboardPage() {
   const [d, setD] = useState<DashboardData | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  // User-chosen collection date range (no fixed presets)
+  const [period, setPeriod] = useState<"weekly" | "monthly" | "yearly" | "custom">("weekly");
+  const [chartMonth, setChartMonth] = useState(() => new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 7));
+  const [chartYear, setChartYear] = useState(() => new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 4));
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
 
@@ -127,10 +130,20 @@ export default function DashboardPage() {
   const [packageId, setPackageId] = useState("");
   const [expireDate, setExpireDate] = useState("");
 
-  const loadDashboard = (f?: string, tDate?: string, rId?: string) => {
+  const loadDashboard = (
+    p: "weekly" | "monthly" | "yearly" | "custom" = period,
+    f?: string,
+    tDate?: string,
+    rId?: string,
+    m: string = chartMonth,
+    y: string = chartYear,
+  ) => {
     const params = new URLSearchParams();
-    if (f) params.set("from", f);
-    if (tDate) params.set("to", tDate);
+    params.set("period", p);
+    if (p === "monthly") params.set("month", m);
+    if (p === "yearly") params.set("year", y);
+    if (p === "custom" && f) params.set("from", f);
+    if (p === "custom" && tDate) params.set("to", tDate);
     if (rId) params.set("router_id", rId);
     const qs = params.toString() ? `?${params}` : "";
     api<DashboardData>(`/v1/merchant/billing/dashboard${qs}`)
@@ -146,7 +159,7 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (!me) return;
-    loadDashboard();
+    loadDashboard(period);
     api<{ items: ClientItem[] }>("/v1/merchant/clients").then((r) => setRecentClients(r.items.slice(0, 6))).catch(() => {});
     if (me.role === "merchant" || me.permissions.includes("tickets.view")) {
       api<{ items: TicketItem[] }>("/v1/merchant/tickets?status=open").then((r) => setOpenTickets(r.items.slice(0, 6))).catch(() => {});
@@ -154,10 +167,18 @@ export default function DashboardPage() {
   }, [me]);
 
   useEffect(() => {
-    if (fromDate && toDate && fromDate <= toDate) {
-      loadDashboard(fromDate, toDate, selectedRouterId || undefined);
+    if (!me) return;
+    if (period === "custom" && fromDate && toDate && fromDate <= toDate) {
+      loadDashboard("custom", fromDate, toDate, selectedRouterId || undefined);
     }
-  }, [fromDate, toDate]);
+  }, [period, fromDate, toDate]);
+
+  useEffect(() => {
+    if (!me) return;
+    if (period !== "custom") {
+      loadDashboard(period, undefined, undefined, selectedRouterId || undefined, chartMonth, chartYear);
+    }
+  }, [period, chartMonth, chartYear]);
 
   useEffect(() => {
     if (searchQ.trim().length < 2) {
@@ -199,7 +220,7 @@ export default function DashboardPage() {
       setPppoePassword("");
       setFullName("");
       setPhone("");
-      loadDashboard(fromDate || undefined, toDate || undefined, selectedRouterId || undefined);
+      loadDashboard(period, fromDate || undefined, toDate || undefined, selectedRouterId || undefined);
       api<{ items: ClientItem[] }>("/v1/merchant/clients").then((r) => setRecentClients(r.items.slice(0, 6))).catch(() => {});
     } catch (ex) {
       setFormErr(ex instanceof Error ? ex.message : "error");
@@ -210,7 +231,27 @@ export default function DashboardPage() {
 
   const activeRouter = d?.routers.find((r) => r.id === selectedRouterId) ?? d?.routerSync ?? null;
   const series = d?.rangeSeries ?? [];
-  const max = Math.max(1, ...series.map((x) => x.totalPaisa));
+  const rawMax = Math.max(0, ...series.map((x) => x.totalPaisa));
+  const max = Math.max(1, rawMax);
+
+  const fmtCompact = (paisa: number, withTaka: boolean) => {
+    const taka = Math.round(paisa / 100);
+    if (taka === 0) return withTaka ? (lang === "bn" ? "৳০" : "৳0") : formatNum(0, lang);
+    if (taka >= 1000) {
+      const kVal = Math.round(taka / 1000);
+      const unit = lang === "bn" ? "হা" : "k";
+      return `${withTaka ? "৳" : ""}${formatNum(kVal, lang)}${unit}`;
+    }
+    return `${withTaka ? "৳" : ""}${formatNum(taka, lang)}`;
+  };
+
+  const monthNamesEn = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const monthNamesBn = ["জানু", "ফেব্রু", "মার্চ", "এপ্রি", "মে", "জুন", "জুলা", "আগ", "সেপ্টে", "অক্টো", "নভে", "ডিসে"];
+  const [selYear, selMon] = chartMonth.split("-");
+  const rangeCountText =
+    period === "yearly"
+      ? lang === "bn" ? `${formatNum(series.length, lang)} মাস` : `${series.length} months`
+      : lang === "bn" ? `${formatNum(series.length, lang)} দিন` : `${series.length} days`;
 
   return (
     <Shell>
@@ -236,6 +277,7 @@ export default function DashboardPage() {
             <Link className="stat clickable" href="/clients/?status=online">
               <div className="label">{t(lang, "onlineOffline")}</div>
               <div className="num">{formatNum(d.onlineClients, lang)} / {formatNum(d.offlineClients, lang)}</div>
+              <div className="sub">{t(lang, "onlineOfflineReconciledSub")}: {formatNum(d.onlineClients + d.offlineClients, lang)}</div>
             </Link>
             <Link className="stat clickable" href="/clients/?status=expired">
               <div className="label">{t(lang, "expiredCard")}</div>
@@ -304,38 +346,130 @@ export default function DashboardPage() {
             </div>
           )}
 
-          <div className="grid-2">
-            {/* Collection Chart with User-Chosen Dates (no presets) */}
-            <div className="card">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 14, marginBottom: 14 }}>
+            {/* Collection Chart: Weekly / Monthly / Yearly / Custom Date Range + Y-axis + Bar Amount Labels */}
+            <div className="card" style={{ gridColumn: "span 1" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
                 <div>
-                  <h3>{t(lang, "collectionChart")}</h3>
-                  <div style={{ fontSize: 13, color: "var(--muted)" }}>
+                  <h3 style={{ margin: 0 }}>{t(lang, "collectionChart")}</h3>
+                  <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 2 }}>
                     {t(lang, "rangeTotal")}: <strong>{formatMoney(d.rangeCollectionPaisa, lang)}</strong>
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                  {(["weekly", "monthly", "yearly", "custom"] as const).map((pKey) => (
+                    <button
+                      key={pKey}
+                      type="button"
+                      className={`sc-btn ${period === pKey ? "primary" : ""}`}
+                      style={{ padding: "4px 9px", fontSize: 12 }}
+                      onClick={() => setPeriod(pKey)}
+                    >
+                      {t(lang, pKey === "weekly" ? "collectionWeeklyBtn" : pKey === "monthly" ? "collectionMonthlyBtn" : pKey === "yearly" ? "collectionYearlyBtn" : "collectionCustomBtn")}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {period === "monthly" && (
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 10 }}>
+                  <select
+                    aria-label={t(lang, "collectionMonthlyBtn")}
+                    value={selMon || "12"}
+                    onChange={(e) => setChartMonth(`${selYear || "2026"}-${e.target.value}`)}
+                    style={{ padding: "5px 10px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }}
+                  >
+                    {Array.from({ length: 12 }, (_, idx) => {
+                      const mm = String(idx + 1).padStart(2, "0");
+                      const mLabel = (lang === "bn" ? monthNamesBn : monthNamesEn)[idx];
+                      return (
+                        <option key={mm} value={mm}>
+                          {mLabel} {formatNum(selYear || "2026", lang)}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <select
+                    value={selYear || "2026"}
+                    onChange={(e) => setChartMonth(`${e.target.value}-${selMon || "12"}`)}
+                    style={{ padding: "5px 10px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }}
+                  >
+                    {[2024, 2025, 2026, 2027].map((yr) => (
+                      <option key={yr} value={String(yr)}>{formatNum(yr, lang)}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {period === "yearly" && (
+                <div style={{ marginBottom: 10 }}>
+                  <select value={chartYear} onChange={(e) => setChartYear(e.target.value)} style={{ padding: "5px 10px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }}>
+                    {[2024, 2025, 2026, 2027].map((yr) => <option key={yr} value={String(yr)}>{formatNum(yr, lang)}</option>)}
+                  </select>
+                </div>
+              )}
+              {period === "custom" && (
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 10 }}>
                   <label style={{ fontSize: 12.5, color: "var(--muted)", display: "inline-flex", alignItems: "center", gap: 6 }}>
                     {t(lang, "fromDate")}
-                    <DateInput value={fromDate} onChange={setFromDate} style={{ width: 145, padding: "4px 8px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
+                    <DateInput value={fromDate} onChange={setFromDate} style={{ width: 135, padding: "4px 8px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
                   </label>
                   <label style={{ fontSize: 12.5, color: "var(--muted)", display: "inline-flex", alignItems: "center", gap: 6 }}>
                     {t(lang, "toDate")}
-                    <DateInput value={toDate} onChange={setToDate} style={{ width: 145, padding: "4px 8px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
+                    <DateInput value={toDate} onChange={setToDate} style={{ width: 135, padding: "4px 8px", borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface2)", color: "var(--ink)" }} />
                   </label>
                 </div>
-              </div>
-              <div className="bars">
-                {series.map((x) => (
-                  <div key={x.day} style={{ flex: 1 }}>
-                    <div className="bar" style={{ height: `${(x.totalPaisa / max) * 130}px` }} title={`${formatDisplayDate(x.day, lang)}: ${formatMoney(x.totalPaisa, lang)}`} />
-                    <div className="bar-label">{formatNum(x.day.slice(5), lang)}</div>
+              )}
+
+              <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: "12px 10px 8px", background: "var(--surface)" }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
+                  {/* Y-axis */}
+                  <div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", fontSize: 10.5, color: "var(--muted)", textAlign: "right", minWidth: 44, paddingBottom: 22 }}>
+                    <span>{rawMax > 0 ? fmtCompact(max, true) : formatMoney(0, lang)}</span>
+                    <span>{rawMax > 0 ? fmtCompact(Math.round(max / 2), true) : formatMoney(0, lang)}</span>
+                    <span>{formatMoney(0, lang)}</span>
                   </div>
-                ))}
+                  <div style={{ flex: 1, display: "flex", alignItems: "flex-end", gap: series.length > 15 ? 2 : 8, paddingTop: 18 }}>
+                    {series.map((x) => {
+                      const takaAmt = Math.round(x.totalPaisa / 100);
+                      const barPx = takaAmt > 0 && rawMax > 0 ? Math.max(4, Math.round((x.totalPaisa / max) * 112)) : 0;
+                      const xLabel =
+                        period === "yearly"
+                          ? (lang === "bn" ? monthNamesBn : monthNamesEn)[Math.max(0, Number(x.day.slice(5, 7)) - 1)] ?? formatNum(x.day.slice(5), lang)
+                          : period === "monthly"
+                          ? formatNum(Number(x.day.slice(8, 10)), lang)
+                          : formatNum(x.day.slice(5), lang);
+                      return (
+                        <div key={x.day} style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "flex-end", alignItems: "center", height: 148 }}>
+                          <div style={{ flex: "0 0 auto", fontSize: series.length > 20 ? 8.5 : 10.5, fontWeight: takaAmt > 0 ? 600 : 400, color: takaAmt > 0 ? "var(--ink)" : "var(--muted)", marginBottom: 3, whiteSpace: "nowrap" }}>
+                            {fmtCompact(x.totalPaisa, false)}
+                          </div>
+                          <div
+                            style={{
+                              flex: "0 0 auto",
+                              width: "100%",
+                              maxWidth: series.length > 20 ? 12 : 34,
+                              height: `${barPx}px`,
+                              background: barPx > 0 ? "var(--green-500)" : "transparent",
+                              borderRadius: "4px 4px 0 0",
+                            }}
+                            title={`${formatDisplayDate(x.day, lang)}: ${formatMoney(x.totalPaisa, lang)}`}
+                          />
+                          <div style={{ flex: "0 0 auto", width: "100%", borderTop: "1px solid var(--line)", paddingTop: 4, fontSize: series.length > 20 ? 9 : 11, color: "var(--muted)", textAlign: "center", whiteSpace: "nowrap" }}>
+                            {xLabel}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+              <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 8 }}>
+                {t(lang, "rangeTotal")}: <strong style={{ color: "var(--ink)" }}>{formatMoney(d.rangeCollectionPaisa, lang)}</strong> · {rangeCountText}
               </div>
             </div>
 
             {/* Single MikroTik Card with Router Selector */}
+            {(me?.role === "merchant" || me?.permissions.includes("mikrotik.view")) && (
             <div className="card clickable" onClick={() => router.push("/mikrotik/")}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 12 }}>
                 <h3>{t(lang, "mikrotikCard")}</h3>
@@ -361,7 +495,7 @@ export default function DashboardPage() {
                 </div>
               ) : activeRouter && activeRouter.lastSyncAt === null ? (
                 <div style={{ color: "var(--muted)" }}>
-                  <div><strong>{activeRouter.name}</strong> · <span className="pill gray">{formatStatusLabel(activeRouter.status, lang)}</span></div>
+                  <div><strong>{activeRouter.name}</strong> · <span className="pill amber">{formatStatusLabel("unknown", lang)}</span></div>
                   <p style={{ marginTop: 10 }}>{t(lang, "neverSynced")}</p>
                 </div>
               ) : activeRouter ? (
@@ -383,6 +517,7 @@ export default function DashboardPage() {
                 </div>
               ) : null}
             </div>
+            )}
           </div>
 
           {/* Next 7 Days Expiry Forecast */}
@@ -411,12 +546,19 @@ export default function DashboardPage() {
             <div className="card">
               <h3>{t(lang, "recentClients")}</h3>
               <div className="table-wrap">
-                <table>
+                <table style={{ minWidth: 0 }}>
                   <thead><tr><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "statusCol")}</th></tr></thead>
                   <tbody>
-                    {recentClients.map((c) => (
-                      <tr key={c.id}><td>{c.name}</td><td>{c.pppoeUsername}</td><td><span className="pill gray">{formatStatusLabel(c.status, lang)}</span></td></tr>
-                    ))}
+                    {recentClients.map((c) => {
+                      const cls = c.status === "active" ? "green" : c.status === "due" ? "amber" : (c.status === "expired" || c.status === "blocked") ? "red" : "gray";
+                      return (
+                        <tr key={c.id}>
+                          <td>{c.name}</td>
+                          <td>{c.pppoeUsername || "—"}</td>
+                          <td style={{ whiteSpace: "nowrap" }}><span className={`pill ${cls}`} style={{ whiteSpace: "nowrap" }}>{formatStatusLabel(c.status, lang)}</span></td>
+                        </tr>
+                      );
+                    })}
                     {recentClients.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
@@ -426,12 +568,19 @@ export default function DashboardPage() {
             <div className="card">
               <h3>{t(lang, "openTickets")}</h3>
               <div className="table-wrap">
-                <table>
+                <table style={{ minWidth: 0 }}>
                   <thead><tr><th>{t(lang, "subjectCol")}</th><th>{t(lang, "priorityCol")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
                   <tbody>
-                    {openTickets.map((tk) => (
-                      <tr key={tk.id}><td>{tk.subject}</td><td>{formatPriorityLabel(tk.priority, lang)}</td><td><span className="pill amber">{formatStatusLabel(tk.status, lang)}</span></td></tr>
-                    ))}
+                    {openTickets.map((tk) => {
+                      const cls = tk.status === "resolved" ? "green" : tk.status === "processing" ? "blue" : tk.status === "closed" ? "gray" : "amber";
+                      return (
+                        <tr key={tk.id}>
+                          <td>{tk.subject}</td>
+                          <td style={{ whiteSpace: "nowrap" }}>{formatPriorityLabel(tk.priority, lang)}</td>
+                          <td style={{ whiteSpace: "nowrap" }}><span className={`pill ${cls}`} style={{ whiteSpace: "nowrap" }}>{formatStatusLabel(tk.status, lang)}</span></td>
+                        </tr>
+                      );
+                    })}
                     {openTickets.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
@@ -451,8 +600,8 @@ export default function DashboardPage() {
             </div>
             {formErr && <div className="error" style={{ marginBottom: 10 }}>{formErr}</div>}
             <form className="form" onSubmit={submitLessInfo}>
-              <label>{t(lang, "pppoeUsername")}<input required value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} /></label>
-              <label>{t(lang, "pppoePassword")}<input required type="password" value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} /></label>
+              <label>{t(lang, "pppoeUsername")}<input required autoComplete="off" value={pppoeUsername} onChange={(e) => setPppoeUsername(e.target.value)} /></label>
+              <label>{t(lang, "pppoePassword")}<PasswordInput required value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} /></label>
               <label>{t(lang, "fullName")}<input required value={fullName} onChange={(e) => setFullName(e.target.value)} /></label>
               <label>{t(lang, "phone")}<input required value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+88017..." /></label>
               <label>{t(lang, "packageLabel")}

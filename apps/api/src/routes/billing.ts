@@ -18,7 +18,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, requirePermission } from "../middleware.js";
+import { assertClientInScope, getBranchScope, getResellerScopeIds, normalizeSearchQuery, requirePermission } from "../middleware.js";
 
 export const billing = new Hono<AppEnv>();
 
@@ -44,8 +44,9 @@ billing.post(
     if (b.method !== "cash" && !b.trxId) throw new HTTPException(400, { message: "trxId is required for bKash/Nagad" });
 
     try {
-      const result = await tenantTx(c.get("deps").sql, user, (tx) =>
-        collectPayment(tx, {
+      const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        await assertClientInScope(tx, user, b.clientId);
+        return collectPayment(tx, {
           tenantId: user.tenantId,
           clientId: b.clientId,
           amountPaisa: takaToPaisa(b.amountTaka),
@@ -57,14 +58,15 @@ billing.post(
           ...(b.receivedAt ? { receivedAt: b.receivedAt } : {}),
           ...(b.mode ? { mode: b.mode } : {}),
           idempotencyKey: key,
-        }),
-      );
+        });
+      });
       return c.json(result, 201);
     } catch (e) {
+      if (e instanceof HTTPException) throw e;
       if (e && typeof e === "object" && "code" in e && e.code === "23505") {
         throw new HTTPException(409, { message: "this transaction was already recorded" });
       }
-      throw e;
+      throw new HTTPException(400, { message: e instanceof Error ? e.message : "Collection failed" });
     }
   },
 );
@@ -72,13 +74,35 @@ billing.post(
 billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const isRes = isResellerRole(user.role);
   const today = dhakaToday();
-  const from = c.req.query("from") ?? addDays(today, -6);
-  const to = c.req.query("to") ?? today;
+  const period = (c.req.query("period") ?? (c.req.query("from") || c.req.query("to") ? "custom" : "weekly")) as
+    | "weekly"
+    | "monthly"
+    | "yearly"
+    | "custom";
+  const monthParam = /^\d{4}-\d{2}$/.test(c.req.query("month") ?? "") ? c.req.query("month")! : today.slice(0, 7);
+  const yearParam = /^\d{4}$/.test(c.req.query("year") ?? "") ? c.req.query("year")! : today.slice(0, 4);
+  const monthDays = (() => {
+    const [yy, mm] = monthParam.split("-").map(Number);
+    return String(new Date(Date.UTC(yy!, mm!, 0)).getUTCDate()).padStart(2, "0");
+  })();
+  const from =
+    period === "monthly"
+      ? `${monthParam}-01`
+      : period === "yearly"
+      ? `${yearParam}-01-01`
+      : c.req.query("from") ?? addDays(today, -6);
+  const to =
+    period === "monthly"
+      ? `${monthParam}-${monthDays}`
+      : period === "yearly"
+      ? `${yearParam}-12-31`
+      : c.req.query("to") ?? today;
   const routerId = c.req.query("router_id") ?? null;
 
   const stats = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
     const [t] = await tx<{
       today: string;
       range_total: string;
@@ -98,67 +122,81 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       SELECT
         (SELECT COALESCE(SUM(p.amount_paisa), 0) FROM payments p
            JOIN clients cl ON cl.id = p.client_id
-           WHERE (p.received_at AT TIME ZONE 'Asia/Dhaka')::date = (now() AT TIME ZONE 'Asia/Dhaka')::date
+           WHERE COALESCE(p.is_reversed, false) = false
+             AND (p.received_at AT TIME ZONE 'Asia/Dhaka')::date = (now() AT TIME ZONE 'Asia/Dhaka')::date
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS today,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS today,
         (SELECT COALESCE(SUM(p.amount_paisa), 0) FROM payments p
            JOIN clients cl ON cl.id = p.client_id
-           WHERE (p.received_at AT TIME ZONE 'Asia/Dhaka')::date BETWEEN ${from}::date AND ${to}::date
+           WHERE COALESCE(p.is_reversed, false) = false
+             AND (p.received_at AT TIME ZONE 'Asia/Dhaka')::date BETWEEN ${from}::date AND ${to}::date
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS range_total,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS range_total,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved'
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS clients,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS clients,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.is_inactive = false
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type <> 'free' AND cl.is_inactive = false
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS billing_clients,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS billing_clients,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.status = 'active'
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.status = 'active'
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS active,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS active,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.is_online = true
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_online = true
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS online,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS online,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.is_online = false AND cl.is_inactive = false
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND COALESCE(cl.is_online, false) = false
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS offline,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS offline,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.status = 'expired'
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type NOT IN ('free', 'vip') AND cl.status = 'expired'
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS expired,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS expired,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.status IN ('active', 'due') AND cl.due_paisa > 0
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type <> 'free' AND cl.is_inactive = false AND cl.due_paisa > 0
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS due_clients,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS due_clients,
         (SELECT COALESCE(SUM(cl.due_paisa), 0) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free'
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type <> 'free' AND cl.is_inactive = false AND cl.due_paisa > 0
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS due,
-        (SELECT COUNT(*) FROM incoming_transfers WHERE status = 'unmatched') AS unmatched,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS due,
+        (SELECT CASE WHEN ${isRes} THEN 0 ELSE (SELECT COUNT(*) FROM incoming_transfers WHERE status = 'unmatched') END) AS unmatched,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free'
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type NOT IN ('free', 'vip') AND cl.is_inactive = false
              AND cl.expires_on = (now() AT TIME ZONE 'Asia/Dhaka')::date AND cl.due_paisa = 0
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS expiring_today_paid,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS expiring_today_paid,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free'
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type NOT IN ('free', 'vip') AND cl.is_inactive = false
              AND cl.expires_on = (now() AT TIME ZONE 'Asia/Dhaka')::date AND cl.due_paisa > 0
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS expiring_today_unpaid,
-        COALESCE((SELECT balance_paisa FROM sms_wallets WHERE tenant_id = ${user.tenantId}), 0) AS sms_balance`;
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS expiring_today_unpaid,
+        COALESCE((SELECT CASE WHEN ${isRes} THEN 0 ELSE (SELECT balance_paisa FROM sms_wallets WHERE tenant_id = ${user.tenantId}) END), 0) AS sms_balance`;
 
-    const week = await tx<{ day: string; total: string }[]>`
-      SELECT to_char(d::date, 'YYYY-MM-DD') AS day,
-             COALESCE((SELECT SUM(p.amount_paisa) FROM payments p
-                       JOIN clients cl ON cl.id = p.client_id
-                       WHERE (p.received_at AT TIME ZONE 'Asia/Dhaka')::date = d::date
-                         AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-                         AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})), 0) AS total
-      FROM generate_series(${from}::date, ${to}::date, '1 day') d`;
+    const week =
+      period === "yearly"
+        ? await tx<{ day: string; total: string }[]>`
+            SELECT ${yearParam} || '-' || lpad(m::text, 2, '0') AS day,
+                   COALESCE((SELECT SUM(p.amount_paisa) FROM payments p
+                             JOIN clients cl ON cl.id = p.client_id
+                             WHERE COALESCE(p.is_reversed, false) = false
+                               AND to_char((p.received_at AT TIME ZONE 'Asia/Dhaka')::date, 'YYYY-MM') = (${yearParam} || '-' || lpad(m::text, 2, '0'))
+                               AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+                               AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))), 0) AS total
+            FROM generate_series(1, 12) m`
+        : await tx<{ day: string; total: string }[]>`
+            SELECT to_char(d::date, 'YYYY-MM-DD') AS day,
+                   COALESCE((SELECT SUM(p.amount_paisa) FROM payments p
+                             JOIN clients cl ON cl.id = p.client_id
+                             WHERE COALESCE(p.is_reversed, false) = false
+                               AND (p.received_at AT TIME ZONE 'Asia/Dhaka')::date = d::date
+                               AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+                               AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))), 0) AS total
+            FROM generate_series(${from}::date, ${to}::date, '1 day') d`;
 
     const forecast = await tx<{ day: string; count: string; total_bill: string }[]>`
       SELECT to_char(d::date, 'YYYY-MM-DD') AS day,
@@ -168,68 +206,75 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       LEFT JOIN clients cl ON cl.deleted_at IS NULL AND cl.client_type <> 'free'
         AND cl.expires_on = d::date
         AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
+        AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))
       LEFT JOIN packages pk ON pk.id = cl.package_id
       GROUP BY d::date ORDER BY d::date`;
 
-    const routers = await tx<{
-      id: string;
-      name: string;
-      status: string;
-      lastSyncAt: string | null;
-      lastSyncStatus: string;
-      totalUsers: number | null;
-      onlineUsers: number | null;
-      offlineUsers: number | null;
-    }[]>`
-      SELECT id, name, status,
-             last_sync_at AS "lastSyncAt",
-             last_sync_status AS "lastSyncStatus",
-             CASE WHEN last_sync_at IS NULL THEN NULL ELSE total_users END AS "totalUsers",
-             CASE WHEN last_sync_at IS NULL THEN NULL ELSE online_users END AS "onlineUsers",
-             CASE WHEN last_sync_at IS NULL THEN NULL ELSE offline_users END AS "offlineUsers"
-      FROM routers
-      WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
-      ORDER BY name`;
+    const routers = isRes
+      ? []
+      : await tx<{
+          id: string;
+          name: string;
+          status: string;
+          lastSyncAt: string | null;
+          lastSyncStatus: string;
+          totalUsers: number | null;
+          onlineUsers: number | null;
+          offlineUsers: number | null;
+        }[]>`
+          SELECT id, name,
+                 CASE WHEN last_sync_at IS NULL OR last_sync_status = 'never' THEN 'unknown' ELSE status END AS status,
+                 last_sync_at AS "lastSyncAt",
+                 last_sync_status AS "lastSyncStatus",
+                 CASE WHEN last_sync_at IS NULL THEN NULL ELSE total_users END AS "totalUsers",
+                 CASE WHEN last_sync_at IS NULL THEN NULL ELSE online_users END AS "onlineUsers",
+                 CASE WHEN last_sync_at IS NULL THEN NULL ELSE offline_users END AS "offlineUsers"
+          FROM routers
+          WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
+          ORDER BY name`;
 
     const routerSync = routerId
       ? (routers.find((r) => r.id === routerId) ?? null)
       : (routers[0] ?? null);
 
-    const networkAlertsSummary = await getNetworkAlertsSummary(tx, user.tenantId, branchScope);
+    const networkAlertsSummary = isRes ? { activeAlerts: 0, acknowledgedAlerts: 0, critical: 0 } : await getNetworkAlertsSummary(tx, user.tenantId, branchScope);
 
-    const activeNetworkAlerts = await tx`
-      SELECT na.id, na.category, na.alert_type AS "alertType", na.severity, na.state,
-             COALESCE(r.name, o.name, na.device_name) AS "deviceName",
-             COALESCE(u.pon_port, na.pon_port) AS "ponPort",
-             COALESCE(u.serial_number, u.mac_address, na.onu_label) AS "onuLabel",
-             na.reason_key AS "reasonKey", na.reason_text AS "reasonText",
-             na.started_at AS "startedAt"
-      FROM network_alerts na
-      LEFT JOIN routers r ON r.id = na.router_id
-      LEFT JOIN olts o ON o.id = na.olt_id
-      LEFT JOIN olt_onus u ON u.id = na.onu_id
-      WHERE na.state = 'active'
-        AND (
-          ${branchScope}::uuid IS NULL
-          OR r.branch_id = ${branchScope}
-          OR o.branch_id = ${branchScope}
-          OR (na.router_id IS NULL AND na.olt_id IS NULL)
-        )
-      ORDER BY CASE na.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, na.started_at DESC
-      LIMIT 10`;
+    const activeNetworkAlerts = isRes
+      ? []
+      : await tx`
+          SELECT na.id, na.category, na.alert_type AS "alertType", na.severity, na.state,
+                 COALESCE(r.name, o.name, na.device_name) AS "deviceName",
+                 COALESCE(u.pon_port, na.pon_port) AS "ponPort",
+                 COALESCE(u.serial_number, u.mac_address, na.onu_label) AS "onuLabel",
+                 na.reason_key AS "reasonKey", na.reason_text AS "reasonText",
+                 na.started_at AS "startedAt"
+          FROM network_alerts na
+          LEFT JOIN routers r ON r.id = na.router_id
+          LEFT JOIN olts o ON o.id = na.olt_id
+          LEFT JOIN olt_onus u ON u.id = na.onu_id
+          WHERE na.state = 'active'
+            AND (
+              ${branchScope}::uuid IS NULL
+              OR r.branch_id = ${branchScope}
+              OR o.branch_id = ${branchScope}
+              OR (na.router_id IS NULL AND na.olt_id IS NULL)
+            )
+          ORDER BY CASE na.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, na.started_at DESC
+          LIMIT 10`;
 
-    const oltAlerts = await tx`
-      SELECT na.id, COALESCE(o.name, na.device_name) AS "oltName",
-             COALESCE(u.pon_port, na.pon_port) AS "ponPort",
-             COALESCE(u.serial_number, u.mac_address, na.onu_label) AS "onuSerial",
-             na.alert_type AS "alertType", na.severity, na.state,
-             na.reason_text AS "reasonText", na.details, na.started_at AS "createdAt"
-      FROM network_alerts na
-      LEFT JOIN olts o ON o.id = na.olt_id
-      LEFT JOIN olt_onus u ON u.id = na.onu_id
-      WHERE na.category = 'olt' AND na.state IN ('active', 'acknowledged')
-      ORDER BY na.started_at DESC LIMIT 10`;
+    const oltAlerts = isRes
+      ? []
+      : await tx`
+          SELECT na.id, COALESCE(o.name, na.device_name) AS "oltName",
+                 COALESCE(u.pon_port, na.pon_port) AS "ponPort",
+                 COALESCE(u.serial_number, u.mac_address, na.onu_label) AS "onuSerial",
+                 na.alert_type AS "alertType", na.severity, na.state,
+                 na.reason_text AS "reasonText", na.details, na.started_at AS "createdAt"
+          FROM network_alerts na
+          LEFT JOIN olts o ON o.id = na.olt_id
+          LEFT JOIN olt_onus u ON u.id = na.onu_id
+          WHERE na.category = 'olt' AND na.state IN ('active', 'acknowledged')
+          ORDER BY na.started_at DESC LIMIT 10`;
 
     const [targetRow] = await tx<{
       billable_clients: string;
@@ -238,22 +283,22 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
     }[]>`
       SELECT
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.is_inactive = false AND cl.client_type <> 'free'
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_inactive = false AND cl.client_type <> 'free'
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS billable_clients,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS billable_clients,
         (SELECT COALESCE(SUM(GREATEST(0, pk.price_paisa - cl.discount_paisa)), 0)
            FROM clients cl
            JOIN packages pk ON pk.id = cl.package_id
-           WHERE cl.deleted_at IS NULL AND cl.is_inactive = false AND cl.client_type <> 'free'
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_inactive = false AND cl.client_type <> 'free'
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS target_paisa,
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS target_paisa,
         (SELECT COALESCE(SUM(p.amount_paisa), 0)
            FROM payments p
            JOIN clients cl ON cl.id = p.client_id
            WHERE p.is_reversed = false AND p.is_test = false
              AND to_char(p.received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})) AS achieved_paisa`;
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS achieved_paisa`;
 
     return { t: t!, week, forecast, routers, routerSync, oltAlerts, networkAlertsSummary, activeNetworkAlerts, targetRow: targetRow! };
   });
@@ -266,6 +311,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
   return c.json({
     role: user.role,
     ...(isResellerRole(user.role) ? {} : { branchId: user.branchId }),
+    period,
     from,
     to,
     todayCollectionPaisa: Number(stats.t.today),
@@ -331,6 +377,7 @@ billing.post(
     }
     try {
       const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        await assertClientInScope(tx, user, b.clientId);
         const res = await collectPaymentV2(tx, {
           tenantId: user.tenantId,
           clientId: b.clientId,
@@ -353,10 +400,11 @@ billing.post(
       });
       return c.json(result, 201);
     } catch (e) {
+      if (e instanceof HTTPException) throw e;
       if (e && typeof e === "object" && "code" in e && e.code === "23505") {
         throw new HTTPException(409, { message: "this transaction was already recorded" });
       }
-      throw e;
+      throw new HTTPException(400, { message: e instanceof Error ? e.message : "Collection failed" });
     }
   },
 );
@@ -376,16 +424,17 @@ billing.post(
     if (b.waiveGapCharge && user.role !== "merchant") {
       throw new HTTPException(403, { message: "only merchant can waive gap charge" });
     }
-    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
-      changeClientBillingCycle(tx, {
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, b.clientId);
+      return changeClientBillingCycle(tx, {
         tenantId: user.tenantId,
         actorId: user.userId,
         clientId: b.clientId,
         newBillDay: b.newBillDay,
         today: b.today ?? dhakaToday(),
         waiveGapCharge: b.waiveGapCharge,
-      }),
-    );
+      });
+    });
     return c.json(res);
   },
 );
@@ -432,6 +481,7 @@ billing.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, b.clientId);
       const [cl] = await tx<{ status: string; is_blocked: boolean; reseller_id: string | null; sub_reseller_id: string | null }[]>`
         SELECT status, is_blocked, reseller_id, sub_reseller_id FROM clients WHERE id = ${b.clientId} AND deleted_at IS NULL FOR UPDATE`;
       if (!cl) throw new HTTPException(404, { message: "client not found" });
@@ -481,6 +531,18 @@ billing.post(
     const b = c.req.valid("json");
     const amountPaisa = takaToPaisa(b.amountTaka);
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, b.clientId);
+      const [cl] = await tx<{ due_paisa: string; price_paisa: string }[]>`
+        SELECT c.due_paisa::text, p.price_paisa::text
+        FROM clients c JOIN packages p ON p.id = c.package_id
+        WHERE c.id = ${b.clientId} AND c.deleted_at IS NULL`;
+      if (!cl) throw new HTTPException(404, { message: "client not found" });
+      const pkgBill = Number(cl.price_paisa ?? 0);
+      const curDue = Number(cl.due_paisa ?? 0);
+      const maxAllowed = b.discountType === "permanent" ? pkgBill : Math.max(curDue, pkgBill);
+      if (amountPaisa > maxAllowed) {
+        throw new HTTPException(400, { message: "Discount cannot exceed the client's bill" });
+      }
       if (isResellerRole(user.role)) {
         const [u] = await tx<{ max_discount_paisa: string }[]>`SELECT max_discount_paisa FROM users WHERE id = ${user.userId}`;
         const cap = Number(u?.max_discount_paisa ?? 0);
@@ -636,7 +698,10 @@ billing.post(
     if (!cpn) throw new HTTPException(404, { message: "Invalid or expired coupon code" });
     const billPaisa = takaToPaisa(b.billTaka);
     if (billPaisa < Number(cpn.min_bill_paisa)) throw new HTTPException(400, { message: "Bill below coupon minimum" });
-    const discountPaisa = Math.min(billPaisa, Number(cpn.discount_paisa));
+    if (Number(cpn.discount_paisa) > billPaisa) {
+      throw new HTTPException(400, { message: `Discount amount (৳${Math.round(Number(cpn.discount_paisa) / 100)}) cannot exceed bill (৳${Math.round(billPaisa / 100)})` });
+    }
+    const discountPaisa = Number(cpn.discount_paisa);
     return c.json({ valid: true, code: cpn.code, discountPaisa, payablePaisa: Math.max(0, billPaisa - discountPaisa) });
   },
 );
@@ -645,6 +710,10 @@ billing.post(
 billing.get("/client-reports", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
   const q = c.req.query();
+  const sq = normalizeSearchQuery(q.q);
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
   const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const items = await tx<{
       id: string;
@@ -652,7 +721,8 @@ billing.get("/client-reports", requirePermission("billing.view"), async (c) => {
       clientId: string;
       clientCode: string;
       clientName: string;
-      pppoeUsername: string;
+      phone: string | null;
+      pppoeUsername: string | null;
       billingSystem: string;
       clientType: string;
       method: string;
@@ -668,7 +738,7 @@ billing.get("/client-reports", requirePermission("billing.view"), async (c) => {
       boxName: string | null;
     }[]>`
       SELECT py.id, py.received_at::text AS "receivedAt", py.client_id AS "clientId",
-             c.code AS "clientCode", c.name AS "clientName", c.pppoe_username::text AS "pppoeUsername",
+             c.code AS "clientCode", c.name AS "clientName", c.phone, c.pppoe_username::text AS "pppoeUsername",
              COALESCE(c.billing_system, 'fixed_date') AS "billingSystem",
              c.client_type AS "clientType",
              py.method, py.channel, py.amount_paisa AS "amountPaisa",
@@ -687,6 +757,13 @@ billing.get("/client-reports", requirePermission("billing.view"), async (c) => {
       LEFT JOIN users u ON u.id = py.collector_id
       WHERE py.tenant_id = ${user.tenantId}
         AND COALESCE(py.is_reversed, false) = false
+        AND c.deleted_at IS NULL AND c.approval_status = 'approved'
+        AND (${like}::text IS NULL
+             OR c.name ILIKE ${like}
+             OR COALESCE(c.pppoe_username::text, '') ILIKE ${like}
+             OR LOWER(c.code) = LOWER(${norm})
+             OR (${sq.allowPhoneSubstr}::boolean AND c.phone LIKE ${normLike})
+             OR (NOT ${sq.allowPhoneSubstr}::boolean AND c.phone = ${norm}))
         AND (${q.billFrom || null}::date IS NULL OR (py.received_at AT TIME ZONE 'Asia/Dhaka')::date >= ${q.billFrom || null}::date)
         AND (${q.billTo || null}::date IS NULL OR (py.received_at AT TIME ZONE 'Asia/Dhaka')::date <= ${q.billTo || null}::date)
         AND (${q.billingType || null}::text IS NULL OR c.billing_system = ${q.billingType || null})
@@ -753,6 +830,7 @@ billing.post(
     }
     try {
       const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        await assertClientInScope(tx, user, b.clientId);
         const res = await rechargeClientV2(tx, {
           tenantId: user.tenantId,
           clientId: b.clientId,
@@ -797,6 +875,7 @@ billing.post(
     const b = c.req.valid("json");
     try {
       const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        await assertClientInScope(tx, user, b.clientId);
         const out = await applyClientAdvance(tx, {
           tenantId: user.tenantId,
           actorId: user.userId,
@@ -832,6 +911,7 @@ billing.post(
     const b = c.req.valid("json");
     try {
       const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        await assertClientInScope(tx, user, b.clientId);
         const out = await depositClientAdvance(tx, {
           tenantId: user.tenantId,
           actorId: user.userId,

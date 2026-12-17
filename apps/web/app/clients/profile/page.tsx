@@ -158,6 +158,10 @@ export default function ClientProfilePage() {
   const [profMenuUp, setProfMenuUp] = useState(false);
   const profMenuRef = useRef<HTMLDivElement | null>(null);
   const [callingNow, setCallingNow] = useState(false);
+  const [subForm, setSubForm] = useState<{
+    code: string; name: string; phone: string; address: string | null;
+    pppoeUsername: string; packageName: string; displaySpeedMbps: number | null; pricePaisa: string;
+  } | null>(null);
 
   // Hardware / Fiber / Identity Edit Modal (Part 8, 12, 14)
   const [hwFiber, setHwFiber] = useState("");
@@ -176,6 +180,7 @@ export default function ClientProfilePage() {
   const [waiveDiff, setWaiveDiff] = useState(false);
   const [revealedPass, setRevealedPass] = useState<string | null>(null);
   const [newPppoePass, setNewPppoePass] = useState("");
+  const [showNewPppoePass, setShowNewPppoePass] = useState(false);
   const [cycleDay, setCycleDay] = useState("1");
   const [editAddr, setEditAddr] = useState("");
   const [editLat, setEditLat] = useState("");
@@ -330,6 +335,17 @@ export default function ClientProfilePage() {
       setCallingNow(false);
     }
   };
+  const openSubscriberForm = async () => {
+    if (!clientId) return;
+    setErr(null);
+    try {
+      const r = await api<{ formType: string; subscriber: NonNullable<typeof subForm> }>(`/v1/merchant/clients/${clientId}/subscriber-form`);
+      setSubForm(r.subscriber);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
+
   const quickPost = async (url: string, label: string, body?: unknown, method: "POST" | "DELETE" = "POST") => {
     try {
       await api(url, { method, ...(body !== undefined ? { json: body } : {}) });
@@ -432,8 +448,11 @@ export default function ClientProfilePage() {
               <div className="k">{t(lang, "billBucketLabel")}</div>
               <div className="v">{formatMoney(data.money.billPaisa, lang)}</div>
               <div className="sub">
-                {data.client.packageName} · {t(lang, "expireDate")}: {formatDisplayDate(data.client.expiresOn, lang)} (11:59 AM)
-                {dayLeft !== null && (
+                {data.client.packageName} · {t(lang, "expireDate")}:{" "}
+                {data.client.clientType === "vip" || data.client.clientType === "free"
+                  ? "—"
+                  : `${formatDisplayDate(data.client.expiresOn, lang)} (11:59 AM)`}
+                {data.client.clientType !== "vip" && data.client.clientType !== "free" && dayLeft !== null && (
                   <span style={{ marginLeft: 8, color: dayLeft < 0 ? "var(--red)" : "var(--muted)", fontWeight: 600 }}>
                     ({t(lang, "dayLeftCol")}: {formatNum(dayLeft, lang)})
                   </span>
@@ -457,10 +476,12 @@ export default function ClientProfilePage() {
 
           {/* Tidy Primary Action Bar + Scrollable ⋮ Action Menu (Part 5.2 & Part 12) */}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 16, position: "relative" }}>
-            <button type="button" className="sc-btn primary" onClick={() => {
-              const pay = Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa)) / 100;
-              setAmt(String(pay)); setErr(null); setActiveModal("recharge");
-            }}>{t(lang, "rechargeBtn")}</button>
+            {data.client.clientType !== "vip" && data.client.clientType !== "free" && (
+              <button type="button" className="sc-btn primary" onClick={() => {
+                const pay = Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa)) / 100;
+                setAmt(String(pay)); setErr(null); setActiveModal("recharge");
+              }}>{t(lang, "rechargeBtn")}</button>
+            )}
             <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.duePaisa / 100)); setPromiseDate(""); setErr(null); setActiveModal("due"); }}>{t(lang, "duePromiseTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => {
               setAdvMode(data.money.advancePaisa > 0 ? "apply" : "deposit");
@@ -473,6 +494,7 @@ export default function ClientProfilePage() {
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOnBtn"), { enabled: true })}>{t(lang, "lineOnBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOffBtn"), { enabled: false })}>{t(lang, "lineOffBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${clientId}&clientName=${encodeURIComponent(data.client.name)}&pppoe=${encodeURIComponent(data.client.pppoeUsername)}`)}>{t(lang, "createTicketBtn")}</button>
+            <button type="button" className="sc-btn" onClick={openSubscriberForm}>{t(lang, "subscriberFormPrintBtn")}</button>
 
             <div style={{ position: "relative", marginLeft: "auto" }}>
               <button
@@ -546,7 +568,7 @@ export default function ClientProfilePage() {
                     setHwThana(String(data.client.thana ?? ""));
                     setErr(null);
                     setActiveModal("hardware");
-                  }}>{t(lang, "editBtn")} Hardware & Fiber</button>
+                  }}>{t(lang, "hardwareFiberBtnLabel")}</button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setSmsBody(""); setErr(null); setActiveModal("sms"); }}>{t(lang, "sendSmsTitle")}</button>
                   <button type="button" className="sc-btn" style={{ color: "var(--red)" }} onClick={() => { setProfMenuOpen(false); if (window.confirm(t(lang, "confirmTrashMsg"))) quickPost(`/v1/merchant/clients/${clientId}`, t(lang, "trashBtn"), undefined, "DELETE"); }}>{t(lang, "trashBtn")}</button>
                 </div>
@@ -1438,7 +1460,12 @@ export default function ClientProfilePage() {
               await quickPost(`/v1/merchant/clients/${clientId}/pppoe-password`, t(lang, "changePassBtn"), { newPassword: newPppoePass });
               setActiveModal(null);
             }}>
-              <label>{t(lang, "newPasswordLabel")}<input required minLength={4} value={newPppoePass} onChange={(e) => setNewPppoePass(e.target.value)} /></label>
+              <label>{t(lang, "newPasswordLabel")}
+                <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                  <input required type={showNewPppoePass ? "text" : "password"} autoComplete="new-password" minLength={4} value={newPppoePass} onChange={(e) => setNewPppoePass(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
+                  <button type="button" aria-label={showNewPppoePass ? "Hide" : "Show"} onClick={() => setShowNewPppoePass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showNewPppoePass ? "🙈" : "👁"}</button>
+                </div>
+              </label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "changePassBtn")}</button>
@@ -1600,6 +1627,37 @@ export default function ClientProfilePage() {
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {subForm && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(640px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "subscriberFormTitle")}</h3>
+              <button type="button" className="sc-btn" onClick={() => setSubForm(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <div id="subscriber-form-printable" style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 16, display: "grid", gap: 8, background: "var(--surface2)" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--line)", paddingBottom: 8 }}>
+                <strong>AutoNovaQ ISP — {t(lang, "subscriberFormTitle")}</strong>
+                <code>{formatNum(subForm.code, lang)}</code>
+              </div>
+              <div className="wiz-grid">
+                <div>{t(lang, "nameCol")}: <strong>{subForm.name}</strong></div>
+                <div>{t(lang, "phone")}: <strong>{formatNum(subForm.phone, lang)}</strong></div>
+                <div>PPPoE: <code>{subForm.pppoeUsername}</code></div>
+                <div>{t(lang, "packageLabel")}: <strong>{subForm.packageName} ({subForm.displaySpeedMbps ? `${formatNum(subForm.displaySpeedMbps, lang)} Mbps` : "—"})</strong></div>
+                <div>{t(lang, "monthlyBillLabel")}: <strong>{formatMoney(subForm.pricePaisa, lang)}</strong></div>
+                <div>{t(lang, "addressLabel")}: <strong>{subForm.address ?? "—"}</strong></div>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+              <button type="button" className="sc-btn" onClick={() => setSubForm(null)}>{t(lang, "closeBtn")}</button>
+              <button type="button" className="sc-btn primary" onClick={() => { if (typeof window !== "undefined") window.print(); }}>
+                {t(lang, "subscriberFormPrintBtn")}
+              </button>
+            </div>
           </div>
         </div>
       )}

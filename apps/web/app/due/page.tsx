@@ -7,7 +7,7 @@ import { DateInput } from "../../components/DateInput";
 import { RechargeModal } from "../../components/RechargeModal";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDisplayDate, formatMoney, formatNum } from "../../lib/format";
+import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
 interface DueRow {
@@ -81,12 +81,13 @@ function BillingDueInner() {
   const searchParams = useSearchParams();
   const tab = (searchParams.get("tab") ?? "due") as "due" | "free" | "vip" | "advance" | "resellers" | "deposits" | "unmatched" | "reports" | "vat" | "refunds";
 
+  const [dueQ, setDueQ] = useState("");
   const [duePopId, setDuePopId] = useState("");
   const [dueZoneId, setDueZoneId] = useState("");
   const [dueAreaId, setDueAreaId] = useState("");
   const [vatMonth, setVatMonth] = useState(() => new Date().toISOString().slice(0, 7));
-  const [vatData, setVatData] = useState<{ month: string; totalVatPaisa: number; count: number; items: { id: string; code: string; clientName: string; pppoeUsername: string; billPaisa: number; discountPaisa: number; vatPercent: number; vatPaisa: number; billingMonth: string; createdAt: string }[] } | null>(null);
-  const [refundRows, setRefundRows] = useState<{ id: string; code: string; clientName: string; pppoeUsername: string; amountPaisa: number; method: string; reason: string; rolledBackValidity: boolean; closedMonth: boolean; createdByName: string | null; createdAt: string }[]>([]);
+  const [vatData, setVatData] = useState<{ month: string; totalVatPaisa: number; count: number; items: { id: string; code: string; clientName: string; phone?: string | null; pppoeUsername: string | null; billPaisa: number; discountPaisa: number; vatPercent: number; vatPaisa: number; billingMonth: string; createdAt: string }[] } | null>(null);
+  const [refundRows, setRefundRows] = useState<{ id: string; code: string; clientName: string; phone?: string | null; pppoeUsername: string | null; amountPaisa: number; method: string; reason: string; rolledBackValidity: boolean; closedMonth: boolean; createdByName: string | null; createdAt: string }[]>([]);
 
   const [dueData, setDueData] = useState<DuePayload | null>(null);
   const [specialLists, setSpecialLists] = useState<{ free: DueRow[]; vip: DueRow[]; advance: DueRow[] }>({ free: [], vip: [], advance: [] });
@@ -119,7 +120,7 @@ function BillingDueInner() {
   const [repBoxId, setRepBoxId] = useState("");
   const [repCollector, setRepCollector] = useState("");
   const [repClientType, setRepClientType] = useState("");
-  const [repData, setRepData] = useState<{ count: number; totalAmountPaisa: number; totalDiscountPaisa: number; items: { id: string; receivedAt: string; clientCode: string; clientName: string; pppoeUsername: string; method: string; amountPaisa: number; discountPaisa: number; billPaisa: number; duePaisa: number; receivedByName: string; popName: string | null; zoneName: string | null; areaName: string | null }[] } | null>(null);
+  const [repData, setRepData] = useState<{ count: number; totalAmountPaisa: number; totalDiscountPaisa: number; items: { id: string; receivedAt: string; clientCode: string; clientName: string; phone?: string | null; pppoeUsername: string | null; method: string; amountPaisa: number; discountPaisa: number; billPaisa: number; duePaisa: number; receivedByName: string; popName: string | null; zoneName: string | null; areaName: string | null }[] } | null>(null);
   const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
   const [zones, setZones] = useState<{ id: string; popId: string; name: string }[]>([]);
   const [areas, setAreas] = useState<{ id: string; zoneId: string; name: string }[]>([]);
@@ -152,6 +153,7 @@ function BillingDueInner() {
 
   const loadClientReports = useCallback(() => {
     const qs = new URLSearchParams();
+    if (dueQ.trim()) qs.set("q", dueQ.trim());
     if (repBillFrom) qs.set("billFrom", repBillFrom);
     if (repBillTo) qs.set("billTo", repBillTo);
     if (repBillingType) qs.set("billingType", repBillingType);
@@ -167,35 +169,41 @@ function BillingDueInner() {
     if (repCollector) qs.set("collectedBy", repCollector);
     if (repClientType) qs.set("clientType", repClientType);
     api<typeof repData>(`/v1/merchant/billing/client-reports?${qs}`).then(setRepData).catch(() => {});
-  }, [repBillFrom, repBillTo, repBillingType, repBillType, repMethod, repDiscount, repMinAmt, repMaxAmt, repPopId, repZoneId, repAreaId, repBoxId, repCollector, repClientType]);
+  }, [dueQ, repBillFrom, repBillTo, repBillingType, repBillType, repMethod, repDiscount, repMinAmt, repMaxAmt, repPopId, repZoneId, repAreaId, repBoxId, repCollector, repClientType]);
 
   const loadAll = useCallback(() => {
+    const trimmedQ = dueQ.trim();
     const dueQs = new URLSearchParams();
     if (duePopId) dueQs.set("popId", duePopId);
     if (dueZoneId) dueQs.set("zoneId", dueZoneId);
     if (dueAreaId) dueQs.set("areaId", dueAreaId);
+    if (trimmedQ) dueQs.set("q", trimmedQ);
+    const qSuffix = trimmedQ ? `?q=${encodeURIComponent(trimmedQ)}` : "";
     api<DuePayload>(`/v1/merchant/billing/due${dueQs.toString() ? `?${dueQs}` : ""}`).then(setDueData).catch(() => {});
-    api<typeof specialLists>("/v1/merchant/billing/special-lists").then(setSpecialLists).catch(() => {});
-    api<{ items: ResellerDueItem[] }>("/v1/merchant/billing/due/resellers").then((r) => setResellerDue(r.items)).catch(() => {});
+    api<typeof specialLists>(`/v1/merchant/billing/special-lists${qSuffix}`).then(setSpecialLists).catch(() => {});
+    api<{ items: ResellerDueItem[] }>(`/v1/merchant/billing/due/resellers${qSuffix}`).then((r) => setResellerDue(r.items)).catch(() => {});
     api<{ items: CashBalanceRow[] }>("/v1/merchant/accounts/cash-balances").then((r) => setCashRows(r.items)).catch(() => {});
     api<{ items: UnmatchedTransfer[] }>("/v1/merchant/payments/unmatched").then((r) => setUnmatchedRows(r.items)).catch(() => {});
     loadDeposits();
-    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy").then((h) => {
+    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas; boxes?: typeof boxes }>("/v1/merchant/hierarchy/options").then((h) => {
       setPops(h.pops ?? []);
       setZones(h.zones ?? []);
       setAreas(h.areas ?? []);
+      setBoxes(h.boxes ?? []);
     }).catch(() => {});
-    api<{ items: typeof boxes }>("/v1/merchant/hierarchy/splitter-boxes").then((r) => setBoxes(r.items ?? [])).catch(() => {});
     api<{ items: typeof staffOpts }>("/v1/merchant/employees").then((r) => setStaffOpts(r.items ?? [])).catch(() => {});
-  }, [loadDeposits, duePopId, dueZoneId, dueAreaId]);
+  }, [loadDeposits, dueQ, duePopId, dueZoneId, dueAreaId]);
 
   useEffect(() => {
     if (tab === "vat") {
-      api<typeof vatData>(`/v1/merchant/billing/vat-report?month=${encodeURIComponent(vatMonth)}`).then(setVatData).catch(() => {});
+      const qs = new URLSearchParams({ month: vatMonth });
+      if (dueQ.trim()) qs.set("q", dueQ.trim());
+      api<typeof vatData>(`/v1/merchant/billing/vat-report?${qs}`).then(setVatData).catch(() => {});
     } else if (tab === "refunds") {
-      api<{ items: typeof refundRows }>("/v1/merchant/billing/refunds").then((r) => setRefundRows(r.items ?? [])).catch(() => {});
+      const qSuffix = dueQ.trim() ? `?q=${encodeURIComponent(dueQ.trim())}` : "";
+      api<{ items: typeof refundRows }>(`/v1/merchant/billing/refunds${qSuffix}`).then((r) => setRefundRows(r.items ?? [])).catch(() => {});
     }
-  }, [tab, vatMonth]);
+  }, [tab, vatMonth, dueQ]);
 
   useEffect(() => {
     loadAll();
@@ -335,8 +343,8 @@ function BillingDueInner() {
                     <span>{c.name}</span>
                   </span>
                 </td>
-                <td>{c.pppoeUsername}</td>
-                <td>{c.phone}</td>
+                <td>{c.pppoeUsername || "—"}</td>
+                <td>{c.phone || "—"}</td>
                 <td style={{ color: "var(--red)", fontWeight: 700 }}>{formatMoney(c.duePaisa, lang)}</td>
                 <td>{formatNum(c.overdueDays, lang)} <span className="pill amber">{c.ageingBucket}</span></td>
                 <td>{formatDisplayDate(c.promiseUntil, lang)}</td>
@@ -351,14 +359,16 @@ function BillingDueInner() {
                     >
                       {t(lang, "collectDueBtn")}
                     </button>
-                    <button
-                      type="button"
-                      className="sc-btn primary"
-                      style={{ flex: 1 }}
-                      onClick={() => setRechargeTarget(c)}
-                    >
-                      {t(lang, "rechargeBtn")}
-                    </button>
+                    {c.clientType !== "vip" && c.clientType !== "free" && (
+                      <button
+                        type="button"
+                        className="sc-btn primary"
+                        style={{ flex: 1 }}
+                        onClick={() => setRechargeTarget(c)}
+                      >
+                        {t(lang, "rechargeBtn")}
+                      </button>
+                    )}
                   </div>
                 </td>
               </tr>
@@ -387,6 +397,24 @@ function BillingDueInner() {
         <Link className={`sc-btn ${tab === "vat" ? "primary" : ""}`} href="/due/?tab=vat">{t(lang, "vatReportTab")}</Link>
         <Link className={`sc-btn ${tab === "refunds" ? "primary" : ""}`} href="/due/?tab=refunds">{t(lang, "refundsTab")}</Link>
       </div>
+
+      {/* Unified Search Bar across searchable Billing & Collection tabs (3.6) */}
+      {(tab === "due" || tab === "free" || tab === "vip" || tab === "advance" || tab === "resellers" || tab === "reports" || tab === "vat" || tab === "refunds") && (
+        <div className="toolbar" style={{ marginBottom: 12 }}>
+          <input
+            type="search"
+            placeholder={t(lang, "clientSearchPlaceholder")}
+            value={dueQ}
+            onChange={(e) => setDueQ(e.target.value)}
+            style={{ minWidth: 260, flex: 1, maxWidth: 460 }}
+          />
+          {dueQ && (
+            <button type="button" className="sc-btn" onClick={() => setDueQ("")}>
+              {t(lang, "resetFiltersBtn")}
+            </button>
+          )}
+        </div>
+      )}
 
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
@@ -440,25 +468,26 @@ function BillingDueInner() {
           <h3>{t(lang, "freeClientsNav")} ({formatNum(specialLists.free.length, lang)})</h3>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "packageCol")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
+              <thead><tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "packageCol")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
               <tbody>
                 {specialLists.free.map((c) => (
                   <tr key={c.id}>
                     <td>{c.code}</td>
                     <td><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><ClientStatusDot online={c.isOnline} lang={lang} />{c.name}</span></td>
-                    <td>{c.pppoeUsername}</td>
+                    <td>{c.pppoeUsername || "—"}</td>
+                    <td>{c.phone || "—"}</td>
                     <td>{c.packageName ?? "—"}</td>
-                    <td><span className="pill gray">{c.status}</span></td>
+                    <td><span className="pill gray" style={{ whiteSpace: "nowrap" }}>{formatStatusLabel(c.status, lang)}</span></td>
                   </tr>
                 ))}
-                {specialLists.free.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                {specialLists.free.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
           </div>
         </div>
       )}
 
-      {/* TAB 3: VIP — Collect Due (grey/disabled when paid, aligned fixed width!) + Recharge */}
+      {/* TAB 3: VIP — Collect Due only (2.8: VIP has no expiry date & no Recharge button) */}
       {tab === "vip" && (
         <div className="card">
           <h3>{t(lang, "vipClientsNav")} ({formatNum(specialLists.vip.length, lang)})</h3>
@@ -469,10 +498,10 @@ function BillingDueInner() {
                   <th>{t(lang, "codeCol")}</th>
                   <th>{t(lang, "nameCol")}</th>
                   <th>PPPoE</th>
+                  <th>{t(lang, "phone")}</th>
                   <th>{t(lang, "billCol")}</th>
                   <th>{t(lang, "dueAmountCol")}</th>
-                  <th>{t(lang, "expireDate")}</th>
-                  <th style={{ width: 230 }}>{t(lang, "actionsCol")}</th>
+                  <th style={{ width: 160 }}>{t(lang, "actionsCol")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -480,19 +509,14 @@ function BillingDueInner() {
                   <tr key={c.id}>
                     <td>{c.code}</td>
                     <td><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><ClientStatusDot online={c.isOnline} lang={lang} />{c.name}</span></td>
-                    <td>{c.pppoeUsername}</td>
+                    <td>{c.pppoeUsername || "—"}</td>
+                    <td>{c.phone || "—"}</td>
                     <td>{formatMoney(c.monthlyBillPaisa ?? 0, lang)}</td>
                     <td style={{ color: c.duePaisa > 0 ? "var(--red)" : "var(--green-600)", fontWeight: 700 }}>{formatMoney(c.duePaisa, lang)}</td>
-                    <td>{formatDisplayDate(c.expiresOn ?? null, lang)}</td>
                     <td>
-                      <div style={{ display: "flex", gap: 6, width: 215 }}>
-                        <button type="button" className="sc-btn" style={{ flex: 1 }} disabled={c.duePaisa <= 0} onClick={() => openCollectDue(c)}>
-                          {t(lang, "collectDueBtn")}
-                        </button>
-                        <button type="button" className="sc-btn primary" style={{ flex: 1 }} onClick={() => setRechargeTarget(c)}>
-                          {t(lang, "rechargeBtn")}
-                        </button>
-                      </div>
+                      <button type="button" className="sc-btn" disabled={c.duePaisa <= 0} onClick={() => openCollectDue(c)}>
+                        {t(lang, "collectDueBtn")}
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -509,19 +533,20 @@ function BillingDueInner() {
           <h3>{t(lang, "advanceClientsNav")} ({formatNum(specialLists.advance.length, lang)})</h3>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "packageCol")}</th><th>{t(lang, "advanceAmountLabel")}</th><th>{t(lang, "expireDate")}</th></tr></thead>
+              <thead><tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "packageCol")}</th><th>{t(lang, "advanceAmountLabel")}</th><th>{t(lang, "expireDate")}</th></tr></thead>
               <tbody>
                 {specialLists.advance.map((c) => (
                   <tr key={c.id}>
                     <td>{c.code}</td>
                     <td><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><ClientStatusDot online={c.isOnline} lang={lang} />{c.name}</span></td>
-                    <td>{c.pppoeUsername}</td>
+                    <td>{c.pppoeUsername || "—"}</td>
+                    <td>{c.phone || "—"}</td>
                     <td>{c.packageName ?? "—"}</td>
                     <td style={{ color: "var(--green-600)", fontWeight: 700 }}>{formatMoney(c.advancePaisa ?? 0, lang)}</td>
                     <td>{formatDisplayDate(c.expiresOn ?? null, lang)}</td>
                   </tr>
                 ))}
-                {specialLists.advance.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                {specialLists.advance.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
           </div>
@@ -743,13 +768,14 @@ function BillingDueInner() {
               </div>
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "clientNameCol")}</th><th>PPPoE</th><th>{t(lang, "methodCol")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "discountTitle")}</th><th>{t(lang, "receivedByCol")}</th></tr></thead>
+                  <thead><tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "clientNameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "methodCol")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "discountTitle")}</th><th>{t(lang, "receivedByCol")}</th></tr></thead>
                   <tbody>
                     {repData.items.map((r) => (
                       <tr key={r.id}>
                         <td>{formatDisplayDate(r.receivedAt, lang)}</td>
                         <td>{r.clientName} ({r.clientCode})</td>
-                        <td>{r.pppoeUsername}</td>
+                        <td>{r.pppoeUsername || "—"}</td>
+                        <td>{r.phone || "—"}</td>
                         <td>{r.method}</td>
                         <td><strong>{formatMoney(r.amountPaisa, lang)}</strong></td>
                         <td>{formatMoney(r.discountPaisa, lang)}</td>
@@ -817,23 +843,31 @@ function BillingDueInner() {
                       <th>{t(lang, "dateCol")}</th>
                       <th>{t(lang, "clientNameCol")}</th>
                       <th>PPPoE</th>
+                      <th>{t(lang, "phone")}</th>
                       <th>{t(lang, "billCol")}</th>
+                      <th>{t(lang, "discountTitle")}</th>
                       <th>{t(lang, "vatPercentLabel")}</th>
                       <th>{t(lang, "vatLineLabel")}</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {vatData.items.map((v) => (
-                      <tr key={v.id}>
-                        <td>{formatDisplayDate(v.createdAt, lang)}</td>
-                        <td>{v.clientName} ({v.code})</td>
-                        <td><code>{v.pppoeUsername}</code></td>
-                        <td>{formatMoney(v.billPaisa, lang)}</td>
-                        <td>{formatNum(v.vatPercent, lang)}%</td>
-                        <td><strong>{formatMoney(v.vatPaisa, lang)}</strong></td>
-                      </tr>
-                    ))}
-                    {vatData.items.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                    {vatData.items.map((v) => {
+                      const disc = Number(v.discountPaisa ?? 0);
+                      const taxable = Math.max(0, Number(v.billPaisa) - disc);
+                      return (
+                        <tr key={v.id}>
+                          <td>{formatDisplayDate(v.createdAt, lang)}</td>
+                          <td>{v.clientName} ({v.code})</td>
+                          <td><code>{v.pppoeUsername || "—"}</code></td>
+                          <td>{v.phone || "—"}</td>
+                          <td>{formatMoney(taxable, lang)}</td>
+                          <td>{formatMoney(disc, lang)}</td>
+                          <td>{formatNum(v.vatPercent, lang)}%</td>
+                          <td><strong>{formatMoney(v.vatPaisa, lang)}</strong></td>
+                        </tr>
+                      );
+                    })}
+                    {vatData.items.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -853,6 +887,7 @@ function BillingDueInner() {
                   <th>{t(lang, "dateCol")}</th>
                   <th>{t(lang, "clientNameCol")}</th>
                   <th>PPPoE</th>
+                  <th>{t(lang, "phone")}</th>
                   <th>{t(lang, "amountTakaLabel")}</th>
                   <th>{t(lang, "refundMethodLabel")}</th>
                   <th>{t(lang, "refundReasonLabel")}</th>
@@ -864,14 +899,15 @@ function BillingDueInner() {
                   <tr key={rf.id}>
                     <td>{formatDisplayDate(rf.createdAt, lang)}</td>
                     <td>{rf.clientName} ({rf.code})</td>
-                    <td><code>{rf.pppoeUsername}</code></td>
+                    <td><code>{rf.pppoeUsername || "—"}</code></td>
+                    <td>{rf.phone || "—"}</td>
                     <td style={{ color: "var(--red)", fontWeight: 700 }}>{formatMoney(rf.amountPaisa, lang)}</td>
                     <td>{rf.method}{rf.rolledBackValidity ? " ↺" : ""}</td>
                     <td>{rf.reason}</td>
                     <td>{rf.createdByName ?? "—"}</td>
                   </tr>
                 ))}
-                {refundRows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                {refundRows.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
           </div>

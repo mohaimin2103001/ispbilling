@@ -1,7 +1,9 @@
 "use client";
 import Link from "next/link";
-import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
+import { useSearchParams } from "next/navigation";
+import { Fragment, Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
+import { PasswordInput } from "../../components/PasswordInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDateTime, formatNum, formatStatusLabel, formatTime, toBanglaDigits } from "../../lib/format";
@@ -79,7 +81,7 @@ interface OnuRow {
 }
 
 function rxGradeInfo(rx: number | null, lang: Lang): { cls: string; label: string } | null {
-  if (rx === null || rx === 0 || rx <= -50 || rx > 0) return null;
+  if (rx === null || rx === 0 || rx <= -45 || rx >= 10) return null;
   if (rx > -12) return { cls: "amber", label: t(lang, "rxTooStrongLabel") };
   if (rx >= -24) return { cls: "green", label: t(lang, "rxGoodLabel") };
   if (rx >= -27) return { cls: "amber", label: t(lang, "rxWeakLabel") };
@@ -105,8 +107,12 @@ function fmtRxPower(rx: number | null, lang: Lang): string {
   return lang === "bn" ? `${toBanglaDigits(rx)} dBm` : `${rx} dBm`;
 }
 
-export default function OltPage() {
+function OltPageInner() {
   const { lang, me } = useAppShell();
+  const searchParams = useSearchParams();
+  const tabParam = searchParams.get("tab");
+  const targetOltId = searchParams.get("oltId");
+  const targetOnuId = searchParams.get("onuId");
   const [olts, setOlts] = useState<OltRow[]>([]);
   const [summary, setSummary] = useState<OltSummary>({
     totalOlts: 0,
@@ -150,6 +156,7 @@ export default function OltPage() {
     extraCount: 0, activeCount: 0, isStale: false, lastSuccessfulSyncAt: null, writeVerified: false,
   });
   const [actingOnuId, setActingOnuId] = useState<string | null>(null);
+  const [confirmOnu, setConfirmOnu] = useState<{ onu: OnuRow; action: "reboot" | "enable" | "disable" } | null>(null);
   const [expandedOnuId, setExpandedOnuId] = useState<string | null>(null);
   const [onuHistory, setOnuHistory] = useState<OpticalPoint[]>([]);
 
@@ -163,24 +170,24 @@ export default function OltPage() {
       .then((r) => {
         setOlts(r.items);
         if (r.summary) setSummary(r.summary);
-        if (typeof window !== "undefined") {
-          const qs = new URLSearchParams(window.location.search);
-          const targetOltId = qs.get("oltId");
-          const targetOnuId = qs.get("onuId");
-          const tabParam = qs.get("tab");
-          if (targetOltId) {
-            const found = r.items.find((x) => x.id === targetOltId);
-            if (found) setSelectedOlt((prev) => prev ?? found);
-          } else if ((tabParam === "users" || tabParam === "extra") && r.items[0]) {
-            setSelectedOlt((prev) => prev ?? r.items[0]);
-            if (tabParam === "extra") setOnuTab("extra");
-          }
-          if (targetOnuId) setExpandedOnuId((prev) => prev ?? targetOnuId);
-        }
       })
       .catch(() => {});
     api<{ items: typeof alerts }>("/v1/merchant/olts/alerts").then((r) => setAlerts(r.items)).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (olts.length === 0) return;
+    if (targetOltId) {
+      const found = olts.find((x) => x.id === targetOltId);
+      if (found) setSelectedOlt(found);
+    } else if (tabParam === "users" || tabParam === "extra") {
+      setSelectedOlt((prev) => prev ?? olts[0]);
+      setOnuTab(tabParam === "extra" ? "extra" : "all");
+    } else {
+      setSelectedOlt(null);
+    }
+    if (targetOnuId) setExpandedOnuId(targetOnuId);
+  }, [tabParam, targetOltId, targetOnuId, olts]);
 
   useEffect(() => {
     loadOlts();
@@ -641,6 +648,7 @@ export default function OltPage() {
                   <th>{t(lang, "routerMacCol")}</th>
                   <th>{t(lang, "distanceCol")}</th>
                   <th>{t(lang, "rxPowerCol")}</th>
+                  <th>{t(lang, "txPowerCol")}</th>
                   <th>{t(lang, "runStateCol")}</th>
                   <th>PPPoE</th>
                   <th>{t(lang, "offlineReasonCol")}</th>
@@ -678,6 +686,7 @@ export default function OltPage() {
                           {rxDisplay}
                           {rxGrade && <span className={`pill ${rxGrade.cls}`} style={{ marginLeft: 6 }}>{rxGrade.label}</span>}
                         </td>
+                        <td>{fmtRxPower(u.txPowerDbm, lang)}</td>
                         <td>
                           <span className={`pill ${u.runState === "online" ? "green" : u.runState === "unknown" ? "amber" : "red"}`}>
                             {formatStatusLabel(u.runState, lang)}
@@ -725,7 +734,7 @@ export default function OltPage() {
                                   className="sc-btn"
                                   disabled={!onuMeta.writeVerified || actingOnuId === u.id}
                                   title={!onuMeta.writeVerified ? t(lang, "unverifiedHwLabel") : ""}
-                                  onClick={() => controlOnu(u.id, "reboot")}
+                                  onClick={() => setConfirmOnu({ onu: u, action: "reboot" })}
                                 >
                                   {t(lang, "onuRebootBtn")}
                                 </button>
@@ -734,7 +743,7 @@ export default function OltPage() {
                                   className="sc-btn"
                                   disabled={!onuMeta.writeVerified || actingOnuId === u.id}
                                   title={!onuMeta.writeVerified ? t(lang, "unverifiedHwLabel") : ""}
-                                  onClick={() => controlOnu(u.id, u.disabledOnOlt ? "enable" : "disable")}
+                                  onClick={() => setConfirmOnu({ onu: u, action: u.disabledOnOlt ? "enable" : "disable" })}
                                 >
                                   {u.disabledOnOlt ? t(lang, "onuEnableBtn") : t(lang, "onuDisableBtn")}
                                 </button>
@@ -773,7 +782,7 @@ export default function OltPage() {
                 })}
                 {onus.length === 0 && (
                   <tr>
-                    <td colSpan={11} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td>
+                    <td colSpan={12} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td>
                   </tr>
                 )}
               </tbody>
@@ -803,8 +812,8 @@ export default function OltPage() {
                 <label>{t(lang, "oltPortLabel")} *<input type="number" required min={1} max={65535} value={fPort} onChange={(e) => { setFPort(e.target.value); setTestedStatus("unknown"); }} /></label>
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                <label>{t(lang, "routerUserLabel")}<input value={fUsername} onChange={(e) => setFUsername(e.target.value)} /></label>
-                <label>{t(lang, "routerPassLabel")}<input type="password" value={fPassword} onChange={(e) => { setFPassword(e.target.value); setTestedStatus("unknown"); }} placeholder={editingOlt ? t(lang, "keepPassPlaceholder") : "public"} /></label>
+                <label>{t(lang, "routerUserLabel")}<input autoComplete="off" value={fUsername} onChange={(e) => setFUsername(e.target.value)} /></label>
+                <label>{t(lang, "routerPassLabel")}<PasswordInput value={fPassword} onChange={(e) => { setFPassword(e.target.value); setTestedStatus("unknown"); }} placeholder={editingOlt ? t(lang, "keepPassPlaceholder") : "public"} /></label>
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
                 <label>{t(lang, "connMethodLabel")}
@@ -889,6 +898,53 @@ export default function OltPage() {
           </div>
         </div>
       )}
+
+      {/* Confirm ONU Reboot / Enable / Disable Modal */}
+      {confirmOnu && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(440px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "onuConfirmActionTitle")}</h3>
+              <button type="button" className="sc-btn" onClick={() => setConfirmOnu(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <p style={{ marginTop: 4 }}>
+              {t(lang, "onuConfirmActionBody")}{" "}
+              <strong>{confirmOnu.onu.ponPort} #{formatNum(confirmOnu.onu.onuIndex, lang)}</strong>{" "}
+              ({confirmOnu.onu.serialNumber || confirmOnu.onu.macAddress}) —{" "}
+              <span className="pill amber">
+                {confirmOnu.action === "reboot"
+                  ? t(lang, "onuRebootBtn")
+                  : confirmOnu.action === "enable"
+                  ? t(lang, "onuEnableBtn")
+                  : t(lang, "onuDisableBtn")}
+              </span>
+            </p>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 14 }}>
+              <button type="button" className="sc-btn" onClick={() => setConfirmOnu(null)}>{t(lang, "cancel")}</button>
+              <button
+                type="button"
+                className="sc-btn primary"
+                disabled={actingOnuId === confirmOnu.onu.id}
+                onClick={async () => {
+                  const target = confirmOnu;
+                  setConfirmOnu(null);
+                  await controlOnu(target.onu.id, target.action);
+                }}
+              >
+                {t(lang, "onuConfirmBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </Shell>
+  );
+}
+
+export default function OltPage() {
+  return (
+    <Suspense fallback={null}>
+      <OltPageInner />
+    </Suspense>
   );
 }

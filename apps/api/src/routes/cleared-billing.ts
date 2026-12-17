@@ -6,7 +6,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, requirePermission, sanitizeForReseller } from "../middleware.js";
+import { assertClientInScope, getBranchScope, getResellerScopeIds, normalizeSearchQuery, requirePermission, sanitizeForReseller } from "../middleware.js";
 
 export const clearedBilling = new Hono<AppEnv>();
 
@@ -158,33 +158,36 @@ clearedBilling.post(
   },
 );
 
-/* ───────── Module 9: Expiry Calendar ───────── */
+/* ───────── Module 9: Expiry Calendar (Free and VIP excluded completely — 2.8) ───────── */
 clearedBilling.get("/expiry-calendar", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
   const year = Number(c.req.query("year") ?? dhakaToday().slice(0, 4));
   const month = Number(c.req.query("month") ?? dhakaToday().slice(5, 7));
-  const filter = c.req.query("filter") ?? "all"; // all | unpaid | due | free | vip | expired_unrecharged
+  const filter = c.req.query("filter") ?? "all"; // all | unpaid | due | expired_unrecharged
   const q = (c.req.query("q") ?? "").trim();
+  const sq = normalizeSearchQuery(q);
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
   const branchScope = getBranchScope(user);
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
   const start = `${year}-${String(month).padStart(2, "0")}-01`;
 
   const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
     const days = await tx`
       SELECT to_char(d::date, 'YYYY-MM-DD') AS date,
              COUNT(cl.id) AS count,
-             COALESCE(SUM(pk.price_paisa), 0) AS "totalBillPaisa"
+             COALESCE(SUM(GREATEST(0, pk.price_paisa - cl.discount_paisa)), 0) AS "totalBillPaisa"
       FROM generate_series(${start}::date, (${start}::date + interval '1 month - 1 day')::date, '1 day') d
-      LEFT JOIN clients cl ON cl.deleted_at IS NULL AND cl.is_inactive = false
+      LEFT JOIN clients cl ON cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_inactive = false
+        AND cl.client_type NOT IN ('free', 'vip')
         AND cl.expires_on = d::date
         AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
+        AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))
         AND (
           ${filter} = 'all'
-          OR (${filter} = 'unpaid' AND cl.due_paisa > 0 AND cl.client_type <> 'free')
+          OR (${filter} = 'unpaid' AND cl.due_paisa > 0)
           OR (${filter} = 'due' AND cl.status = 'due')
-          OR (${filter} = 'free' AND cl.client_type = 'free')
-          OR (${filter} = 'vip' AND cl.client_type = 'vip')
           OR (${filter} = 'expired_unrecharged' AND cl.expires_on < (now() AT TIME ZONE 'Asia/Dhaka')::date AND (cl.status = 'expired' OR cl.due_paisa > 0))
         )
       LEFT JOIN packages pk ON pk.id = cl.package_id
@@ -199,16 +202,16 @@ clearedBilling.get("/expiry-calendar", requirePermission("billing.view"), async 
       SELECT
         COUNT(*) FILTER (WHERE cl.expires_on = (now() AT TIME ZONE 'Asia/Dhaka')::date) AS expiring_today,
         COUNT(*) FILTER (WHERE cl.expires_on = (now() AT TIME ZONE 'Asia/Dhaka')::date + 1) AS expiring_tomorrow,
-        COUNT(*) FILTER (WHERE cl.expires_on < (now() AT TIME ZONE 'Asia/Dhaka')::date AND cl.client_type <> 'free' AND (cl.status = 'expired' OR cl.due_paisa > 0)) AS expired_unrecharged,
+        COUNT(*) FILTER (WHERE cl.expires_on < (now() AT TIME ZONE 'Asia/Dhaka')::date AND (cl.status = 'expired' OR cl.due_paisa > 0)) AS expired_unrecharged,
         COUNT(*) FILTER (WHERE cl.expires_on BETWEEN ${start}::date AND (${start}::date + interval '1 month - 1 day')::date) AS expiring_this_month
       FROM clients cl
-      WHERE cl.deleted_at IS NULL AND cl.is_inactive = false
+      WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_inactive = false
+        AND cl.client_type NOT IN ('free', 'vip')
         AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})`;
+        AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))`;
 
-    const like = q ? `%${q}%` : null;
     const monthClients = await tx<Record<string, unknown>[]>`
-      SELECT cl.id, cl.name, cl.pppoe_username AS "pppoeUsername", cl.phone AS mobile,
+      SELECT cl.id, cl.code, cl.name, cl.pppoe_username AS "pppoeUsername", cl.phone AS mobile,
              cl.is_online AS "isOnline", pk.name AS "packageName",
              GREATEST(0, pk.price_paisa - cl.discount_paisa) AS "billPaisa",
              cl.due_paisa AS "duePaisa", (cl.due_paisa = 0) AS paid, cl.status,
@@ -216,12 +219,13 @@ clearedBilling.get("/expiry-calendar", requirePermission("billing.view"), async 
              (cl.expires_on < (now() AT TIME ZONE 'Asia/Dhaka')::date AND (cl.status = 'expired' OR cl.due_paisa > 0)) AS "isOverdueUnrecharged"
       FROM clients cl
       JOIN packages pk ON pk.id = cl.package_id
-      WHERE cl.deleted_at IS NULL AND cl.is_inactive = false
+      WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_inactive = false
+        AND cl.client_type NOT IN ('free', 'vip')
         AND (cl.expires_on BETWEEN ${start}::date AND (${start}::date + interval '1 month - 1 day')::date
              OR (${filter} = 'expired_unrecharged' AND cl.expires_on < (now() AT TIME ZONE 'Asia/Dhaka')::date AND (cl.status = 'expired' OR cl.due_paisa > 0)))
         AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
-        AND (${like}::text IS NULL OR cl.name ILIKE ${like} OR cl.pppoe_username::text ILIKE ${like} OR cl.phone ILIKE ${like})
+        AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))
+        AND (${like}::text IS NULL OR cl.name ILIKE ${like} OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like} OR LOWER(cl.code) = LOWER(${norm}) OR (${sq.allowPhoneSubstr}::boolean AND cl.phone LIKE ${normLike}) OR (NOT ${sq.allowPhoneSubstr}::boolean AND cl.phone = ${norm}))
       ORDER BY "isOverdueUnrecharged" DESC, cl.expires_on ASC, cl.name ASC
       LIMIT 300`;
 
@@ -252,20 +256,24 @@ clearedBilling.get("/expiry-calendar/day/:date", requirePermission("billing.view
   const date = c.req.param("date");
   const today = dhakaToday();
   const branchScope = getBranchScope(user);
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
 
-  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
-    SELECT cl.id, cl.name, cl.pppoe_username AS "pppoeUsername", cl.phone AS mobile,
-           cl.is_online AS "isOnline",
-           pk.name AS "packageName", GREATEST(0, pk.price_paisa - cl.discount_paisa) AS "billPaisa", cl.due_paisa AS "duePaisa",
-           (cl.due_paisa = 0) AS paid, cl.status, cl.client_type AS "clientType",
-           to_char(cl.expires_on, 'YYYY-MM-DD') AS "expiresOn"
-    FROM clients cl
-    JOIN packages pk ON pk.id = cl.package_id
-    WHERE cl.deleted_at IS NULL AND cl.is_inactive = false AND cl.expires_on = ${date}::date
-      AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-      AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
-    ORDER BY cl.name`);
+  const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
+    return tx<Record<string, unknown>[]>`
+      SELECT cl.id, cl.name, cl.pppoe_username AS "pppoeUsername", cl.phone AS mobile,
+             cl.is_online AS "isOnline",
+             pk.name AS "packageName", GREATEST(0, pk.price_paisa - cl.discount_paisa) AS "billPaisa", cl.due_paisa AS "duePaisa",
+             (cl.due_paisa = 0) AS paid, cl.status, cl.client_type AS "clientType",
+             to_char(cl.expires_on, 'YYYY-MM-DD') AS "expiresOn"
+      FROM clients cl
+      JOIN packages pk ON pk.id = cl.package_id
+      WHERE cl.deleted_at IS NULL AND cl.is_inactive = false
+        AND cl.client_type NOT IN ('free', 'vip')
+        AND cl.expires_on = ${date}::date
+        AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+        AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))
+      ORDER BY cl.name`;
+  });
 
   return c.json({
     date,
@@ -288,6 +296,9 @@ clearedBilling.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const count = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      for (const cid of b.clientIds) {
+        await assertClientInScope(tx, user, cid);
+      }
       if (b.action === "sms") {
         for (const cid of b.clientIds) {
           await enqueue(tx, user.tenantId, "notify.sms", { template: b.templateCode, clientId: cid });
@@ -310,19 +321,23 @@ clearedBilling.post(
 clearedBilling.get("/due", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
   const popId = c.req.query("popId")?.trim() || null;
   const zoneId = c.req.query("zoneId")?.trim() || null;
   const areaId = c.req.query("areaId")?.trim() || null;
+  const sq = normalizeSearchQuery(c.req.query("q"));
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
 
   const { rows, areasWithDue } = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
     const dueAreas = await tx<{ id: string; name: string; dueCount: number }[]>`
       SELECT a.id, a.name, COUNT(*)::int AS "dueCount"
       FROM clients cl
       JOIN areas a ON a.id = cl.area_id
-      WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.due_paisa > 0 AND cl.is_inactive = false
+      WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type <> 'free' AND cl.due_paisa > 0 AND cl.is_inactive = false
         AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
+        AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))
       GROUP BY a.id, a.name
       ORDER BY a.name ASC`;
 
@@ -344,12 +359,13 @@ clearedBilling.get("/due", requirePermission("billing.view"), async (c) => {
       LEFT JOIN pops pop ON pop.id = cl.pop_id
       LEFT JOIN zones z ON z.id = cl.zone_id
       LEFT JOIN areas a ON a.id = cl.area_id
-      WHERE cl.deleted_at IS NULL AND cl.client_type <> 'free' AND cl.due_paisa > 0 AND cl.is_inactive = false
+      WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type <> 'free' AND cl.due_paisa > 0 AND cl.is_inactive = false
         AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-        AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
+        AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))
         AND (${popId}::uuid IS NULL OR cl.pop_id = ${popId})
         AND (${zoneId}::uuid IS NULL OR cl.zone_id = ${zoneId})
         AND (${areaId}::uuid IS NULL OR cl.area_id = ${areaId})
+        AND (${like}::text IS NULL OR cl.name ILIKE ${like} OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like} OR LOWER(cl.code) = LOWER(${norm}) OR (${sq.allowPhoneSubstr}::boolean AND cl.phone LIKE ${normLike}) OR (NOT ${sq.allowPhoneSubstr}::boolean AND cl.phone = ${norm}))
       ORDER BY "overdueDays" DESC, cl.due_paisa DESC
       LIMIT 300`;
     return { rows: dueRows, areasWithDue: dueAreas };
@@ -391,23 +407,30 @@ clearedBilling.get("/due", requirePermission("billing.view"), async (c) => {
 clearedBilling.get("/special-lists", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const sq = normalizeSearchQuery(c.req.query("q"));
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
 
-  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<Record<string, unknown>[]>`
-    SELECT cl.id, cl.code, cl.name, cl.phone, cl.pppoe_username AS "pppoeUsername",
-           cl.is_online AS "isOnline", cl.client_type AS "clientType", cl.status,
-           cl.due_paisa AS "duePaisa", cl.advance_paisa AS "advancePaisa",
-           pk.name AS "packageName", GREATEST(0, pk.price_paisa - cl.discount_paisa) AS "monthlyBillPaisa",
-           to_char(cl.expires_on, 'YYYY-MM-DD') AS "expiresOn"
-    FROM clients cl
-    JOIN packages pk ON pk.id = cl.package_id
-    WHERE cl.deleted_at IS NULL AND cl.is_inactive = false
-      AND (cl.client_type IN ('free', 'vip') OR cl.advance_paisa > 0)
-      AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-      AND (${resellerScope}::uuid IS NULL OR cl.reseller_id = ${resellerScope})
-    ORDER BY cl.name`);
+  const rows = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
+    return tx<Record<string, unknown>[]>`
+      SELECT cl.id, cl.code, cl.name, cl.phone, cl.pppoe_username AS "pppoeUsername",
+             cl.is_online AS "isOnline", cl.client_type AS "clientType", cl.status,
+             cl.due_paisa AS "duePaisa", cl.advance_paisa AS "advancePaisa",
+             pk.name AS "packageName", GREATEST(0, pk.price_paisa - cl.discount_paisa) AS "monthlyBillPaisa",
+             to_char(cl.expires_on, 'YYYY-MM-DD') AS "expiresOn"
+      FROM clients cl
+      JOIN packages pk ON pk.id = cl.package_id
+      WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_inactive = false
+        AND (cl.client_type IN ('free', 'vip') OR cl.advance_paisa > 0)
+        AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+        AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))
+        AND (${like}::text IS NULL OR cl.name ILIKE ${like} OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like} OR LOWER(cl.code) = LOWER(${norm}) OR (${sq.allowPhoneSubstr}::boolean AND cl.phone LIKE ${normLike}) OR (NOT ${sq.allowPhoneSubstr}::boolean AND cl.phone = ${norm}))
+      ORDER BY cl.name`;
+  });
 
-  const norm = rows.map((r) => ({
+  const normRows = rows.map((r) => ({
     ...sanitizeForReseller(user, r),
     duePaisa: Number(r["duePaisa"] ?? 0),
     advancePaisa: Number(r["advancePaisa"] ?? 0),
@@ -415,21 +438,25 @@ clearedBilling.get("/special-lists", requirePermission("billing.view"), async (c
   }));
 
   return c.json({
-    free: norm.filter((r: any) => r.clientType === "free"),
-    vip: norm.filter((r: any) => r.clientType === "vip"),
-    advance: norm.filter((r: any) => Number(r.advancePaisa) > 0),
+    free: normRows.filter((r: any) => r.clientType === "free"),
+    vip: normRows.filter((r: any) => r.clientType === "vip"),
+    advance: normRows.filter((r: any) => Number(r.advancePaisa) > 0),
   });
 });
 
 clearedBilling.get("/due/resellers", requirePermission("resellers.view"), async (c) => {
   const user = c.get("user");
+  const sq = normalizeSearchQuery(c.req.query("q"));
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
   const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<{
     id: string; name: string; email: string; role: string;
     phone: string | null; client_count: string;
     invoice_paisa: string; paid_paisa: string; balance_paisa: string;
   }[]>`
     SELECT u.id, u.name, u.email::text AS email, u.role, rp.phone,
-           (SELECT COUNT(*) FROM clients c WHERE c.reseller_id = u.id AND c.deleted_at IS NULL) AS client_count,
+           (SELECT COUNT(*) FROM clients c WHERE c.reseller_id = u.id AND c.deleted_at IS NULL AND c.approval_status = 'approved') AS client_count,
            COALESCE((SELECT SUM(rl.amount_paisa) FROM reseller_ledger rl WHERE rl.reseller_id = u.id AND rl.kind = 'invoice'), 0) AS invoice_paisa,
            COALESCE((SELECT SUM(rl.amount_paisa) FROM reseller_ledger rl WHERE rl.reseller_id = u.id AND rl.kind = 'payment'), 0) AS paid_paisa,
            COALESCE((SELECT SUM(CASE WHEN rl.kind = 'invoice' THEN rl.amount_paisa WHEN rl.kind = 'payment' THEN -rl.amount_paisa ELSE rl.amount_paisa END)
@@ -438,6 +465,7 @@ clearedBilling.get("/due/resellers", requirePermission("resellers.view"), async 
     LEFT JOIN reseller_profiles rp ON rp.user_id = u.id
     WHERE u.role IN ('reseller', 'sub_reseller', 'retailer') AND u.active = true
       AND (${isResellerRole(user.role) ? user.userId : null}::uuid IS NULL OR u.parent_user_id = ${user.userId})
+      AND (${like}::text IS NULL OR u.name ILIKE ${like} OR u.email::text ILIKE ${like} OR (${sq.allowPhoneSubstr}::boolean AND rp.phone LIKE ${normLike}) OR (NOT ${sq.allowPhoneSubstr}::boolean AND rp.phone = ${norm}))
     ORDER BY balance_paisa DESC, u.name ASC`);
 
   return c.json({

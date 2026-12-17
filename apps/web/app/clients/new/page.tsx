@@ -1,6 +1,7 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
+import { PasswordInput } from "../../../components/PasswordInput";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
 import { t } from "../../../lib/i18n";
@@ -90,7 +91,7 @@ export default function NewClientPage() {
         </label>
         <label>{t(lang, "addressLabel")}<input name="address" /></label>
         <label>{t(lang, "pppoeUsername")}<input name="pppoeUsername" required pattern="[A-Za-z0-9._-]{3,64}" /></label>
-        <label>{t(lang, "pppoePassword")}<input name="pppoePassword" type="password" minLength={6} required autoComplete="new-password" /></label>
+        <label>{t(lang, "pppoePassword")}<PasswordInput name="pppoePassword" minLength={6} required /></label>
         <label>{t(lang, "packageLabel")}
           <select name="packageId" required>
             {(data?.items ?? []).map((p) => <option key={p.id} value={p.id}>{p.name} · {p.displaySpeedMbps} Mbps</option>)}

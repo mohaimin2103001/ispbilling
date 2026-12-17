@@ -4,7 +4,9 @@ import type { Tx } from "./tenant.js";
 export async function getCashBalancePaisa(tx: Tx, tenantId: string): Promise<number> {
   const [pay] = await tx<{ t: string }[]>`
     SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM payments
-    WHERE tenant_id = ${tenantId} AND method = 'cash' AND COALESCE(is_test, false) = false`;
+    WHERE tenant_id = ${tenantId} AND method = 'cash'
+      AND COALESCE(is_test, false) = false
+      AND COALESCE(is_reversed, false) = false`;
   const [exp] = await tx<{ t: string }[]>`
     SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM expenses
     WHERE tenant_id = ${tenantId} AND COALESCE(account_type, 'cash') = 'cash'`;

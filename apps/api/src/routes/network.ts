@@ -24,7 +24,7 @@ import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, requirePermission, sanitizeForReseller, SESSION_COOKIE } from "../middleware.js";
+import { getBranchScope, getResellerScopeIds, normalizeSearchQuery, requirePermission, sanitizeForReseller, SESSION_COOKIE } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
 export const network = new Hono<AppEnv>();
@@ -33,14 +33,16 @@ export const network = new Hono<AppEnv>();
 network.get("/search", async (c) => {
   const user = c.get("user");
   if (!user.permissions.has("clients.view")) return c.json({ items: [] });
-  const q = (c.req.query("q") ?? "").trim();
-  if (q.length < 2) return c.json({ items: [] });
-  const branchScope = user.role === "merchant" ? null : getBranchScope(user);
-  const resellerScope = isResellerRole(user.role) ? user.userId : null;
+  const sq = normalizeSearchQuery(c.req.query("q") ?? "");
+  if (!sq.q || sq.q.length < 2) return c.json({ items: [] });
+  const branchScope = getBranchScope(user);
   const isEmployee = user.role !== "merchant" && !isResellerRole(user.role);
-  const like = `%${q}%`;
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
 
   const rows = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
     const [empScope] = isEmployee
       ? await tx<{ specific_clients_only: boolean; has_branches: boolean }[]>`
           SELECT u.specific_clients_only,
@@ -52,15 +54,23 @@ network.get("/search", async (c) => {
     const singleBranchScope = isEmployee && !empScope?.has_branches ? branchScope : null;
     return tx<Record<string, unknown>[]>`
       SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername",
-             c.branch_id AS "branchId", b.name AS "branchName", c.status, c.is_online AS "isOnline"
+             c.branch_id AS "branchId", b.name AS "branchName", c.status, c.is_online AS "isOnline",
+             (${user.branchId ?? null}::uuid IS NOT NULL AND c.branch_id IS DISTINCT FROM ${user.branchId ?? null}::uuid) AS "otherBranch"
       FROM clients c
       LEFT JOIN branches b ON b.id = c.branch_id
       WHERE c.deleted_at IS NULL
+        AND c.approval_status = 'approved'
         AND (${singleBranchScope}::uuid IS NULL OR c.branch_id = ${singleBranchScope})
         AND (${empBranchUid}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_branches eb WHERE eb.user_id = ${empBranchUid} AND eb.branch_id = c.branch_id))
-        AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope})
+        AND (${ownerIds}::uuid[] IS NULL OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[]) AND c.sub_reseller_id IS NULL))
         AND (${specificUid}::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = ${specificUid} AND ec.client_id = c.id))
-        AND (c.name ILIKE ${like} OR c.pppoe_username::text ILIKE ${like} OR c.phone ILIKE ${like} OR c.code ILIKE ${like})
+        AND (
+          c.name ILIKE ${like}
+          OR c.pppoe_username::text ILIKE ${like}
+          OR LOWER(c.code) = LOWER(${norm})
+          OR (${sq.allowPhoneSubstr}::boolean AND c.phone LIKE ${normLike})
+          OR (NOT ${sq.allowPhoneSubstr}::boolean AND c.phone = ${norm})
+        )
       ORDER BY c.name LIMIT 25`;
   });
   return c.json({ items: rows.map((r) => sanitizeForReseller(user, r)) });
@@ -148,6 +158,27 @@ network.post(
   },
 );
 
+network.post("/branches/exit", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can switch back to All Branches view" });
+  }
+  const header = c.req.header("authorization");
+  const token = header?.startsWith("Bearer ") ? header.slice(7) : getCookie(c, SESSION_COOKIE);
+  if (!token) throw new HTTPException(401, { message: "unauthenticated" });
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await tx`UPDATE sessions SET current_branch_id = NULL WHERE token_hash = ${sha256Hex(token)}`;
+    await tx`UPDATE users SET branch_id = NULL WHERE id = ${user.userId}`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "branch.exited_to_all",
+      entity: "branch",
+      diff: { fromBranchId: user.branchId, toBranchId: null },
+    });
+  });
+  return c.json({ ok: true, branchId: null });
+});
+
 network.put(
   "/employees/:id/branches",
   requirePermission("employees.manage"),
@@ -190,7 +221,7 @@ function throwIfUniqueViolation(e: unknown, msg: string): never {
 network.get("/hierarchy/overview", requirePermission("settings.view"), async (c) => {
   const user = c.get("user");
   if (isResellerRole(user.role)) throw new HTTPException(403, { message: "resellers cannot access branches" });
-  const branchScope = user.role === "merchant" ? null : getBranchScope(user);
+  const branchScope = getBranchScope(user);
   const rawBranch = c.req.query("branchId") ?? "";
   const branchFilter = rawBranch && /^[0-9a-f-]{36}$/i.test(rawBranch) ? rawBranch : null;
   const data = await tenantTx(c.get("deps").sql, user, (tx) =>
@@ -653,15 +684,16 @@ network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
              host(r.nat_public_ip) AS "natPublicIp",
              r.username, r.board_model AS "boardModel", r.routeros_version AS "routerosVersion",
              r.sync_interval_minutes AS "syncIntervalMinutes", r.auto_heal AS "autoHeal",
-             r.status, r.poll_reachable AS "pollReachable",
+             CASE WHEN r.last_sync_at IS NULL OR r.last_sync_status = 'never' THEN 'unknown' ELSE r.status END AS status,
+             (COALESCE(r.poll_reachable, false) AND r.last_sync_at IS NOT NULL AND COALESCE(r.last_sync_status, 'never') <> 'never') AS "pollReachable",
              r.last_seen AS "lastSeen", r.last_sync_at AS "lastSyncAt", r.last_sync_status AS "lastSyncStatus",
              (SELECT COUNT(*)::int FROM clients cl WHERE cl.router_id = r.id AND cl.deleted_at IS NULL AND cl.approval_status = 'approved') AS "totalUsers",
-             CASE WHEN r.poll_reachable IS FALSE THEN 0 ELSE (
+             CASE WHEN r.poll_reachable IS FALSE OR r.last_sync_at IS NULL OR r.last_sync_status = 'never' THEN 0 ELSE (
                SELECT COUNT(*)::int FROM open_sessions os
                JOIN clients cl ON cl.id = os.client_id
                WHERE os.router_id = r.id AND cl.deleted_at IS NULL
              ) END AS "onlineUsers",
-             CASE WHEN r.poll_reachable IS FALSE THEN (
+             CASE WHEN r.poll_reachable IS FALSE OR r.last_sync_at IS NULL OR r.last_sync_status = 'never' THEN (
                SELECT COUNT(*)::int FROM clients cl WHERE cl.router_id = r.id AND cl.deleted_at IS NULL AND cl.approval_status = 'approved'
              ) ELSE 0 END AS "unknownUsers",
              (SELECT COUNT(*)::int FROM router_ppp_profiles rp WHERE rp.router_id = r.id AND rp.selected_for_sync = true AND rp.package_id IS NOT NULL) AS "syncedPackageCount"
@@ -857,7 +889,16 @@ network.get("/routers/:id/sessions", requirePermission("mikrotik.view"), async (
 
 /* ───────── Module 5: OLT / ONU ───────── */
 network.get("/olts", requirePermission("olt.view"), async (c) => {
-  const { items, summary } = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
+  const user = c.get("user");
+  const branchScope = getBranchScope(user);
+  const isRes = isResellerRole(user.role);
+  const { items, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    let allowedOltIds: string[] | null = null;
+    if (isRes) {
+      const [rp] = await tx<{ allowed_olt_ids: string[] | null }[]>`
+        SELECT allowed_olt_ids FROM reseller_profiles WHERE user_id = ${user.userId}`;
+      allowedOltIds = rp?.allowed_olt_ids ?? [];
+    }
     const rows = await tx<{
       id: string;
       name: string;
@@ -906,6 +947,8 @@ network.get("/olts", requirePermission("olt.view"), async (c) => {
       FROM olts o
       LEFT JOIN routers r ON r.id = o.router_id
       LEFT JOIN pops p ON p.id = o.pop_id
+      WHERE (${branchScope}::uuid IS NULL OR o.branch_id = ${branchScope})
+        AND (${allowedOltIds}::uuid[] IS NULL OR o.id = ANY(${allowedOltIds}::uuid[]))
       ORDER BY o.created_at DESC`;
 
     const nowMs = Date.now();
@@ -1347,12 +1390,26 @@ network.post(
 );
 
 network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
+  const user = c.get("user");
   const oltId = c.req.param("id");
   const matched = c.req.query("matched");
   const extra = c.req.query("extra");
   const q = (c.req.query("q") ?? "").trim();
-  const like = q ? `%${q}%` : null;
-  const result = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
+  const sq = normalizeSearchQuery(q);
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
+  const branchScope = getBranchScope(user);
+  const isRes = isResellerRole(user.role);
+  const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
+    if (isRes) {
+      const [rp] = await tx<{ allowed_olt_ids: string[] | null }[]>`
+        SELECT allowed_olt_ids FROM reseller_profiles WHERE user_id = ${user.userId}`;
+      if (!(rp?.allowed_olt_ids ?? []).includes(oltId)) {
+        throw new HTTPException(403, { message: "Forbidden: OLT not assigned to reseller" });
+      }
+    }
     const [olt] = await tx<{
       status: string;
       sync_interval_min: number | null;
@@ -1397,6 +1454,8 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
         SELECT assigned_ip FROM open_sessions WHERE client_id = cl.id ORDER BY last_seen_at DESC LIMIT 1
       ) os ON true
       WHERE o.olt_id = ${oltId}
+        AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope} OR o.client_id IS NULL)
+        AND (${ownerIds}::uuid[] IS NULL OR (o.client_id IS NOT NULL AND (cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))))
         AND (${matched ?? null}::text IS NULL
              OR (${matched ?? ""} = 'true' AND o.client_id IS NOT NULL)
              OR (${matched ?? ""} = 'false' AND o.client_id IS NULL))
@@ -1411,7 +1470,9 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
           OR COALESCE(o.serial_number, '') ILIKE ${like}
           OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like}
           OR COALESCE(cl.name, '') ILIKE ${like}
-          OR COALESCE(cl.code, '') ILIKE ${like}
+          OR LOWER(COALESCE(cl.code, '')) = LOWER(${norm})
+          OR (${sq.allowPhoneSubstr}::boolean AND COALESCE(cl.phone, '') LIKE ${normLike})
+          OR (NOT ${sq.allowPhoneSubstr}::boolean AND COALESCE(cl.phone, '') = ${norm})
         )
       ORDER BY o.pon_port, o.onu_index`;
     const mapped = rows.map((r) => ({
@@ -1634,7 +1695,9 @@ network.get("/network-diagram", requirePermission("olt.view"), async (c) => {
       status: string;
       branchId: string | null;
     }[]>`
-      SELECT id, name, board_model AS "boardModel", status, branch_id AS "branchId"
+      SELECT id, name, board_model AS "boardModel",
+             CASE WHEN last_sync_at IS NULL OR last_sync_status = 'never' THEN 'unknown' ELSE status END AS status,
+             branch_id AS "branchId"
       FROM routers
       WHERE (${branchId}::uuid IS NULL OR branch_id = ${branchId})
       ORDER BY name ASC`;

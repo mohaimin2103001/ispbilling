@@ -36,10 +36,12 @@ interface ReportPayload {
     grandTotalPaisa: number;
     grandCount: number;
     cash: { totalPaisa: number; count: number };
+    manualMfs?: { totalPaisa: number; count: number };
     gateway: { totalPaisa: number; count: number };
     paySystem: { totalPaisa: number; count: number };
   };
   cashByEmployee: { collectorId: string | null; collectorName: string; totalPaisa: number; count: number }[];
+  bySourceMethod?: { method: string; channel: string; totalPaisa: number; count: number }[];
   gatewayByProvider: { provider: string; totalPaisa: number; count: number }[];
   paySystemByProvider: { provider: string; totalPaisa: number; count: number }[];
   paySystemByNumber: { receivingNumber: string; label: string; totalPaisa: number; matchedCount: number }[];
@@ -51,7 +53,9 @@ export default function TotalCollectionPage() {
   const [data, setData] = useState<ReportPayload | null>(null);
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
-  const [source, setSource] = useState<"" | "cash" | "gateway" | "pay_system">("");
+  const [source, setSource] = useState<"" | "cash" | "bkash" | "nagad" | "bank" | "gateway" | "pay_system">("");
+  const [collectorFilter, setCollectorFilter] = useState("");
+  const [empOptions, setEmpOptions] = useState<{ id: string; name: string }[]>([]);
   const [provider, setProvider] = useState("");
   const [receivingNumber, setReceivingNumber] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
@@ -79,11 +83,12 @@ export default function TotalCollectionPage() {
 
   const canRefEdit = me?.role === "merchant" || me?.permissions.includes("payment.reference_edit");
 
-  const load = useCallback((f = from, tDate = to, s = source, p = provider, rn = receivingNumber) => {
+  const load = useCallback((f = from, tDate = to, s = source, col = collectorFilter, p = provider, rn = receivingNumber) => {
     const params = new URLSearchParams();
     if (f) params.set("from", f);
     if (tDate) params.set("to", tDate);
     if (s) params.set("source", s);
+    if (col) params.set("collectorId", col);
     if (p) params.set("provider", p);
     if (rn) params.set("receivingNumber", rn);
     api<ReportPayload>(`/v1/merchant/reports/total-collection?${params}`)
@@ -93,15 +98,20 @@ export default function TotalCollectionPage() {
         if (!tDate) setTo(r.to);
       })
       .catch(() => {});
-  }, [from, to, source, provider, receivingNumber]);
+  }, [from, to, source, collectorFilter, provider, receivingNumber]);
 
   useEffect(() => {
     load();
-  }, []);
+    if (me && (me.role === "merchant" || me.permissions.includes("employees.view"))) {
+      api<{ items: { id: string; name: string }[] }>("/v1/merchant/employees")
+        .then((r) => setEmpOptions(r.items ?? []))
+        .catch(() => {});
+    }
+  }, [me]);
 
   useEffect(() => {
-    if (from && to) load(from, to, source, provider, receivingNumber);
-  }, [from, to, source, provider, receivingNumber]);
+    if (from && to) load(from, to, source, collectorFilter, provider, receivingNumber);
+  }, [from, to, source, collectorFilter, provider, receivingNumber]);
 
   const openTransfer = (row: TxRow) => {
     setReplaceRow(row);
@@ -156,6 +166,7 @@ export default function TotalCollectionPage() {
     if (from) params.set("from", from);
     if (to) params.set("to", to);
     if (source) params.set("source", source);
+    if (collectorFilter) params.set("collectorId", collectorFilter);
     if (provider) params.set("provider", provider);
     if (receivingNumber) params.set("receivingNumber", receivingNumber);
     return `${base}/v1/merchant/reports/total-collection?${params}`;
@@ -163,20 +174,49 @@ export default function TotalCollectionPage() {
 
   return (
     <Shell>
-      <div className="toolbar" style={{ alignItems: "center" }}>
-        <h2 style={{ marginRight: "auto" }}>{t(lang, "totalCollectionNav")}</h2>
-        <div style={{ width: 145 }}><DateInput value={from} onChange={setFrom} /></div>
-        <div style={{ width: 145 }}><DateInput value={to} onChange={setTo} /></div>
-        <select value={source} onChange={(e) => { setSource(e.target.value as "" | "cash" | "gateway" | "pay_system"); setProvider(""); setReceivingNumber(""); }}>
-          <option value="">{t(lang, "allSourcesOption")}</option>
-          <option value="cash">{t(lang, "cashOption")}</option>
-          <option value="gateway">{t(lang, "gatewayOption")}</option>
-          <option value="pay_system">{t(lang, "paySystemOption")}</option>
-        </select>
-        <a className="sc-btn" href={exportCsvUrl()} target="_blank" rel="noreferrer">{t(lang, "exportCsvBtn")}</a>
-        <button type="button" className="sc-btn" onClick={() => { setShowCoupons(true); api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {}); }}>
-          {t(lang, "couponCodeLabel")}
-        </button>
+      <div className="toolbar" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+        <h2 style={{ margin: 0 }}>{t(lang, "totalCollectionNav")}</h2>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {me?.role === "merchant" && (
+            <a className="sc-btn" href={exportCsvUrl()} target="_blank" rel="noreferrer">{t(lang, "exportCsvBtn")}</a>
+          )}
+          <button type="button" className="sc-btn" onClick={() => { setShowCoupons(true); api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {}); }}>
+            {t(lang, "couponCodeLabel")}
+          </button>
+        </div>
+      </div>
+
+      {/* Labelled, Non-Clipping Filter Bar Above Summary Cards (2.6) */}
+      <div className="card" style={{ marginBottom: 14, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <label style={{ display: "grid", gap: 4, fontSize: 12.5, minWidth: 150 }}>
+          <span>{t(lang, "fromDate")}</span>
+          <DateInput value={from} onChange={setFrom} />
+        </label>
+        <label style={{ display: "grid", gap: 4, fontSize: 12.5, minWidth: 150 }}>
+          <span>{t(lang, "toDate")}</span>
+          <DateInput value={to} onChange={setTo} />
+        </label>
+        <label style={{ display: "grid", gap: 4, fontSize: 12.5, minWidth: 175 }}>
+          <span>{t(lang, "allSourcesOption")}</span>
+          <select style={{ minWidth: 175 }} value={source} onChange={(e) => { setSource(e.target.value as any); setProvider(""); setReceivingNumber(""); }}>
+            <option value="">{t(lang, "allSourcesOption")}</option>
+            <option value="cash">{t(lang, "cashOption")}</option>
+            <option value="bkash">bKash</option>
+            <option value="nagad">Nagad</option>
+            <option value="bank">{t(lang, "bankAccountsTab")}</option>
+            <option value="gateway">{t(lang, "gatewayOption")}</option>
+            <option value="pay_system">{t(lang, "paySystemOption")}</option>
+          </select>
+        </label>
+        {empOptions.length > 0 && (
+          <label style={{ display: "grid", gap: 4, fontSize: 12.5, minWidth: 175 }}>
+            <span>{t(lang, "employeeCol")}</span>
+            <select style={{ minWidth: 175 }} value={collectorFilter} onChange={(e) => setCollectorFilter(e.target.value)}>
+              <option value="">{t(lang, "allStatus")}</option>
+              {empOptions.map((em) => <option key={em.id} value={em.id}>{em.name}</option>)}
+            </select>
+          </label>
+        )}
       </div>
 
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
@@ -193,6 +233,12 @@ export default function TotalCollectionPage() {
               <div className="label">{t(lang, "cashTotalLabel")} ({formatNum(data.summary.cash.count, lang)})</div>
               <div className="num">{formatMoney(data.summary.cash.totalPaisa, lang)}</div>
             </div>
+            {(data.summary.manualMfs?.count ?? 0) > 0 && (
+              <div className="stat clickable" onClick={() => setSource("bkash")}>
+                <div className="label">MFS / bKash / Nagad ({formatNum(data.summary.manualMfs?.count ?? 0, lang)})</div>
+                <div className="num">{formatMoney(data.summary.manualMfs?.totalPaisa ?? 0, lang)}</div>
+              </div>
+            )}
             <div className="stat clickable" onClick={() => setSource("gateway")}>
               <div className="label">{t(lang, "gatewayTotalLabel")} ({formatNum(data.summary.gateway.count, lang)})</div>
               <div className="num">{formatMoney(data.summary.gateway.totalPaisa, lang)}</div>
@@ -202,6 +248,22 @@ export default function TotalCollectionPage() {
               <div className="num">{formatMoney(data.summary.paySystem.totalPaisa, lang)}</div>
             </div>
           </div>
+
+          {data.bySourceMethod && data.bySourceMethod.length > 0 && (
+            <div className="card" style={{ marginBottom: 14, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              {(data.bySourceMethod ?? []).map((m, idx) => (
+                <button
+                  key={`${m.method}-${m.channel}-${idx}`}
+                  type="button"
+                  className={`sc-btn ${source === m.method ? "primary" : ""}`}
+                  style={{ fontSize: 12.5, padding: "4px 10px" }}
+                  onClick={() => setSource((m.method as any) || "")}
+                >
+                  {m.method.toUpperCase()} ({m.channel}): {formatMoney(m.totalPaisa, lang)} ({formatNum(m.count, lang)})
+                </button>
+              ))}
+            </div>
+          )}
 
           {source === "cash" && (
             <div className="card" style={{ marginBottom: 16 }}>

@@ -1,6 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { PasswordInput } from "../../components/PasswordInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDateTime, formatMoney, formatNum } from "../../lib/format";
@@ -530,7 +531,7 @@ export default function CallCenterPage() {
           <label>Host / IP *<input required value={pbxHost} onChange={(e) => setPbxHost(e.target.value)} placeholder="192.168.10.50" /></label>
           <label>Port *<input required type="number" value={pbxPort} onChange={(e) => setPbxPort(e.target.value)} /></label>
           <label>AMI / ARI Username *<input required value={pbxUser} onChange={(e) => setPbxUser(e.target.value)} /></label>
-          <label>Secret / Password<input type="password" value={pbxSecret} onChange={(e) => setPbxSecret(e.target.value)} placeholder="••••" /></label>
+          <label>Secret / Password<PasswordInput value={pbxSecret} onChange={(e) => setPbxSecret(e.target.value)} placeholder="••••" /></label>
           <label>Default Trunk<input value={pbxTrunk} onChange={(e) => setPbxTrunk(e.target.value)} /></label>
           <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={pbxEnabled} onChange={(e) => setPbxEnabled(e.target.checked)} />

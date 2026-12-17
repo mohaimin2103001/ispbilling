@@ -12,7 +12,8 @@ import {
 import { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { requirePermission } from "../middleware.js";
+import { isResellerRole } from "@isp/authz";
+import { getBranchScope, getResellerScopeIds, requirePermission } from "../middleware.js";
 
 export const cti = new Hono<AppEnv>();
 
@@ -193,7 +194,9 @@ cti.post(
 /** Active Screen Pop state BEFORE/during answer + Pending Missed Call Follow-ups */
 cti.get("/screen-pop/active", async (c) => {
   const user = c.get("user");
+  const branchScope = getBranchScope(user);
   const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds } = await getResellerScopeIds(tx, user);
     const [activeCall] = await tx<{
       id: string;
       callId: string;
@@ -209,22 +212,33 @@ cti.get("/screen-pop/active", async (c) => {
              cl.receiver_number AS "receiverNumber", cl.client_id AS "clientId",
              cl.extension_number AS "extensionNumber", cl.status, cl.started_at::text AS "startedAt"
       FROM call_logs cl
+      LEFT JOIN clients c ON c.id = cl.client_id
       WHERE cl.tenant_id = ${user.tenantId}
         AND cl.status IN ('ringing', 'answered')
         AND cl.started_at > now() - interval '15 minutes'
+        AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope} OR cl.client_id IS NULL)
+        AND (${ownerIds}::uuid[] IS NULL OR c.reseller_id = ANY(${ownerIds}::uuid[]) OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]))
       ORDER BY (CASE WHEN cl.status = 'ringing' THEN 0 ELSE 1 END), cl.started_at DESC
       LIMIT 1`;
 
     const [missedCnt] = await tx<{ n: number }[]>`
-      SELECT COUNT(*)::int AS n FROM call_logs
-      WHERE tenant_id = ${user.tenantId} AND status IN ('missed', 'no_answer') AND follow_up_status = 'pending'`;
+      SELECT COUNT(*)::int AS n FROM call_logs cl
+      LEFT JOIN clients c ON c.id = cl.client_id
+      WHERE cl.tenant_id = ${user.tenantId} AND cl.status IN ('missed', 'no_answer') AND cl.follow_up_status = 'pending'
+        AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope} OR cl.client_id IS NULL)
+        AND (${ownerIds}::uuid[] IS NULL OR c.reseller_id = ANY(${ownerIds}::uuid[]) OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]))`;
 
     if (!activeCall) {
       return { activeCall: null, matches: [], pendingFollowUps: missedCnt?.n ?? 0 };
     }
 
     const phone = activeCall.direction === "inbound" ? activeCall.callerNumber : (activeCall.receiverNumber || activeCall.callerNumber);
-    const matches = await matchClientsByPhone(tx, user.tenantId, phone);
+    const allowedScope = isResellerRole(user.role)
+      ? { resellerId: user.userId }
+      : branchScope
+        ? { branchIds: [branchScope] }
+        : undefined;
+    const matches = await matchClientsByPhone(tx, user.tenantId, phone, allowedScope);
     return {
       activeCall,
       matches,
@@ -297,12 +311,14 @@ cti.post(
 );
 
 /** Call History & Missed Call List */
-cti.get("/calls", async (c) => {
+cti.get("/calls", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
   const filter = c.req.query("filter") ?? "all"; // all | missed | pending_followup
   const clientId = c.req.query("clientId") || null;
-  const items = await tenantTx(c.get("deps").sql, user, (tx) =>
-    tx`
+  const branchScope = getBranchScope(user);
+  const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds } = await getResellerScopeIds(tx, user);
+    return tx`
       SELECT cl.id, cl.call_id AS "callId", cl.direction, cl.caller_number AS "callerNumber",
              cl.receiver_number AS "receiverNumber", cl.client_id AS "clientId",
              c.name AS "clientName", c.code AS "clientCode",
@@ -319,9 +335,11 @@ cti.get("/calls", async (c) => {
         AND (${filter !== "missed"} OR cl.status IN ('missed', 'no_answer'))
         AND (${filter !== "pending_followup"} OR (cl.status IN ('missed', 'no_answer') AND cl.follow_up_status = 'pending'))
         AND (${clientId}::uuid IS NULL OR cl.client_id = ${clientId}::uuid)
+        AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope} OR cl.client_id IS NULL)
+        AND (${ownerIds}::uuid[] IS NULL OR c.reseller_id = ANY(${ownerIds}::uuid[]) OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]))
       ORDER BY cl.started_at DESC
-      LIMIT 200`,
-  );
+      LIMIT 200`;
+  });
   return c.json({ items });
 });
 

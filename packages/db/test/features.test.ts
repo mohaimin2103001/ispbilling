@@ -222,7 +222,7 @@ describe("bootstrap", () => {
     expect(await verifyPassword("a-long-passphrase", u!.password_hash)).toBe(true);
     expect(await verifyPassword("wrong-passphrase!", u!.password_hash)).toBe(false);
     const topics = await db.admin`SELECT COUNT(*)::int n FROM ticket_topics WHERE tenant_id = ${r.tenantId}`;
-    expect(topics[0]!.n).toBe(5);
+    expect(topics[0]!.n).toBe(6);
     await expect(createTenantWithOwner(db.admin, { slug: "boot-b", name: "x", ownerEmail: "x@y.z", ownerName: "x", ownerPassword: "short" })).rejects.toThrow(/10 characters/);
   });
 

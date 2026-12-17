@@ -92,6 +92,8 @@ function SettingsInner() {
   const [gwProvider, setGwProvider] = useState<"bkash" | "sslcommerz" | "shurjopay">("bkash");
   const [gwMerchantId, setGwMerchantId] = useState("");
   const [gwSecret, setGwSecret] = useState("");
+  const [showGwSecret, setShowGwSecret] = useState(false);
+  const [showTgToken, setShowTgToken] = useState(false);
   const [gwEnabled, setGwEnabled] = useState(true);
 
   const [sendNumbers, setSendNumbers] = useState<SendMoneyRow[]>([]);
@@ -419,7 +421,12 @@ function SettingsInner() {
                         </select>
                       </label>
                       <label>{t(lang, "gatewayMerchantIdLabel")}<input required value={gwMerchantId} onChange={(e) => setGwMerchantId(e.target.value)} /></label>
-                      <label>{t(lang, "gatewaySecretLabel")}<input required type="password" value={gwSecret} onChange={(e) => setGwSecret(e.target.value)} /></label>
+                      <label>{t(lang, "gatewaySecretLabel")}
+                        <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                          <input required type={showGwSecret ? "text" : "password"} autoComplete="new-password" value={gwSecret} onChange={(e) => setGwSecret(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
+                          <button type="button" aria-label={showGwSecret ? "Hide" : "Show"} onClick={() => setShowGwSecret((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showGwSecret ? "🙈" : "👁"}</button>
+                        </div>
+                      </label>
                       <label>{t(lang, "gatewayFeePercentLabel")}<input type="number" min={0} max={25} step="0.1" value={gwFeePercent} onChange={(e) => setGwFeePercent(e.target.value)} /></label>
                       <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
                         <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={gwEnabled} onChange={(e) => setGwEnabled(e.target.checked)} />
@@ -622,7 +629,10 @@ function SettingsInner() {
                 <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{t(lang, "savedTokenLabel")}: <code>{tgMaskedToken ?? "••••••"}</code></div>
               )}
               <label>{t(lang, "botTokenLabel")}
-                <input type="password" value={tgBotToken} onChange={(e) => setTgBotToken(e.target.value)} placeholder={tgHasToken ? "••••••" : "123456:ABC-DEF..."} />
+                <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                  <input type={showTgToken ? "text" : "password"} autoComplete="new-password" value={tgBotToken} onChange={(e) => setTgBotToken(e.target.value)} placeholder={tgHasToken ? "••••••" : "123456:ABC-DEF..."} style={{ width: "100%", paddingRight: 36 }} />
+                  <button type="button" aria-label={showTgToken ? "Hide" : "Show"} onClick={() => setShowTgToken((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showTgToken ? "🙈" : "👁"}</button>
+                </div>
               </label>
               <label>{t(lang, "recipientsLabel")}
                 <textarea rows={3} value={tgRecipientsText} onChange={(e) => setTgRecipientsText(e.target.value)} placeholder="-1001234567890" />

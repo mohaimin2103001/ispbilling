@@ -65,6 +65,7 @@ export default function ResellersPage() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showResPass, setShowResPass] = useState(false);
   const [phone, setPhone] = useState("");
   const [address, setAddress] = useState("");
   const [nidNumber, setNidNumber] = useState("");
@@ -126,12 +127,15 @@ export default function ResellersPage() {
   }[]>([]);
 
   const load = useCallback(() => {
+    if (!me || me.role === "reseller" || me.role === "sub_reseller" || me.role === "retailer" || (me.role !== "merchant" && !me.permissions.includes("resellers.view"))) {
+      return;
+    }
     api<{ items: ResellerItem[] }>("/v1/merchant/resellers").then((r) => setItems(r.items)).catch(() => {});
     api<{ items: typeof csvPending }>("/v1/merchant/reseller-csv-pending").then((r) => setCsvPending(r.items ?? [])).catch(() => {});
     api<{ routers: typeof routers; packages: typeof packages; olts: typeof olts }>("/v1/merchant/resellers/eligible-packages")
       .then((d) => { setRouters(d.routers); setPackages(d.packages); setOlts(d.olts); })
       .catch(() => {});
-  }, []);
+  }, [me]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -265,19 +269,39 @@ export default function ResellersPage() {
           {formatMoney(r.balancePaisa, lang)}
         </td>
         <td>
-          <button
-            type="button"
-            className={`sc-btn ${r.panelStatus === "on" ? "primary" : ""}`}
-            onClick={async () => {
-              await api(`/v1/merchant/resellers/${r.id}/panel-status`, {
-                method: "PATCH",
-                json: { panelStatus: r.panelStatus === "on" ? "off" : "on" },
-              });
-              load();
-            }}
-          >
-            {r.panelStatus === "on" ? t(lang, "onStatusUpper") : t(lang, "offStatusUpper")}
-          </button>
+          {r.panelStatus === "pending" ? (
+            <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+              <span className="pill amber">Pending</span>
+              {me?.role === "merchant" && (
+                <button
+                  type="button"
+                  className="sc-btn primary"
+                  onClick={async () => {
+                    await api(`/v1/merchant/resellers/${r.id}/approve`, { method: "POST" });
+                    setMsg(`${r.name}: Approved ✓`);
+                    load();
+                  }}
+                >
+                  Approve
+                </button>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              className={`sc-btn ${r.panelStatus === "on" ? "primary" : ""}`}
+              disabled={me?.role !== "merchant"}
+              onClick={async () => {
+                await api(`/v1/merchant/resellers/${r.id}/panel-status`, {
+                  method: "PATCH",
+                  json: { panelStatus: r.panelStatus === "on" ? "off" : "on" },
+                });
+                load();
+              }}
+            >
+              {r.panelStatus === "on" ? t(lang, "onStatusUpper") : t(lang, "offStatusUpper")}
+            </button>
+          )}
         </td>
         <td>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -351,6 +375,14 @@ export default function ResellersPage() {
     );
   };
 
+  if (me && (me.role === "reseller" || me.role === "sub_reseller" || me.role === "retailer" || (me.role !== "merchant" && !me.permissions.includes("resellers.view")))) {
+    return (
+      <Shell>
+        <div className="error" style={{ marginTop: 20 }}>{lang === "bn" ? "এই পেজ দেখার অনুমতি নেই" : "Access denied"}</div>
+      </Shell>
+    );
+  }
+
   return (
     <Shell>
       <div className="toolbar" style={{ alignItems: "center" }}>
@@ -418,7 +450,7 @@ export default function ResellersPage() {
                       {c.rejectionReason && <div style={{ fontSize: 11.5, color: "var(--red)" }}>{c.rejectionReason}</div>}
                     </td>
                     <td>
-                      {c.approvalStatus === "pending" && (!me || me.role === "merchant" || me.permissions.includes("resellers.manage")) && (
+                      {c.approvalStatus === "pending" && me?.role === "merchant" && (
                         <div style={{ display: "flex", gap: 6 }}>
                           <button
                             type="button"
@@ -474,7 +506,14 @@ export default function ResellersPage() {
               <div className="wiz-grid">
                 <label>{t(lang, "nameCol")} *<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
                 {!editingId && <label>{t(lang, "emailInputLabel")} *<input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>}
-                {!editingId && <label>{t(lang, "passwordMin10")} *<input required type="password" minLength={10} value={password} onChange={(e) => setPassword(e.target.value)} /></label>}
+                {!editingId && (
+                  <label>{t(lang, "passwordMin10")} *
+                    <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                      <input required type={showResPass ? "text" : "password"} autoComplete="new-password" minLength={10} value={password} onChange={(e) => setPassword(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
+                      <button type="button" aria-label={showResPass ? "Hide" : "Show"} onClick={() => setShowResPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showResPass ? "🙈" : "👁"}</button>
+                    </div>
+                  </label>
+                )}
                 <label>{t(lang, "phone")}<input value={phone} onChange={(e) => setPhone(e.target.value)} /></label>
                 <label>{t(lang, "branchAddressLabel")}<input value={address} onChange={(e) => setAddress(e.target.value)} /></label>
                 <label>{t(lang, "nidNumberLabel")}<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} /></label>
@@ -598,17 +637,39 @@ export default function ResellersPage() {
                 className="form"
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  const r = await api<{ periodStart: string; periodEnd: string }>(`/v1/merchant/resellers/${cycleRow.id}/pro-rata-invoice`, {
+                  const r = await api<{ periodStart: string; periodEnd: string; daysCharged: number; monthDays: number; amountPaisa: number }>(`/v1/merchant/resellers/${cycleRow.id}/pro-rata-invoice`, {
                     method: "POST",
                     json: { amountTaka: Number(cycleAmt) || 0, joinDate: cycleJoinDate },
                   });
                   setCycleRow(null);
-                  setMsg(`${cycleRow.name}: ${r.periodStart} → ${r.periodEnd} ✓`);
+                  setMsg(`${cycleRow.name}: Join ${r.periodStart} (${r.daysCharged}/${r.monthDays}d) → ${r.periodEnd} · ${formatMoney(r.amountPaisa, lang)} ✓`);
                   load();
                 }}
               >
-                <label>{t(lang, "joinDateLabel")}<DateInput required value={cycleJoinDate} onChange={setCycleJoinDate} /></label>
-                <label>{t(lang, "monthlyFeeLabel")}<input type="number" min={1} required value={cycleAmt} onChange={(e) => setCycleAmt(e.target.value)} /></label>
+                {(() => {
+                  const jd = cycleJoinDate || new Date().toISOString().slice(0, 10);
+                  const [yStr, mStr, dStr] = jd.split("-");
+                  const y = Number(yStr) || 2026;
+                  const m = Number(mStr) || 12;
+                  const d = Number(dStr) || 1;
+                  const monthDays = new Date(Date.UTC(y, m, 0)).getUTCDate();
+                  const ny = m === 12 ? y + 1 : y;
+                  const nm = m === 12 ? 1 : m + 1;
+                  const nextBill = `${ny}-${String(nm).padStart(2, "0")}-01`;
+                  const daysCharged = Math.max(0, Math.round((Date.UTC(ny, nm - 1, 1) - Date.UTC(y, m - 1, d)) / 86_400_000));
+                  const feeTaka = Number(cycleAmt) || 0;
+                  const proRataTaka = Math.round((feeTaka * daysCharged) / monthDays);
+                  return (
+                    <>
+                      <label>{t(lang, "joinDateLabel")}<DateInput required value={cycleJoinDate} onChange={setCycleJoinDate} /></label>
+                      <label>{t(lang, "monthlyFeeLabel")}<input type="number" min={1} required value={cycleAmt} onChange={(e) => setCycleAmt(e.target.value)} /></label>
+                      <div className="card" style={{ padding: 10, background: "var(--surface2)", fontSize: 12.5 }}>
+                        <div>{t(lang, "proRataInvoiceBtn")}: <strong>{formatMoney(proRataTaka * 100, lang)}</strong></div>
+                        <div style={{ color: "var(--muted)" }}>{formatNum(daysCharged, lang)} / {formatNum(monthDays, lang)} {t(lang, "daysShortUnit")} ({jd} → {nextBill})</div>
+                      </div>
+                    </>
+                  );
+                })()}
                 <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                   <button type="button" className="sc-btn" onClick={() => setCycleRow(null)}>{t(lang, "cancel")}</button>
                   <button type="submit" className="sc-btn primary">{t(lang, "proRataInvoiceBtn")}</button>

@@ -1,10 +1,10 @@
 "use client";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDisplayDate, formatNum, formatStatusLabel } from "../../lib/format";
-import { t } from "../../lib/i18n";
+import { t, type Lang } from "../../lib/i18n";
 
 interface ScheduleRow {
   id: string;
@@ -13,31 +13,78 @@ interface ScheduleRow {
   clientId: string | null;
   clientName: string | null;
   pppoeUsername: string | null;
+  address: string | null;
+  phone: string | null;
+  mapLink: string | null;
+  areaId: string | null;
   areaName: string | null;
+  ticketId: string | null;
   scheduledDate: string;
   slotStart: string;
   slotEnd: string;
+  jobKind: string;
+  fiberMetersTaken: number;
+  fiberMetersReturned: number;
+  photoName: string | null;
+  photoDataUrl: string | null;
+  workerFinishedAt: string | null;
+  completedAt: string | null;
+  rescheduleReason: string | null;
   title: string;
   notes: string | null;
   status: string;
 }
 
+function jobKindText(lang: Lang, k: string): string {
+  if (k === "new_connection") return t(lang, "jobKindNewConn");
+  if (k === "fiber_maintenance") return t(lang, "jobKindFiberMaint");
+  if (k === "fiber_cut") return t(lang, "jobKindFiberCut");
+  if (k === "shifting") return t(lang, "jobKindShifting");
+  return t(lang, "jobKindOther");
+}
+
 export default function FieldSchedulePage() {
-  const { lang } = useAppShell();
+  const { lang, me } = useAppShell();
+  const canViewField = !me || me.role === "merchant" || me.role === "branch_manager" || me.role === "manager" || me.permissions.includes("schedule.view");
+  const isSupervisor = !me || me.role === "merchant" || me.role === "branch_manager" || me.role === "manager";
+  const isMerchantOnly = !me || me.role === "merchant";
+
   const today = new Date().toISOString().slice(0, 10);
   const [range, setRange] = useState<"today" | "tomorrow" | "week">("today");
   const [items, setItems] = useState<ScheduleRow[]>([]);
-  const [employees, setEmployees] = useState<{ id: string; name: string }[]>([]);
+  const [employees, setEmployees] = useState<{ id: string; name: string; role?: string }[]>([]);
   const [openAdd, setOpenAdd] = useState(false);
+
   const [techId, setTechId] = useState("");
+  const [jobKind, setJobKind] = useState<"new_connection" | "fiber_maintenance" | "fiber_cut" | "shifting" | "other">("new_connection");
   const [schedDate, setSchedDate] = useState(today);
   const [slotStart, setSlotStart] = useState("10:00");
   const [slotEnd, setSlotEnd] = useState("12:00");
   const [title, setTitle] = useState("");
+  const [address, setAddress] = useState("");
+  const [phone, setPhone] = useState("");
+  const [mapLink, setMapLink] = useState("");
+  const [fiberTaken, setFiberTaken] = useState("0");
   const [notes, setNotes] = useState("");
+
+  // Worker Finish modal (fiberMetersReturned + optional photo)
+  const [finishTarget, setFinishTarget] = useState<ScheduleRow | null>(null);
+  const [fiberReturned, setFiberReturned] = useState("0");
+  const [photoName, setPhotoName] = useState<string | null>(null);
+  const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
+
+  // Reschedule / Not Home modal
+  const [reschedTarget, setReschedTarget] = useState<ScheduleRow | null>(null);
+  const [reschedReason, setReschedReason] = useState("");
+  const [reschedDate, setReschedDate] = useState(today);
+  const [reschedStart, setReschedStart] = useState("14:00");
+  const [reschedEnd, setReschedEnd] = useState("16:00");
+
   const [notice, setNotice] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(() => {
+    if (!canViewField) return;
     const base = new Date();
     const d0 = new Date(base);
     if (range === "tomorrow") d0.setDate(d0.getDate() + 1);
@@ -47,52 +94,175 @@ export default function FieldSchedulePage() {
     const to = d1.toISOString().slice(0, 10);
     api<{ items: ScheduleRow[] }>(`/v1/merchant/schedules?from=${from}&to=${to}`)
       .then((r) => setItems(r.items))
-      .catch(() => {});
-  }, [range]);
+      .catch((ex) => setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")));
+  }, [canViewField, range, lang]);
 
   useEffect(() => {
+    if (!me || !canViewField) return;
     load();
-    api<{ items: { id: string; name: string }[] }>("/v1/merchant/employees")
-      .then((r) => { setEmployees(r.items); if (r.items[0]) setTechId(r.items[0].id); })
-      .catch(() => {});
-  }, [load]);
+    if (me.role === "merchant" || me.permissions.includes("employees.view")) {
+      api<{ items: { id: string; name: string; role?: string }[] }>("/v1/merchant/employees")
+        .then((r) => {
+          setEmployees(r.items);
+          if (r.items[0] && !techId) setTechId(r.items[0].id);
+        })
+        .catch(() => {});
+    }
+  }, [me, canViewField, load, techId]);
+
+  if (!canViewField) {
+    return (
+      <Shell>
+        <div className="banner danger" style={{ marginTop: 16 }}>{t(lang, "noFieldAccessBanner")}</div>
+      </Shell>
+    );
+  }
+
+  function handlePhotoUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) {
+      setPhotoName(null);
+      setPhotoDataUrl(null);
+      return;
+    }
+    setPhotoName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => setPhotoDataUrl(typeof reader.result === "string" ? reader.result : null);
+    reader.readAsDataURL(file);
+  }
 
   async function saveSlot(e: FormEvent) {
     e.preventDefault();
-    const res = await api<{ doubleBookedWarning?: boolean }>("/v1/merchant/schedules", {
-      method: "POST",
-      json: { technicianId: techId, scheduledDate: schedDate, slotStart, slotEnd, title, notes: notes || undefined },
-    });
-    setNotice(res.doubleBookedWarning ? "⚠ Double-booking overlap detected — slot saved with warning" : "Slot scheduled ✓");
-    setTitle("");
-    setNotes("");
-    setOpenAdd(false);
-    load();
+    setErr(null);
+    try {
+      const res = await api<{ doubleBookedWarning?: boolean }>("/v1/merchant/schedules", {
+        method: "POST",
+        json: {
+          technicianId: techId,
+          jobKind,
+          scheduledDate: schedDate,
+          slotStart,
+          slotEnd,
+          title: title.trim(),
+          address: address.trim() || undefined,
+          phone: phone.trim() || undefined,
+          mapLink: mapLink.trim() || undefined,
+          fiberMetersTaken: Math.max(0, Number(fiberTaken) || 0),
+          notes: notes.trim() || undefined,
+        },
+      });
+      setNotice(res.doubleBookedWarning ? t(lang, "schedDoubleBookWarn") : t(lang, "schedSavedMsg"));
+      setTitle("");
+      setAddress("");
+      setPhone("");
+      setMapLink("");
+      setFiberTaken("0");
+      setNotes("");
+      setOpenAdd(false);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
+  async function submitWorkerFinish(e: FormEvent) {
+    e.preventDefault();
+    if (!finishTarget) return;
+    setErr(null);
+    try {
+      await api(`/v1/merchant/schedules/${finishTarget.id}/status`, {
+        method: "PATCH",
+        json: {
+          status: "worker_finished",
+          fiberMetersReturned: Math.max(0, Number(fiberReturned) || 0),
+          ...(photoName ? { photoName, photoDataUrl } : {}),
+        },
+      });
+      setNotice(t(lang, "savedMsg"));
+      setFinishTarget(null);
+      setFiberReturned("0");
+      setPhotoName(null);
+      setPhotoDataUrl(null);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
+  async function approveComplete(row: ScheduleRow) {
+    setErr(null);
+    try {
+      await api(`/v1/merchant/schedules/${row.id}/status`, {
+        method: "PATCH",
+        json: { status: "completed" },
+      });
+      setNotice(t(lang, "savedMsg"));
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
+  async function submitReschedule(e: FormEvent) {
+    e.preventDefault();
+    if (!reschedTarget || !reschedReason.trim()) return;
+    setErr(null);
+    try {
+      await api(`/v1/merchant/schedules/${reschedTarget.id}/status`, {
+        method: "PATCH",
+        json: {
+          status: "rescheduled",
+          rescheduleReason: reschedReason.trim(),
+          scheduledDate: reschedDate,
+          slotStart: reschedStart,
+          slotEnd: reschedEnd,
+        },
+      });
+      setNotice(t(lang, "savedMsg"));
+      setReschedTarget(null);
+      setReschedReason("");
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
+  async function deleteSchedule(row: ScheduleRow) {
+    if (!window.confirm(`${row.title}: ${t(lang, "deleteBtn")}?`)) return;
+    setErr(null);
+    try {
+      await api(`/v1/merchant/schedules/${row.id}`, { method: "DELETE" });
+      setNotice(t(lang, "deletedMsg"));
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
   }
 
   return (
     <Shell>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
         <h2 style={{ margin: 0 }}>{t(lang, "fieldScheduleNav")}</h2>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button type="button" className={`sc-btn ${range === "today" ? "primary" : ""}`} onClick={() => setRange("today")}>Today</button>
-          <button type="button" className={`sc-btn ${range === "tomorrow" ? "primary" : ""}`} onClick={() => setRange("tomorrow")}>Tomorrow</button>
-          <button type="button" className={`sc-btn ${range === "week" ? "primary" : ""}`} onClick={() => setRange("week")}>Week</button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button type="button" className={`sc-btn ${range === "today" ? "primary" : ""}`} onClick={() => setRange("today")}>{t(lang, "rangeTodayBtn")}</button>
+          <button type="button" className={`sc-btn ${range === "tomorrow" ? "primary" : ""}`} onClick={() => setRange("tomorrow")}>{t(lang, "rangeTomorrowBtn")}</button>
+          <button type="button" className={`sc-btn ${range === "week" ? "primary" : ""}`} onClick={() => setRange("week")}>{t(lang, "rangeWeekBtn")}</button>
           <button type="button" className="sc-btn primary" onClick={() => setOpenAdd(true)}>{t(lang, "scheduleAddBtn")}</button>
         </div>
       </div>
 
       {notice && <div className="notice" style={{ marginBottom: 12 }}>{notice}</div>}
+      {err && <div className="banner danger" style={{ marginBottom: 12 }}>{err}</div>}
 
       <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>{t(lang, "dateLabel")}</th>
-              <th>Slot</th>
-              <th>Technician</th>
-              <th>Task</th>
-              <th>{t(lang, "areaLabel")}</th>
+              <th>{t(lang, "dateLabel")} / {t(lang, "slotCol")}</th>
+              <th>{t(lang, "invIssueTargetTech")}</th>
+              <th>{t(lang, "jobKindLabel")} / {t(lang, "taskCol")}</th>
+              <th>{t(lang, "fieldAddressCol")}</th>
+              <th>{t(lang, "fiberMetersLabel")}</th>
               <th>{t(lang, "statusCol")}</th>
               <th>{t(lang, "actionsCol")}</th>
             </tr>
@@ -100,22 +270,58 @@ export default function FieldSchedulePage() {
           <tbody>
             {items.map((s) => (
               <tr key={s.id}>
-                <td>{formatDisplayDate(s.scheduledDate, lang)}</td>
-                <td>{formatNum(`${s.slotStart} - ${s.slotEnd}`, lang)}</td>
+                <td>
+                  <div>{formatDisplayDate(s.scheduledDate, lang)}</div>
+                  <div style={{ fontSize: 12, color: "var(--muted)" }}>{formatNum(`${s.slotStart} - ${s.slotEnd}`, lang)}</div>
+                </td>
                 <td><strong>{s.technicianName}</strong></td>
                 <td>
-                  <div>{s.title}</div>
+                  <div><span className="pill blue">{jobKindText(lang, s.jobKind)}</span> <strong>{s.title}</strong></div>
                   {s.notes && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{s.notes}</div>}
+                  {s.rescheduleReason && <div style={{ fontSize: 11.5, color: "var(--amber, #d97706)" }}>{s.rescheduleReason}</div>}
+                  {s.photoName && <div style={{ fontSize: 11, color: "var(--muted)" }}>📷 {s.photoName}</div>}
                 </td>
-                <td>{s.areaName ?? "—"}</td>
-                <td><span className={`pill ${s.status === "completed" ? "green" : s.status === "cancelled" ? "red" : "amber"}`}>{formatStatusLabel(s.status, lang)}</span></td>
-                <td>
-                  {s.status === "scheduled" && (
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button type="button" className="sc-btn" onClick={() => api(`/v1/merchant/schedules/${s.id}/status`, { method: "PATCH", json: { status: "completed" } }).then(load)}>✓</button>
-                      <button type="button" className="sc-btn danger" onClick={() => api(`/v1/merchant/schedules/${s.id}/status`, { method: "PATCH", json: { status: "cancelled" } }).then(load)}>×</button>
-                    </div>
+                <td style={{ fontSize: 12 }}>
+                  <div>{s.address || s.areaName || "—"}</div>
+                  {s.phone && <div>{formatNum(s.phone, lang)}</div>}
+                  {s.mapLink && (
+                    <a href={s.mapLink} target="_blank" rel="noreferrer" style={{ color: "var(--green-600)", fontSize: 11.5 }}>
+                      Map ↗
+                    </a>
                   )}
+                </td>
+                <td style={{ fontSize: 12 }}>
+                  <div>↓ {formatNum(s.fiberMetersTaken ?? 0, lang)}m</div>
+                  {s.fiberMetersReturned > 0 && <div style={{ color: "var(--green-600)" }}>↑ {formatNum(s.fiberMetersReturned, lang)}m</div>}
+                </td>
+                <td>
+                  <span className={`pill ${s.status === "completed" ? "green" : s.status === "cancelled" || s.status === "rescheduled" ? "red" : s.status === "worker_finished" ? "blue" : "amber"}`}>
+                    {formatStatusLabel(s.status, lang)}
+                  </span>
+                </td>
+                <td>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {(s.status === "scheduled" || s.status === "in_progress" || s.status === "rescheduled") && (
+                      <>
+                        <button type="button" className="sc-btn" onClick={() => { setFinishTarget(s); setFiberReturned("0"); }}>
+                          {t(lang, "markWorkerFinishedBtn")}
+                        </button>
+                        <button type="button" className="sc-btn" onClick={() => { setReschedTarget(s); setReschedReason(""); setReschedDate(s.scheduledDate); }}>
+                          {t(lang, "rescheduleNotHomeBtn")}
+                        </button>
+                      </>
+                    )}
+                    {isSupervisor && (s.status === "worker_finished" || s.status === "scheduled" || s.status === "in_progress") && (
+                      <button type="button" className="sc-btn primary" onClick={() => void approveComplete(s)}>
+                        {t(lang, "completeJobBtn")}
+                      </button>
+                    )}
+                    {isMerchantOnly && s.status === "completed" && (
+                      <button type="button" className="sc-btn danger" onClick={() => void deleteSchedule(s)}>
+                        {t(lang, "deleteBtn")}
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             ))}
@@ -124,28 +330,98 @@ export default function FieldSchedulePage() {
         </table>
       </div>
 
+      {/* Add Field Job Modal */}
       {openAdd && (
         <div className="modal-backdrop">
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" style={{ width: "min(520px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
               <h3 style={{ margin: 0 }}>{t(lang, "scheduleAddBtn")}</h3>
               <button type="button" className="sc-btn" onClick={() => setOpenAdd(false)} aria-label={t(lang, "cancel")}>×</button>
             </div>
             <form className="form" onSubmit={saveSlot}>
-              <label>Technician
-                <select required value={techId} onChange={(e) => setTechId(e.target.value)}>
-                  {employees.map((em) => <option key={em.id} value={em.id}>{em.name}</option>)}
-                </select>
-              </label>
-              <label>{t(lang, "dateLabel")}<DateInput required value={schedDate} onChange={setSchedDate} /></label>
               <div className="wiz-grid">
-                <label>Start<input type="time" required value={slotStart} onChange={(e) => setSlotStart(e.target.value)} /></label>
-                <label>End<input type="time" required value={slotEnd} onChange={(e) => setSlotEnd(e.target.value)} /></label>
+                <label>{t(lang, "invIssueTargetTech")} *
+                  <select required value={techId} onChange={(e) => setTechId(e.target.value)}>
+                    {employees.map((em) => <option key={em.id} value={em.id}>{em.name}</option>)}
+                  </select>
+                </label>
+                <label>{t(lang, "jobKindLabel")}
+                  <select value={jobKind} onChange={(e) => setJobKind(e.target.value as typeof jobKind)}>
+                    <option value="new_connection">{t(lang, "jobKindNewConn")}</option>
+                    <option value="fiber_maintenance">{t(lang, "jobKindFiberMaint")}</option>
+                    <option value="fiber_cut">{t(lang, "jobKindFiberCut")}</option>
+                    <option value="shifting">{t(lang, "jobKindShifting")}</option>
+                    <option value="other">{t(lang, "jobKindOther")}</option>
+                  </select>
+                </label>
               </div>
-              <label>Task<input required value={title} onChange={(e) => setTitle(e.target.value)} /></label>
-              <label>Notes<input value={notes} onChange={(e) => setNotes(e.target.value)} /></label>
+              <div className="wiz-grid">
+                <label>{t(lang, "dateLabel")}<DateInput required value={schedDate} onChange={setSchedDate} /></label>
+                <label>{t(lang, "fiberTakenLabel")}<input type="number" min={0} value={fiberTaken} onChange={(e) => setFiberTaken(e.target.value)} /></label>
+              </div>
+              <div className="wiz-grid">
+                <label>{t(lang, "startTimeLabel")}<input type="time" required value={slotStart} onChange={(e) => setSlotStart(e.target.value)} /></label>
+                <label>{t(lang, "endTimeLabel")}<input type="time" required value={slotEnd} onChange={(e) => setSlotEnd(e.target.value)} /></label>
+              </div>
+              <label>{t(lang, "taskCol")} *<input required value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+              <div className="wiz-grid">
+                <label>{t(lang, "addressLabel")}<input value={address} onChange={(e) => setAddress(e.target.value)} /></label>
+                <label>{t(lang, "phone")}<input value={phone} onChange={(e) => setPhone(e.target.value)} /></label>
+              </div>
+              <label>{t(lang, "installMapLinkLabel")}<input value={mapLink} onChange={(e) => setMapLink(e.target.value)} placeholder="https://maps.google.com/..." /></label>
+              <label>{t(lang, "noteLabel")}<input value={notes} onChange={(e) => setNotes(e.target.value)} /></label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setOpenAdd(false)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Worker Mark Finished Modal */}
+      {finishTarget && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(440px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "markWorkerFinishedBtn")} — {finishTarget.title}</h3>
+              <button type="button" className="sc-btn" onClick={() => setFinishTarget(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <form className="form" onSubmit={submitWorkerFinish}>
+              <label>{t(lang, "fiberReturnedLabel")}
+                <input type="number" min={0} value={fiberReturned} onChange={(e) => setFiberReturned(e.target.value)} />
+              </label>
+              <label>{t(lang, "fiberPhotoLabel")}
+                <input type="file" accept="image/*" onChange={handlePhotoUpload} />
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setFinishTarget(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "markWorkerFinishedBtn")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Reschedule / Client Not Home Modal */}
+      {reschedTarget && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(440px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "rescheduleNotHomeBtn")} — {reschedTarget.title}</h3>
+              <button type="button" className="sc-btn" onClick={() => setReschedTarget(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <form className="form" onSubmit={submitReschedule}>
+              <label>{t(lang, "rescheduleReasonLabel")} *
+                <input required value={reschedReason} onChange={(e) => setReschedReason(e.target.value)} />
+              </label>
+              <label>{t(lang, "dateLabel")}<DateInput required value={reschedDate} onChange={setReschedDate} /></label>
+              <div className="wiz-grid">
+                <label>{t(lang, "startTimeLabel")}<input type="time" required value={reschedStart} onChange={(e) => setReschedStart(e.target.value)} /></label>
+                <label>{t(lang, "endTimeLabel")}<input type="time" required value={reschedEnd} onChange={(e) => setReschedEnd(e.target.value)} /></label>
+              </div>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setReschedTarget(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
               </div>
             </form>

@@ -90,10 +90,13 @@ export default function ClientsPage() {
   const router = useRouter();
   const { me, lang } = useAppShell();
   const [q, setQ] = useState("");
-  const [status, setStatus] = useState(() => {
-    if (typeof window === "undefined") return "";
-    return new URLSearchParams(window.location.search).get("status") ?? "";
-  });
+  const [status, setStatus] = useState("");
+  useEffect(() => {
+    const s = new URLSearchParams(window.location.search).get("status");
+    if (s) setStatus(s);
+    const qParam = new URLSearchParams(window.location.search).get("q");
+    if (qParam) setQ(qParam);
+  }, []);
   const [rows, setRows] = useState<ClientRow[]>([]);
   const [popFilter, setPopFilter] = useState("");
   const [zoneFilter, setZoneFilter] = useState("");
@@ -154,6 +157,8 @@ export default function ClientsPage() {
   const [lessSaving, setLessSaving] = useState(false);
   const [lessUser, setLessUser] = useState("");
   const [lessPass, setLessPass] = useState("");
+  const [showLessPass, setShowLessPass] = useState(false);
+  const [showWizPass, setShowWizPass] = useState(false);
   const [lessName, setLessName] = useState("");
   const [lessPhone, setLessPhone] = useState("");
   const [lessPkg, setLessPkg] = useState("");
@@ -253,24 +258,40 @@ export default function ClientsPage() {
   }, [reloadClients]);
 
   useEffect(() => {
-    api<{ items: typeof packages }>("/v1/merchant/packages").then((r) => setPackages(r.items)).catch(() => {});
+    if (!me) return;
+    const isRes = me.role === "reseller" || me.role === "sub_reseller" || me.role === "retailer";
+    const hasP = (p: string) => me.role === "merchant" || me.permissions.includes(p);
+    if (hasP("packages.view")) {
+      api<{ items: typeof packages }>("/v1/merchant/packages").then((r) => setPackages(r.items)).catch(() => {});
+    }
     api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas; boxes?: typeof boxes }>("/v1/merchant/hierarchy/options")
       .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); setBoxes(r.boxes ?? []); })
       .catch(() => {});
-    api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items)).catch(() => {});
-    api<{ items: typeof routers }>("/v1/merchant/routers").then((r) => setRouters(r.items)).catch(() => {});
-    api<{ items: typeof olts }>("/v1/merchant/olts").then((r) => setOlts(r.items ?? [])).catch(() => {});
+    if (!isRes && hasP("resellers.view")) {
+      api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items ?? [])).catch(() => {});
+    }
+    if (!isRes && hasP("mikrotik.view")) {
+      api<{ items: typeof routers }>("/v1/merchant/routers").then((r) => setRouters(r.items)).catch(() => {});
+    }
+    if (!isRes && hasP("olt.view")) {
+      api<{ items: typeof olts }>("/v1/merchant/olts").then((r) => setOlts(r.items ?? [])).catch(() => {});
+    }
 
-    // Live poll MikroTik /ppp/active/print on mount & every 25s so online green dots stay current
-    const pollLive = () => {
-      api("/v1/merchant/online/poll", { method: "POST" })
-        .then(() => reloadRef.current())
-        .catch(() => {});
-    };
-    pollLive();
-    const timer = setInterval(pollLive, 25_000);
-    return () => clearInterval(timer);
-  }, []);
+    if (hasP("mikrotik.view") || hasP("clients.view")) {
+      // Live poll only when user has mikrotik permission
+      const pollLive = () => {
+        if (!hasP("mikrotik.view")) return;
+        api("/v1/merchant/online/poll", { method: "POST" })
+          .then(() => reloadRef.current())
+          .catch(() => {});
+      };
+      if (hasP("mikrotik.view")) {
+        pollLive();
+        const timer = setInterval(pollLive, 25_000);
+        return () => clearInterval(timer);
+      }
+    }
+  }, [me]);
 
   useEffect(() => {
     if (!openMenuId) return;
@@ -401,7 +422,7 @@ export default function ClientsPage() {
       api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy/options")
         .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); })
         .catch(() => {});
-      api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items)).catch(() => {});
+      api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items ?? [])).catch(() => {});
     }
   };
 
@@ -495,7 +516,10 @@ export default function ClientsPage() {
     !checkingUser &&
     !dupOwner;
 
-  const canCreate = !me || me.role === "merchant" || me.permissions.includes("clients.create");
+  const isMerchant = me?.role === "merchant";
+  const isResellerUser = me?.role === "reseller" || me?.role === "sub_reseller" || me?.role === "retailer";
+  const canExportCsv = isMerchant || isResellerUser;
+  const canCreate = !me || isMerchant || me.permissions.includes("clients.create");
   const filteredZones = popId ? zones.filter((z) => z.popId === popId) : [];
   const filteredAreas = zoneId ? areas.filter((a) => a.zoneId === zoneId) : [];
   const filterBarZones = popFilter ? zones.filter((z) => z.popId === popFilter) : zones;
@@ -512,13 +536,13 @@ export default function ClientsPage() {
     { key: "pop_transfer", label: t(lang, "bulkPopTransfer") },
     { key: "area_transfer", label: t(lang, "bulkAreaTransfer") },
     { key: "box_assign", label: t(lang, "bulkBoxAssign") },
-    { key: "reseller_assign", label: t(lang, "bulkResellerAssign") },
+    ...(isMerchant ? [{ key: "reseller_assign", label: t(lang, "bulkResellerAssign") }] : []),
     { key: "line_enable", label: t(lang, "bulkLineEnable") },
     { key: "line_disable", label: t(lang, "bulkLineDisable") },
     { key: "make_inactive", label: t(lang, "bulkMakeInactive") },
     { key: "mikrotik_resync", label: t(lang, "bulkResync") },
     { key: "sms", label: t(lang, "bulkSms") },
-    { key: "export_csv", label: t(lang, "bulkExportCsv") },
+    ...(canExportCsv ? [{ key: "export_csv", label: t(lang, "bulkExportCsv") }] : []),
     { key: "trash", label: t(lang, "bulkTrash") },
   ];
 
@@ -720,7 +744,7 @@ export default function ClientsPage() {
             <option value="">{t(lang, "allPkgOpt")}</option>
             {packages.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
-          {resellers.length > 0 && (
+          {isMerchant && resellers.length > 0 && (
             <select value={resellerFilter} onChange={(e) => { setResellerFilter(e.target.value); setPage(1); }}>
               <option value="">{t(lang, "allResellerOpt")}</option>
               {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
@@ -775,12 +799,16 @@ export default function ClientsPage() {
           );
         })}
         <div style={{ display: "flex", gap: 6, marginLeft: "auto", flexWrap: "wrap" }}>
-          <button type="button" className="sc-btn" onClick={downloadBtrcCsv}>
-            ⬇ {t(lang, "btrcExportBtn")}
-          </button>
-          <button type="button" className="sc-btn" onClick={downloadExportCsv}>
-            ⬇ {t(lang, "bulkCsvDownloadBtn")}
-          </button>
+          {isMerchant && (
+            <button type="button" className="sc-btn" onClick={downloadBtrcCsv}>
+              ⬇ {t(lang, "btrcExportBtn")}
+            </button>
+          )}
+          {canExportCsv && (
+            <button type="button" className="sc-btn" onClick={downloadExportCsv}>
+              ⬇ {t(lang, "bulkCsvDownloadBtn")}
+            </button>
+          )}
           {canCreate && (
             <button type="button" className="sc-btn" onClick={() => { setCsvResult(null); setCsvOpen(true); }}>
               ⬆ {t(lang, "bulkCsvUploadBtn")}
@@ -873,10 +901,12 @@ export default function ClientsPage() {
                         {c.areaName && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{c.areaName}</div>}
                       </td>
                       <td style={{ whiteSpace: "nowrap" }}>
-                        <div><strong>{formatMoney(Number(c.billPaisa ?? 0), lang)}</strong></div>
-                        <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                          {c.displaySpeedMbps ? `${formatNum(c.displaySpeedMbps, lang)} Mbps` : (c.packageName ?? "—")}
-                        </div>
+                        <div><strong>{c.packageName ?? "—"}</strong></div>
+                        {c.displaySpeedMbps ? (
+                          <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                            {formatNum(c.displaySpeedMbps, lang)} Mbps
+                          </div>
+                        ) : null}
                       </td>
                       <td style={{ fontSize: 12.5, whiteSpace: "nowrap" }}>
                         <div>{t(lang, "billBucketLabel")}: <strong>{formatMoney(Number(c.billPaisa ?? 0), lang)}</strong></div>
@@ -887,9 +917,9 @@ export default function ClientsPage() {
                           {t(lang, "dueCard")}: {formatMoney(dueNum, lang)}
                         </div>
                       </td>
-                      <td style={{ whiteSpace: "nowrap" }}>{formatDisplayDate(c.expiresOn, lang)}</td>
+                      <td style={{ whiteSpace: "nowrap" }}>{c.clientType === "vip" || c.clientType === "free" ? "—" : formatDisplayDate(c.expiresOn, lang)}</td>
                       <td style={{ color: dayColor, fontWeight: 700, fontSize: 15 }}>
-                        {c.dayLeft == null ? "—" : formatNum(c.dayLeft, lang)}
+                        {c.clientType === "vip" || c.clientType === "free" || c.dayLeft == null ? "—" : formatNum(c.dayLeft, lang)}
                       </td>
                       <td>
                         <div style={{ display: "grid", gap: 3 }}>
@@ -909,10 +939,12 @@ export default function ClientsPage() {
                       </td>
                       <td onClick={(e) => e.stopPropagation()} style={{ position: "relative" }}>
                         <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
-                          <button type="button" className="sc-btn" title={t(lang, "rechargeBtn")} onClick={() => {
-                            setRechargeClient(c);
-                            setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100));
-                          }}>💳</button>
+                          {c.clientType !== "vip" && c.clientType !== "free" && (
+                            <button type="button" className="sc-btn" title={t(lang, "rechargeBtn")} onClick={() => {
+                              setRechargeClient(c);
+                              setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100));
+                            }}>💳</button>
+                          )}
                           <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => {
                             setEditClient(c);
                             setEditName(c.name);
@@ -952,7 +984,9 @@ export default function ClientsPage() {
                             style={{ display: "grid", gap: 4, padding: 10 }}
                           >
                             <div style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)", marginTop: 2 }}>{t(lang, "groupMoney")}</div>
-                            <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setRechargeClient(c); setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100)); }}>{t(lang, "rechargeBtn")}</button>
+                            {c.clientType !== "vip" && c.clientType !== "free" && (
+                              <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setRechargeClient(c); setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100)); }}>{t(lang, "rechargeBtn")}</button>
+                            )}
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("due"))}>{t(lang, "duePromiseTitle")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("advance"))}>{t(lang, "advanceApplyTitle")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("discount"))}>{t(lang, "discountTitle")}</button>
@@ -1328,8 +1362,13 @@ export default function ClientsPage() {
               {lessCustomIdEnabled && (
                 <label>{t(lang, "customClientIdLabel")} *<input required value={lessCustomId} onChange={(e) => setLessCustomId(e.target.value)} /></label>
               )}
-              <label>{t(lang, "pppoeUsername")} ★<input required value={lessUser} onChange={(e) => setLessUser(e.target.value)} /></label>
-              <label>{t(lang, "pppoePassword")} ★<input required type="password" value={lessPass} onChange={(e) => setLessPass(e.target.value)} /></label>
+              <label>{t(lang, "pppoeUsername")} ★<input required autoComplete="off" value={lessUser} onChange={(e) => setLessUser(e.target.value)} /></label>
+              <label>{t(lang, "pppoePassword")} ★
+                <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                  <input required type={showLessPass ? "text" : "password"} autoComplete="new-password" value={lessPass} onChange={(e) => setLessPass(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
+                  <button type="button" aria-label={showLessPass ? "Hide" : "Show"} onClick={() => setShowLessPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showLessPass ? "🙈" : "👁"}</button>
+                </div>
+              </label>
               <label>{t(lang, "fullName")} ★<input required value={lessName} onChange={(e) => setLessName(e.target.value)} /></label>
               <label>{t(lang, "phone")} ★<input required value={lessPhone} onChange={(e) => setLessPhone(e.target.value)} placeholder="+88017..." /></label>
               <label>{t(lang, "packageLabel")} ★
@@ -1392,7 +1431,10 @@ export default function ClientsPage() {
                 </label>
                 <label className="wiz-field">
                   <span>{t(lang, "pppoePassword")} <span className="wiz-star">*</span></span>
-                  <input type="text" value={pppoePassword} autoComplete="off" onChange={(e) => setPppoePassword(e.target.value)} />
+                  <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                    <input type={showWizPass ? "text" : "password"} value={pppoePassword} autoComplete="new-password" onChange={(e) => setPppoePassword(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
+                    <button type="button" aria-label={showWizPass ? "Hide" : "Show"} onClick={() => setShowWizPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showWizPass ? "🙈" : "👁"}</button>
+                  </div>
                 </label>
                 <label className="wiz-field">
                   <span>{t(lang, "fullName")} <span className="wiz-star">*</span></span>
@@ -1559,13 +1601,15 @@ export default function ClientsPage() {
                     </label>
                   </div>
                 </div>
-                <label className="wiz-field">
-                  <span>{t(lang, "resellerLabel")}</span>
-                  <select value={resellerId} onChange={(e) => setResellerId(e.target.value)}>
-                    <option value="">—</option>
-                    {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-                  </select>
-                </label>
+                {isMerchant && (
+                  <label className="wiz-field">
+                    <span>{t(lang, "resellerLabel")}</span>
+                    <select value={resellerId} onChange={(e) => setResellerId(e.target.value)}>
+                      <option value="">—</option>
+                      {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                    </select>
+                  </label>
+                )}
                 <label className="wiz-field">
                   <span>{t(lang, "onuVendorLabel")}</span>
                   <input value={onuVendor} onChange={(e) => setOnuVendor(e.target.value)} />

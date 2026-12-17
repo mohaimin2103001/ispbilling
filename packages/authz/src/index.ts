@@ -83,10 +83,10 @@ export const ROLE_PRESETS: Record<Role, ReadonlySet<Permission>> = {
   merchant: ALL,
   manager: new Set([...ALL].filter((p) => !NON_DELEGABLE.has(p) && !p.startsWith("backup.") && p !== "reseller.csv_import_direct" && p !== "ai_assistant.use")),
   collector: only("dashboard.view", "clients.view", "billing.collect", "collection.view"),
-  technician: only("dashboard.view", "clients.view", "tickets.view", "tickets.manage", "schedule.view", "mikrotik.view", "olt.view", "clients.session_clear", "assets.view"),
-  support: only("dashboard.view", "clients.view", "clients.list", "tickets.view", "tickets.manage", "schedule.view", "sms.view", "vouchers.unlock"),
-  reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "clients.edit", "clients.edit.package_fee", "clients.edit.zone", "clients.edit.nid", "clients.edit.password", "billing.view", "billing.collect", "collection.view", "packages.view", "resellers.view", "resellers.manage", "olt.view", "olt.manage", "reports.view", "vouchers.unlock"),
-  sub_reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "billing.collect", "collection.view", "resellers.view", "olt.view", "olt.manage"),
+  technician: only("dashboard.view", "clients.view", "schedule.view", "schedule.manage", "mikrotik.view", "olt.view", "clients.session_clear", "assets.view"),
+  support: only("dashboard.view", "clients.view", "clients.list", "tickets.view", "tickets.manage", "sms.view", "vouchers.unlock"),
+  reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "clients.edit", "clients.edit.package_fee", "clients.edit.zone", "clients.edit.nid", "clients.edit.password", "billing.view", "billing.collect", "collection.view", "packages.view", "resellers.view", "reports.view", "vouchers.unlock"),
+  sub_reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "billing.view", "billing.collect", "collection.view", "packages.view", "vouchers.unlock"),
   retailer: only("dashboard.view", "clients.view", "billing.collect", "collection.view"),
 };
 

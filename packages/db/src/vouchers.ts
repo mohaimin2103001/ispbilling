@@ -425,10 +425,18 @@ export async function redeemOfferVoucher(
   }
 
   const val = Number(v.discount_value);
-  const discountPaisa =
+  const rawDiscount =
     v.discount_type === "percent"
-      ? Math.min(input.billPaisa, Math.round((input.billPaisa * val) / 100))
-      : Math.min(input.billPaisa, val);
+      ? Math.round((input.billPaisa * val) / 100)
+      : val;
+  if (rawDiscount > input.billPaisa || (v.discount_type === "percent" && val > 100)) {
+    return {
+      ok: false as const,
+      locked: false,
+      error: "Voucher discount cannot exceed the client's bill",
+    };
+  }
+  const discountPaisa = rawDiscount;
 
   if (input.commitRedeem) {
     await tx`

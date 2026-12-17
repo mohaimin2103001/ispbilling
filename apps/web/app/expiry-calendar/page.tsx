@@ -137,8 +137,6 @@ export default function ExpiryCalendarPage() {
           <option value="expired_unrecharged">{t(lang, "expiredMakeInactivePriority")}</option>
           <option value="unpaid">{t(lang, "unpaidStatus")}</option>
           <option value="due">{t(lang, "dueCard")}</option>
-          <option value="free">{t(lang, "freeStatus")}</option>
-          <option value="vip">{t(lang, "vipStatus")}</option>
         </select>
         {selectedDay && (
           <button type="button" className="sc-btn" onClick={() => setSelectedDay(null)}>{t(lang, "showFullMonthBtn")}</button>

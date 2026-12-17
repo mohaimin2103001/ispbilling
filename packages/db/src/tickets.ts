@@ -1,15 +1,26 @@
 import { slaStatus } from "@isp/domain";
 import { syncClientFiberInventory } from "./client-code.js";
 import { appendActivity, enqueue } from "./ledger.js";
+import { queueSms } from "./sms.js";
 import type { Tx } from "./tenant.js";
 
 export const DEFAULT_TOPICS: { name: string; team: string; slaHours: number; steps?: string[]; isNewConnection?: boolean }[] = [
-  { name: "Fiber", team: "technician", slaHours: 4, steps: ["Inspect drop fiber continuity", "Check ONU optical RX power", "Splice / re-terminate connector", "Verify link & speed"] },
-  { name: "Home", team: "technician", slaHours: 8, steps: ["Check ONT / router power & WAN LED", "Verify PPPoE credentials", "Test Wi-Fi / LAN throughput"] },
-  { name: "Bill", team: "support", slaHours: 12, steps: ["Verify invoice & payment history", "Check discounts / advance allocation", "Confirm updated status with client"] },
-  { name: "Online Support", team: "support", slaHours: 4, steps: ["Ping / session check in MikroTik", "Clear stale PPPoE session if needed", "Verify browsing with subscriber"] },
-  { name: "New Connection", team: "technician", slaHours: 24, steps: ["Survey drop path & pole route", "Lay drop fiber & record meters", "Splice ONU & configure router", "Mark Google Map location"], isNewConnection: true },
+  { name: "Fiber", team: "field", slaHours: 4, steps: ["Inspect drop fiber continuity", "Check ONU optical RX power", "Verify splice and speed"] },
+  { name: "Line", team: "support", slaHours: 8, steps: ["Inspect drop line", "Check switch/ONU link LED", "Verify PPPoE reachability"] },
+  { name: "ONU Power", team: "support", slaHours: 12, steps: ["Confirm adapter power", "Verify PON light status", "Reboot ONU"] },
+  { name: "Slow", team: "support", slaHours: 24, steps: ["Check bandwidth utilization", "Check RX power level", "Test router throughput"] },
+  { name: "Billing", team: "billing", slaHours: 48, steps: ["Check invoice & payment history", "Verify discount / advance allocation", "Confirm updated status with client"] },
+  { name: "New Connection", team: "field", slaHours: 72, steps: ["Survey drop path & pole route", "Lay drop fiber & record meters", "Splice ONU & configure router", "Mark Google Map location"], isNewConnection: true },
 ];
+
+async function tryTicketSms(tx: Tx, tenantId: string, toPhone: string | null | undefined, body: string, clientId?: string | null) {
+  if (!toPhone) return;
+  try {
+    await queueSms(tx, tenantId, { to: toPhone, body, clientId: clientId ?? null });
+  } catch {
+    /* Stop cleanly when SMS balance is zero or phone is invalid — never fail ticket write */
+  }
+}
 
 export async function createTicket(
   tx: Tx,
@@ -32,11 +43,23 @@ export async function createTicket(
     onuMac?: string | null;
     homeRouterVendor?: string | null;
     checklistProgress?: boolean[];
+    priority?: "low" | "medium" | "high" | "very_high" | "normal" | "urgent";
+    customerKind?: "home" | "corporate" | "reseller";
+    team?: string | null;
+    applicantName?: string | null;
+    applicantPhone?: string | null;
+    applicantAddress?: string | null;
+    requestedPackageId?: string | null;
+    attachmentName?: string | null;
+    attachmentDataUrl?: string | null;
+    isFiberCut?: boolean;
+    smsClient?: boolean;
+    smsAssignee?: boolean;
     body?: string;
   },
 ) {
-  const [topic] = await tx<{ sla_hours: number; is_new_connection: boolean; name: string; checklist_steps: unknown }[]>`
-    SELECT sla_hours, COALESCE(is_new_connection, false) AS is_new_connection, name, checklist_steps
+  const [topic] = await tx<{ sla_hours: number; team: string; is_new_connection: boolean; name: string; checklist_steps: unknown }[]>`
+    SELECT sla_hours, team, COALESCE(is_new_connection, false) AS is_new_connection, name, checklist_steps
     FROM ticket_topics WHERE id = ${input.topicId}`;
   if (!topic) throw new Error("topic not found");
 
@@ -44,7 +67,7 @@ export async function createTicket(
   const isNewConn = topic.is_new_connection || input.ticketSource === "new_connection";
   const source = isNewConn ? "new_connection" : (input.ticketSource ?? "staff");
 
-  if (tType === "client_problem" && !input.clientId) {
+  if (tType === "client_problem" && !isNewConn && !input.clientId) {
     throw new Error("clientId is required for client problem tickets");
   }
 
@@ -82,12 +105,22 @@ export async function createTicket(
   const onuMacVal = !isNewConn && input.onuMac ? input.onuMac.trim() : null;
   const routerVendorVal = !isNewConn && input.homeRouterVendor ? input.homeRouterVendor.trim() : null;
 
+  const effectiveTeam = input.team ?? topic.team ?? "support";
+  const fiberCut = Boolean(input.isFiberCut) || (/fiber/i.test(topic.name) && /cut/i.test(input.subject));
+  const sendClientSms = fiberCut ? false : (input.smsClient ?? true);
+  const sendAssigneeSms = input.smsAssignee ?? true;
+  const prio = input.priority ?? "medium";
+  const custKind = input.customerKind ?? "home";
+
   const [t] = await tx<{ id: string }[]>`
     INSERT INTO tickets (
       tenant_id, ticket_no, client_id, topic_id, subject, ticket_type, ticket_source,
       opened_by_label, area_location, work_description, assignee_id, backup_assignee_id,
       companion_assignee_ids, checklist_progress, fiber_meters, install_map_link,
-      onu_mac, home_router_vendor, created_by, sla_due_at
+      onu_mac, home_router_vendor, priority, customer_kind, team,
+      applicant_name, applicant_phone, applicant_address, requested_package_id,
+      attachment_name, attachment_data_url, is_fiber_cut, sms_client, sms_assignee,
+      created_by, sla_due_at
     )
     VALUES (
       ${tenantId}, ${ticketNo}, ${input.clientId ?? null}, ${input.topicId}, ${input.subject}, ${tType}, ${source},
@@ -95,6 +128,9 @@ export async function createTicket(
       ${input.assigneeId ?? null}, ${input.backupAssigneeId ?? null},
       ${input.companionAssigneeIds ?? []}::uuid[], ${tx.json(checklistProgress)},
       ${fiberVal}, ${mapVal}, ${onuMacVal}, ${routerVendorVal},
+      ${prio}, ${custKind}, ${effectiveTeam},
+      ${input.applicantName ?? null}, ${input.applicantPhone ?? null}, ${input.applicantAddress ?? null}, ${input.requestedPackageId ?? null},
+      ${input.attachmentName ?? null}, ${input.attachmentDataUrl ?? null}, ${fiberCut}, ${sendClientSms}, ${sendAssigneeSms},
       ${actorId}, now() + make_interval(hours => ${topic.sla_hours})
     )
     RETURNING id`;
@@ -126,12 +162,24 @@ export async function createTicket(
   if (input.body) {
     await tx`INSERT INTO ticket_messages (tenant_id, ticket_id, author_id, kind, body) VALUES (${tenantId}, ${t!.id}, ${actorId}, 'reply', ${input.body})`;
   }
+  if (sendClientSms) {
+    let clientPhone = input.applicantPhone ?? null;
+    if (!clientPhone && input.clientId) {
+      const [cp] = await tx<{ phone: string }[]>`SELECT phone FROM clients WHERE id = ${input.clientId}`;
+      clientPhone = cp?.phone ?? null;
+    }
+    await tryTicketSms(tx, tenantId, clientPhone, `Ticket ${ticketNo}: ${input.subject} opened (${topic.name}).`, input.clientId);
+  }
+  if (sendAssigneeSms && input.assigneeId) {
+    const [ap] = await tx<{ phone: string | null }[]>`SELECT phone FROM users WHERE id = ${input.assigneeId}`;
+    await tryTicketSms(tx, tenantId, ap?.phone ?? null, `Assigned Ticket ${ticketNo} (${topic.name}): ${input.subject}`);
+  }
   await appendActivity(tx, tenantId, {
     actorId,
     action: "ticket.created",
     entity: "ticket",
     entityId: t!.id,
-    diff: { ticketNo, ticketType: tType, ticketSource: source, areaLocation: input.areaLocation ?? null },
+    diff: { ticketNo, topicId: input.topicId, team: effectiveTeam, priority: prio, customerKind: custKind, isFiberCut: fiberCut, areaLocation: input.areaLocation ?? null },
   });
   return { id: t!.id, ticketNo, recentTickets: recent };
 }
@@ -164,17 +212,29 @@ export async function setTicketStatus(
   }
   const closing = status === "closed";
   const resolving = status === "resolved";
-  const r = await tx`
+  const reopening = status === "open";
+  const r = await tx<{ id: string; ticket_no: string; subject: string; client_id: string | null; applicant_phone: string | null }[]>`
     UPDATE tickets SET status = ${status},
-      resolved_at = CASE WHEN ${resolving} THEN now() ELSE resolved_at END,
-      closed_at = CASE WHEN ${closing} THEN now() ELSE closed_at END,
+      resolved_at = CASE WHEN ${resolving} THEN now() WHEN ${reopening} THEN NULL ELSE resolved_at END,
+      closed_at = CASE WHEN ${closing} THEN now() WHEN ${reopening} THEN NULL ELSE closed_at END,
+      closed_by = CASE WHEN ${closing} THEN ${actorId} WHEN ${reopening} THEN NULL ELSE closed_by END,
       resolution_note = CASE WHEN ${resolving} THEN ${comment ? comment.trim() : null} ELSE resolution_note END,
-      close_comment = CASE WHEN ${closing} THEN ${comment ?? null} ELSE close_comment END,
+      close_comment = CASE WHEN ${closing} THEN ${comment ?? null} WHEN ${reopening} THEN NULL ELSE close_comment END,
       updated_by_id = COALESCE(${actorId}, updated_by_id),
       updated_by_name = COALESCE(${updName}, updated_by_name)
-    WHERE id = ${ticketId} AND deleted_at IS NULL AND status <> 'closed'`;
-  if (!r.count) throw new Error("ticket not found or already closed");
-  await appendActivity(tx, tenantId, { actorId, action: `ticket.${status}`, entity: "ticket", entityId: ticketId, diff: { note: comment ?? null } });
+    WHERE id = ${ticketId} AND deleted_at IS NULL AND (${reopening} OR status <> 'closed')
+    RETURNING id, ticket_no, subject, client_id, applicant_phone`;
+  if (!r.length) throw new Error("ticket not found or already closed");
+  const tk = r[0]!;
+  if (resolving) {
+    let clPhone = tk.applicant_phone;
+    if (!clPhone && tk.client_id) {
+      const [cp] = await tx<{ phone: string }[]>`SELECT phone FROM clients WHERE id = ${tk.client_id}`;
+      clPhone = cp?.phone ?? null;
+    }
+    await tryTicketSms(tx, tenantId, clPhone, `Ticket ${tk.ticket_no} (${tk.subject}) solved: ${comment?.trim() ?? ""}`, tk.client_id);
+  }
+  await appendActivity(tx, tenantId, { actorId, action: reopening ? "ticket.reopened" : `ticket.${status}`, entity: "ticket", entityId: ticketId, diff: { note: comment ?? null } });
 }
 
 export async function assignTicket(tx: Tx, tenantId: string, actorId: string | null, ticketId: string, assigneeId: string) {
@@ -207,8 +267,17 @@ export async function slaTick(tx: Tx, tenantId: string, now = new Date()) {
       reminded++;
     }
   }
-  const closed = await tx`
+  const closed = await tx<{ id: string; ticket_no: string; client_id: string | null; applicant_phone: string | null }[]>`
     UPDATE tickets SET status = 'closed', closed_at = ${now}, close_comment = 'Auto-closed 3 days after resolution'
-    WHERE status = 'resolved' AND resolved_at <= ${new Date(now.getTime() - 3 * 86_400_000)}`;
-  return { reminded, escalated, autoClosed: closed.count };
+    WHERE status = 'resolved' AND resolved_at <= ${new Date(now.getTime() - 3 * 86_400_000)}
+    RETURNING id, ticket_no, client_id, applicant_phone`;
+  for (const row of closed) {
+    let clPhone = row.applicant_phone;
+    if (!clPhone && row.client_id) {
+      const [cp] = await tx<{ phone: string }[]>`SELECT phone FROM clients WHERE id = ${row.client_id}`;
+      clPhone = cp?.phone ?? null;
+    }
+    await tryTicketSms(tx, tenantId, clPhone, `Ticket ${row.ticket_no} has been automatically closed 3 days after resolution.`, row.client_id);
+  }
+  return { reminded, escalated, autoClosed: closed.length };
 }

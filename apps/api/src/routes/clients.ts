@@ -8,7 +8,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, requirePermission } from "../middleware.js";
+import { getBranchScope, getResellerScopeIds, assertClientInScope, requirePermission, normalizeSearchQuery } from "../middleware.js";
 
 export const clients = new Hono<AppEnv>();
 
@@ -81,8 +81,9 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       ? await tx<{ specific_clients_only: boolean }[]>`SELECT specific_clients_only FROM users WHERE id = ${user.userId}`
       : [];
     const specificScopeUserId = empScope?.specific_clients_only ? user.userId : null;
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
 
-    const scopeWhere = (pEmp: number, pBox: number, pRouter: number, pBillDay: number, pOnline: number, pOlt: number) => `
+    const scopeWhere = (pEmp: number, pBox: number, pRouter: number, pBillDay: number, pOnline: number, pOlt: number, pOwners: number, pSubOnly: number) => `
        WHERE c.deleted_at IS NULL
          AND c.approval_status = 'approved'
          AND ($1::uuid IS NULL OR c.branch_id = $1)
@@ -96,14 +97,17 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
          AND ($${pRouter}::uuid IS NULL OR c.router_id = $${pRouter})
          AND ($${pBillDay}::int IS NULL OR c.bill_day = $${pBillDay})
          AND ($${pOnline}::text IS NULL OR ($${pOnline} = 'online' AND c.is_online = true) OR ($${pOnline} = 'offline' AND c.is_online = false))
-         AND ($${pOlt}::uuid IS NULL OR EXISTS (SELECT 1 FROM olt_onus o WHERE o.client_id = c.id AND o.olt_id = $${pOlt}))`;
-    const scopeParams = [branchScope, zoneId ?? null, packageId ?? null, resellerId ?? null, popId ?? null, areaId ?? null];
+         AND ($${pOlt}::uuid IS NULL OR EXISTS (SELECT 1 FROM olt_onus o WHERE o.client_id = c.id AND o.olt_id = $${pOlt}))
+         AND ($${pOwners}::uuid[] IS NULL OR c.sub_reseller_id = ANY($${pOwners}::uuid[]) OR (NOT $${pSubOnly}::boolean AND c.reseller_id = ANY($${pOwners}::uuid[])) OR ($${pSubOnly}::boolean AND c.reseller_id = ANY($${pOwners}::uuid[]) AND c.sub_reseller_id IS NULL))`;
+    const effectiveResellerFilter = isResellerRole(user.role) ? null : (resellerId ?? null);
+    const sq = normalizeSearchQuery(q);
+    const scopeParams = [branchScope, zoneId ?? null, packageId ?? null, effectiveResellerFilter, popId ?? null, areaId ?? null];
     const [sum] = await tx.unsafe<Record<string, string>[]>(
       `SELECT COUNT(*) AS all_cnt,
               COUNT(*) FILTER (WHERE c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active') AS paid_cnt,
               COUNT(*) FILTER (WHERE c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive')) AS unpaid_cnt,
-              COUNT(*) FILTER (WHERE c.status IN ('active', 'due') AND c.due_paisa > 0 AND c.client_type <> 'free') AS due_cnt,
-              COUNT(*) FILTER (WHERE c.status = 'expired') AS expired_cnt,
+              COUNT(*) FILTER (WHERE c.is_inactive = false AND c.due_paisa > 0 AND c.client_type <> 'free') AS due_cnt,
+              COUNT(*) FILTER (WHERE c.status = 'expired' AND c.client_type NOT IN ('free', 'vip')) AS expired_cnt,
               COUNT(*) FILTER (WHERE c.status = 'blocked') AS blocked_cnt,
               COUNT(*) FILTER (WHERE c.status = 'inactive') AS inactive_cnt,
               COUNT(*) FILTER (WHERE c.client_type = 'free') AS free_cnt,
@@ -115,23 +119,31 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               )) AS others_cnt,
               COALESCE(SUM(CASE WHEN c.client_type = 'free' THEN 0 ELSE GREATEST(0, p.price_paisa - c.discount_paisa) END), 0) AS total_bill_paisa,
               COALESCE(SUM(c.advance_paisa), 0) AS total_advance_paisa,
-              COALESCE(SUM(CASE WHEN c.client_type = 'free' THEN 0 ELSE c.due_paisa END), 0) AS total_due_paisa
+              COALESCE(SUM(CASE WHEN c.client_type = 'free' OR c.is_inactive = true THEN 0 ELSE c.due_paisa END), 0) AS total_due_paisa
        FROM clients c
        JOIN packages p ON p.id = c.package_id
-       ${scopeWhere(7, 8, 9, 10, 11, 12)}`,
-      [...scopeParams, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null, oltId ?? null],
+       ${scopeWhere(7, 8, 9, 10, 11, 12, 13, 14)}`,
+      [...scopeParams, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null, oltId ?? null, ownerIds, subOnly],
     );
 
+    const searchQ = sq.q;
+    const searchPhoneLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
     const whereSql = `
-       ${scopeWhere(10, 11, 12, 13, 14, 15)}
-         AND ($7::text IS NULL OR c.name ILIKE '%'||$7||'%' OR c.pppoe_username::text ILIKE '%'||$7||'%' OR c.phone LIKE '%'||$7||'%' OR c.address ILIKE '%'||$7||'%' OR c.code ILIKE '%'||$7||'%')
+       ${scopeWhere(10, 11, 12, 13, 14, 15, 16, 17)}
+         AND ($7::text IS NULL
+              OR c.name ILIKE '%'||$7||'%'
+              OR c.pppoe_username::text ILIKE '%'||$7||'%'
+              OR c.address ILIKE '%'||$7||'%'
+              OR LOWER(c.code) = LOWER($7::text)
+              OR ($18::boolean AND regexp_replace(c.phone, '[^0-9]', '', 'g') LIKE $19::text)
+              OR (NOT $18::boolean AND c.phone = $7::text))
          AND ($8::text IS NULL
               OR ($8 = 'paid' AND c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
               OR ($8 = 'unpaid' AND c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive'))
-              OR ($8 = 'due' AND c.status IN ('active', 'due') AND c.due_paisa > 0 AND c.client_type <> 'free')
+              OR ($8 = 'due' AND c.is_inactive = false AND c.due_paisa > 0 AND c.client_type <> 'free')
               OR ($8 = 'free' AND c.client_type = 'free')
-              OR ($8 = 'online' AND c.is_online = true)
-              OR ($8 = 'offline' AND c.is_online = false AND c.is_inactive = false)
+              OR ($8 = 'online' AND COALESCE(c.is_online, false) = true)
+              OR ($8 = 'offline' AND COALESCE(c.is_online, false) = false)
               OR ($8 = 'others' AND NOT (
                 (c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
                 OR (c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive'))
@@ -140,7 +152,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               ))
               OR ($8 NOT IN ('paid', 'unpaid', 'due', 'free', 'online', 'offline', 'others') AND c.status = $8))
          AND (NOT $9::boolean OR c.due_paisa > 0)`;
-    const params = [...scopeParams, q ?? null, status ?? null, due ?? false, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null, oltId ?? null];
+    const params = [...scopeParams, searchQ, status ?? null, due ?? false, specificScopeUserId, boxId ?? null, routerId ?? null, billDay ?? null, online ?? null, oltId ?? null, ownerIds, subOnly, sq.allowPhoneSubstr, searchPhoneLike];
     const [cnt] = await tx.unsafe<{ total: string }[]>(
       `SELECT COUNT(*) AS total FROM clients c ${whereSql}`,
       params,
@@ -149,7 +161,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       `SELECT ${COLUMNS}
        ${CLIENT_FROM}
        ${whereSql}
-       ORDER BY c.created_at DESC LIMIT $16 OFFSET $17`,
+       ORDER BY c.created_at DESC LIMIT $20 OFFSET $21`,
       [...params, limit, offset],
     );
     return { rows: items, total: Number(cnt?.total ?? 0), summary: sum ?? {} };
@@ -181,16 +193,13 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
 
 clients.get("/:id", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
+  const id = c.req.param("id");
   const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const [empScope] = user.role !== "merchant" && !isResellerRole(user.role)
-      ? await tx<{ specific_clients_only: boolean }[]>`SELECT specific_clients_only FROM users WHERE id = ${user.userId}`
-      : [];
-    const specificUid = empScope?.specific_clients_only ? user.userId : null;
+    await assertClientInScope(tx, user, id);
     return tx.unsafe(
       `SELECT ${COLUMNS} ${CLIENT_FROM}
-       WHERE c.id = $1 AND c.deleted_at IS NULL
-         AND ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM employee_clients ec WHERE ec.user_id = $2 AND ec.client_id = c.id))`,
-      [c.req.param("id"), specificUid],
+       WHERE c.id = $1 AND c.deleted_at IS NULL`,
+      [id],
     );
   });
   if (!row) throw new HTTPException(404, { message: "client not found" });
@@ -235,8 +244,21 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
       areaId: body.areaId ?? null,
     });
     const dek = await tenantDek(tx, user.tenantId, kek);
-    const resellerId = isResellerRole(user.role) && user.role !== "sub_reseller" ? user.userId : null;
-    const subResellerId = user.role === "sub_reseller" ? user.userId : null;
+    let resellerId: string | null = null;
+    let subResellerId: string | null = null;
+    if (user.role === "sub_reseller" || user.role === "retailer") {
+      const [meU] = await tx<{ parent_user_id: string | null }[]>`SELECT parent_user_id FROM users WHERE id = ${user.userId}`;
+      resellerId = meU?.parent_user_id ?? user.userId;
+      subResellerId = user.userId;
+    } else if (user.role === "reseller") {
+      resellerId = user.userId;
+    }
+    const approvalStatus = isResellerRole(user.role)
+      ? (await (async () => {
+          const [rp] = await tx<{ perm_clients: boolean }[]>`SELECT COALESCE(perm_clients, true) AS perm_clients FROM reseller_profiles WHERE user_id = ${user.userId}`;
+          return rp?.perm_clients === false && !user.permissions.has("reseller.csv_import_direct") ? "pending" : "approved";
+        })())
+      : "approved";
     const code = await allocateClientCode(tx, user.tenantId, {
       pppoeUsername: body.pppoeUsername,
       explicitCode: body.customClientId ?? null,
@@ -249,12 +271,12 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
     const [row] = await tx<{ id: string }[]>`
       INSERT INTO clients (
         tenant_id, branch_id, reseller_id, sub_reseller_id, router_id,
-        pop_id, zone_id, area_id, code, name, phone, address, pppoe_username, package_id, bill_day, grace_days
+        pop_id, zone_id, area_id, code, name, phone, address, pppoe_username, package_id, bill_day, grace_days, approval_status
       )
       VALUES (
         ${user.tenantId}, ${resolved.branchId ?? branchScope}, ${resellerId}, ${subResellerId}, ${body.routerId ?? null},
         ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${code}, ${body.name}, ${body.phone},
-        ${body.address ?? null}, ${body.pppoeUsername}, ${body.packageId}, ${body.billDay}, ${promiseDays}
+        ${body.address ?? null}, ${body.pppoeUsername}, ${body.packageId}, ${body.billDay}, ${promiseDays}, ${approvalStatus}
       )
       RETURNING id`;
     await tx`INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc) VALUES (${row!.id}, ${user.tenantId}, ${encrypt(body.pppoePassword, dek)})`;
@@ -276,6 +298,7 @@ clients.post("/:id/password:reveal", requirePermission("clients.password.reveal"
   const { sql, kek } = c.get("deps");
   const id = c.req.param("id");
   const password = await tenantTx(sql, user, async (tx) => {
+    await assertClientInScope(tx, user, id);
     const [s] = await tx<{ pppoe_password_enc: Buffer }[]>`SELECT pppoe_password_enc FROM client_secrets WHERE client_id = ${id}`;
     if (!s) return null;
     const dek = await tenantDek(tx, user.tenantId, kek);
@@ -291,7 +314,10 @@ clients.post("/:id/password:reveal", requirePermission("clients.password.reveal"
 clients.post("/:id/promise", requirePermission("billing.collect"), zValidator("json", z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })), async (c) => {
   const user = c.get("user");
   const { date } = c.req.valid("json");
-  const out = await tenantTx(c.get("deps").sql, user, (tx) => setPromiseDate(tx, user.tenantId, user.userId, c.req.param("id"), date)).catch((e: Error) => {
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await assertClientInScope(tx, user, c.req.param("id"));
+    return setPromiseDate(tx, user.tenantId, user.userId, c.req.param("id"), date);
+  }).catch((e: Error) => {
     if (e.message === "client not found") throw new HTTPException(404, { message: e.message });
     throw e;
   });
@@ -303,6 +329,7 @@ clients.delete("/:id", requirePermission("clients.delete"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
   const n = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    await assertClientInScope(tx, user, id);
     const r = await tx`UPDATE clients SET deleted_at = now(), version = version + 1 WHERE id = ${id} AND deleted_at IS NULL`;
     if (r.count) {
       await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "client.trashed", entity: "client", entityId: id });

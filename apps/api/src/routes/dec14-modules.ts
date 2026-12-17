@@ -22,7 +22,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, requirePermission } from "../middleware.js";
+import { getBranchScope, getResellerScopeIds, normalizeSearchQuery, requirePermission } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
 export const dec14Modules = new Hono<AppEnv>();
@@ -32,24 +32,26 @@ export const dec14Modules = new Hono<AppEnv>();
 dec14Modules.get("/reseller-csv-pending", requirePermission("clients.view"), async (c) => {
   const user = c.get("user");
   const isRes = user.role === "reseller" || user.role === "sub_reseller" || user.role === "retailer";
-  const resellerScope = isRes ? user.userId : null;
-  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-    SELECT c.id, c.code, c.name, c.pppoe_username AS "pppoeUsername", c.phone,
-           c.approval_status AS "approvalStatus", c.rejection_reason AS "rejectionReason",
-           p.name AS "packageName", u.name AS "ownerName", c.created_at AS "createdAt"
-    FROM clients c
-    JOIN packages p ON p.id = c.package_id
-    LEFT JOIN users u ON u.id = COALESCE(c.sub_reseller_id, c.reseller_id, c.imported_by)
-    WHERE c.deleted_at IS NULL
-      AND c.approval_status IN ('pending', 'rejected')
-      AND (${resellerScope}::uuid IS NULL OR c.reseller_id = ${resellerScope} OR c.sub_reseller_id = ${resellerScope} OR c.imported_by = ${resellerScope})
-    ORDER BY c.created_at DESC`);
+  const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
+    return tx`
+      SELECT c.id, c.code, c.name, c.pppoe_username AS "pppoeUsername", c.phone,
+             c.approval_status AS "approvalStatus", c.rejection_reason AS "rejectionReason",
+             p.name AS "packageName", u.name AS "ownerName", c.created_at AS "createdAt"
+      FROM clients c
+      JOIN packages p ON p.id = c.package_id
+      LEFT JOIN users u ON u.id = COALESCE(c.sub_reseller_id, c.reseller_id, c.imported_by)
+      WHERE c.deleted_at IS NULL
+        AND c.approval_status IN ('pending', 'rejected')
+        AND (${!isRes} OR c.imported_by = ${user.userId} OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[])))
+      ORDER BY c.created_at DESC`;
+  });
   return c.json({ items });
 });
 
 dec14Modules.post(
   "/reseller-csv-pending/resolve",
-  requirePermission("resellers.manage"),
+  requirePermission("settings.manage"),
   zValidator("json", z.object({
     clientIds: z.array(z.string().uuid()).min(1).max(500),
     decision: z.enum(["approved", "rejected"]),
@@ -57,6 +59,9 @@ dec14Modules.post(
   })),
   async (c) => {
     const user = c.get("user");
+    if (user.role !== "merchant") {
+      throw new HTTPException(403, { message: "Only Merchant can approve or reject reseller pending imports" });
+    }
     const { clientIds, decision, reason } = c.req.valid("json");
     if (decision === "rejected" && (!reason || !reason.trim())) {
       throw new HTTPException(400, { message: "Rejection reason is required" });
@@ -201,23 +206,32 @@ dec14Modules.patch(
 
 /* ───────── 2. GIS Map (§5: No fake pins, NO fiber route lines, flexible hierarchy path text) ───────── */
 
-dec14Modules.get("/gis/nodes", requirePermission("mikrotik.view"), async (c) => {
-  const branchScope = getBranchScope(c.get("user"));
-  const data = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
-    const pops = await tx`
-      SELECT id, name, latitude, longitude FROM pops
-      WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})`;
-    const olts = await tx`
-      SELECT o.id, o.name, o.status, COALESCE(o.latitude, p.latitude) AS latitude, COALESCE(o.longitude, p.longitude) AS longitude,
-             p.name AS "popName"
-      FROM olts o LEFT JOIN pops p ON p.id = o.pop_id
-      WHERE (${branchScope}::uuid IS NULL OR o.branch_id = ${branchScope})`;
-    const boxes = await tx`
-      SELECT sb.id, sb.name, sb.capacity, sb.latitude, sb.longitude, sb.parent_box_id AS "parentBoxId",
-             p.name AS "popName", a.name AS "areaName"
-      FROM splitter_boxes sb
-      LEFT JOIN pops p ON p.id = sb.pop_id
-      LEFT JOIN areas a ON a.id = sb.area_id`;
+dec14Modules.get("/gis/nodes", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  const branchScope = getBranchScope(user);
+  const isRes = user.role === "reseller" || user.role === "sub_reseller" || user.role === "retailer";
+  const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
+    const pops = isRes
+      ? []
+      : await tx`
+          SELECT id, name, latitude, longitude FROM pops
+          WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})`;
+    const olts = isRes
+      ? []
+      : await tx`
+          SELECT o.id, o.name, o.status, COALESCE(o.latitude, p.latitude) AS latitude, COALESCE(o.longitude, p.longitude) AS longitude,
+                 p.name AS "popName"
+          FROM olts o LEFT JOIN pops p ON p.id = o.pop_id
+          WHERE (${branchScope}::uuid IS NULL OR o.branch_id = ${branchScope})`;
+    const boxes = isRes
+      ? []
+      : await tx`
+          SELECT sb.id, sb.name, sb.capacity, sb.latitude, sb.longitude, sb.parent_box_id AS "parentBoxId",
+                 p.name AS "popName", a.name AS "areaName"
+          FROM splitter_boxes sb
+          LEFT JOIN pops p ON p.id = sb.pop_id
+          LEFT JOIN areas a ON a.id = sb.area_id`;
     const clients = await tx`
       SELECT c.id, c.code, c.name, c.pppoe_username AS "pppoeUsername", c.status, c.is_online AS "isOnline",
              c.latitude, c.longitude,
@@ -229,12 +243,14 @@ dec14Modules.get("/gis/nodes", requirePermission("mikrotik.view"), async (c) => 
       LEFT JOIN splitter_boxes sb ON sb.id = c.splitter_box_id
       WHERE c.deleted_at IS NULL AND c.approval_status = 'approved'
         AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
+        AND (${ownerIds}::uuid[] IS NULL OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[]) AND c.sub_reseller_id IS NULL))
         AND c.latitude IS NOT NULL AND c.longitude IS NOT NULL`;
     const [unpinned] = await tx<{ cnt: number }[]>`
-      SELECT COUNT(*)::int AS cnt FROM clients
-      WHERE deleted_at IS NULL AND approval_status = 'approved'
-        AND (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
-        AND (latitude IS NULL OR longitude IS NULL)`;
+      SELECT COUNT(*)::int AS cnt FROM clients c
+      WHERE c.deleted_at IS NULL AND c.approval_status = 'approved'
+        AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
+        AND (${ownerIds}::uuid[] IS NULL OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND c.reseller_id = ANY(${ownerIds}::uuid[]) AND c.sub_reseller_id IS NULL))
+        AND (c.latitude IS NULL OR c.longitude IS NULL)`;
     return {
       pops: (pops as any[]).filter((x) => x.latitude != null && x.longitude != null),
       olts: (olts as any[]).filter((x) => x.latitude != null && x.longitude != null),
@@ -273,34 +289,65 @@ dec14Modules.patch(
 
 dec14Modules.get("/billing/vat-report", requirePermission("collection.view"), async (c) => {
   const month = c.req.query("month") ?? dhakaToday().slice(0, 7);
+  const sq = normalizeSearchQuery(c.req.query("q"));
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
   const data = await tenantTx(c.get("deps").sql, c.get("user"), async (tx) => {
     const items = await tx`
-      SELECT v.id, v.client_id AS "clientId", c.code, c.name AS "clientName", c.pppoe_username AS "pppoeUsername",
+      SELECT v.id, v.client_id AS "clientId", c.code, c.name AS "clientName", c.phone, c.pppoe_username AS "pppoeUsername",
              v.bill_paisa AS "billPaisa", v.discount_paisa AS "discountPaisa",
              v.vat_percent::float AS "vatPercent", v.vat_paisa AS "vatPaisa",
              v.billing_month AS "billingMonth", v.created_at AS "createdAt"
       FROM vat_ledger v
       JOIN clients c ON c.id = v.client_id
       WHERE v.billing_month = ${month}
+        AND c.deleted_at IS NULL AND c.approval_status = 'approved'
+        AND (${like}::text IS NULL
+             OR c.name ILIKE ${like}
+             OR COALESCE(c.pppoe_username::text, '') ILIKE ${like}
+             OR LOWER(c.code) = LOWER(${norm})
+             OR (${sq.allowPhoneSubstr}::boolean AND c.phone LIKE ${normLike})
+             OR (NOT ${sq.allowPhoneSubstr}::boolean AND c.phone = ${norm}))
       ORDER BY v.created_at DESC`;
     const [sum] = await tx<{ totalVatPaisa: string; count: number }[]>`
-      SELECT COALESCE(SUM(vat_paisa), 0)::text AS "totalVatPaisa", COUNT(*)::int AS count
-      FROM vat_ledger WHERE billing_month = ${month}`;
+      SELECT COALESCE(SUM(v.vat_paisa), 0)::text AS "totalVatPaisa", COUNT(*)::int AS count
+      FROM vat_ledger v
+      JOIN clients c ON c.id = v.client_id
+      WHERE v.billing_month = ${month}
+        AND c.deleted_at IS NULL AND c.approval_status = 'approved'
+        AND (${like}::text IS NULL
+             OR c.name ILIKE ${like}
+             OR COALESCE(c.pppoe_username::text, '') ILIKE ${like}
+             OR LOWER(c.code) = LOWER(${norm})
+             OR (${sq.allowPhoneSubstr}::boolean AND c.phone LIKE ${normLike})
+             OR (NOT ${sq.allowPhoneSubstr}::boolean AND c.phone = ${norm}))`;
     return { month, totalVatPaisa: Number(sum?.totalVatPaisa ?? 0), count: sum?.count ?? 0, items };
   });
   return c.json(data);
 });
 
 dec14Modules.get("/billing/refunds", requirePermission("collection.view"), async (c) => {
+  const sq = normalizeSearchQuery(c.req.query("q"));
+  const like = sq.like;
+  const norm = sq.q;
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
     SELECT rf.id, rf.payment_id AS "paymentId", rf.client_id AS "clientId",
-           c.code, c.name AS "clientName", c.pppoe_username AS "pppoeUsername",
+           c.code, c.name AS "clientName", c.phone, c.pppoe_username AS "pppoeUsername",
            rf.amount_paisa AS "amountPaisa", rf.method, rf.reason,
            rf.rolled_back_validity AS "rolledBackValidity", rf.closed_month AS "closedMonth",
            u.name AS "createdByName", rf.created_at AS "createdAt"
     FROM payment_refunds rf
     JOIN clients c ON c.id = rf.client_id
     LEFT JOIN users u ON u.id = rf.created_by
+    WHERE c.deleted_at IS NULL AND c.approval_status = 'approved'
+      AND (${like}::text IS NULL
+           OR c.name ILIKE ${like}
+           OR COALESCE(c.pppoe_username::text, '') ILIKE ${like}
+           OR LOWER(c.code) = LOWER(${norm})
+           OR (${sq.allowPhoneSubstr}::boolean AND c.phone LIKE ${normLike})
+           OR (NOT ${sq.allowPhoneSubstr}::boolean AND c.phone = ${norm}))
     ORDER BY rf.created_at DESC LIMIT 200`);
   return c.json({ items });
 });
@@ -444,10 +491,22 @@ dec14Modules.get("/schedules", requirePermission("schedule.view"), async (c) => 
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
     SELECT fs.id, fs.technician_id AS "technicianId", u.name AS "technicianName",
            fs.client_id AS "clientId", cl.name AS "clientName", cl.pppoe_username AS "pppoeUsername",
+           COALESCE(fs.address, cl.address) AS address,
+           COALESCE(fs.phone, cl.phone) AS phone,
+           COALESCE(fs.map_link, cl.google_maps_link) AS "mapLink",
            fs.area_id AS "areaId", a.name AS "areaName",
+           fs.ticket_id AS "ticketId",
            to_char(fs.scheduled_date, 'YYYY-MM-DD') AS "scheduledDate",
            to_char(fs.slot_start, 'HH24:MI') AS "slotStart",
            to_char(fs.slot_end, 'HH24:MI') AS "slotEnd",
+           COALESCE(fs.job_kind, 'fiber_maintenance') AS "jobKind",
+           COALESCE(fs.fiber_meters_taken, 0)::text AS "fiberMetersTaken",
+           COALESCE(fs.fiber_meters_returned, 0)::text AS "fiberMetersReturned",
+           fs.photo_name AS "photoName",
+           fs.photo_data_url AS "photoDataUrl",
+           fs.worker_finished_at AS "workerFinishedAt",
+           fs.completed_at AS "completedAt",
+           fs.reschedule_reason AS "rescheduleReason",
            fs.title, fs.notes, fs.status
     FROM field_schedules fs
     JOIN users u ON u.id = fs.technician_id
@@ -465,10 +524,16 @@ dec14Modules.post(
     technicianId: z.string().uuid(),
     clientId: z.string().uuid().nullable().optional(),
     areaId: z.string().uuid().nullable().optional(),
+    ticketId: z.string().uuid().nullable().optional(),
+    jobKind: z.enum(["new_connection", "fiber_maintenance", "fiber_cut", "shifting", "other"]).default("fiber_maintenance"),
     scheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     slotStart: z.string().regex(/^\d{2}:\d{2}$/),
     slotEnd: z.string().regex(/^\d{2}:\d{2}$/),
     title: z.string().trim().min(1).max(160),
+    address: z.string().max(300).optional(),
+    phone: z.string().max(30).optional(),
+    mapLink: z.string().max(400).optional(),
+    fiberMetersTaken: z.number().nonnegative().default(0),
     notes: z.string().max(400).optional(),
   })),
   async (c) => {
@@ -479,12 +544,43 @@ dec14Modules.post(
         SELECT id FROM field_schedules
         WHERE technician_id = ${b.technicianId}
           AND scheduled_date = ${b.scheduledDate}::date
-          AND status IN ('scheduled', 'in_progress')
+          AND status IN ('scheduled', 'in_progress', 'rescheduled')
           AND slot_start < ${b.slotEnd}::time AND slot_end > ${b.slotStart}::time`;
       const [ins] = await tx<{ id: string }[]>`
-        INSERT INTO field_schedules (tenant_id, technician_id, client_id, area_id, scheduled_date, slot_start, slot_end, title, notes, created_by)
-        VALUES (${user.tenantId}, ${b.technicianId}, ${b.clientId ?? null}, ${b.areaId ?? null}, ${b.scheduledDate}::date, ${b.slotStart}::time, ${b.slotEnd}::time, ${b.title}, ${b.notes ?? null}, ${user.userId})
+        INSERT INTO field_schedules (
+          tenant_id, technician_id, client_id, area_id, ticket_id, job_kind,
+          scheduled_date, slot_start, slot_end, title, address, phone, map_link,
+          fiber_meters_taken, notes, created_by
+        )
+        VALUES (
+          ${user.tenantId}, ${b.technicianId}, ${b.clientId ?? null}, ${b.areaId ?? null}, ${b.ticketId ?? null}, ${b.jobKind},
+          ${b.scheduledDate}::date, ${b.slotStart}::time, ${b.slotEnd}::time, ${b.title},
+          ${b.address ?? null}, ${b.phone ?? null}, ${b.mapLink ?? null},
+          ${b.fiberMetersTaken}, ${b.notes ?? null}, ${user.userId}
+        )
         RETURNING id`;
+      if (b.fiberMetersTaken > 0) {
+        const [fiberItem] = await tx<{ id: string }[]>`
+          SELECT id FROM item_types WHERE tenant_id = ${user.tenantId} AND unit = 'meter'
+          ORDER BY (CASE WHEN lower(name) LIKE '%fiber%' THEN 0 ELSE 1 END), created_at ASC LIMIT 1`;
+        if (fiberItem) {
+          const [balRow] = await tx<{ bal: string }[]>`SELECT COALESCE(SUM(qty), 0)::text AS bal FROM stock_ledger WHERE item_type_id = ${fiberItem.id}`;
+          const avail = Math.max(0, Number(balRow?.bal ?? 0));
+          const toDeduct = Math.min(avail, b.fiberMetersTaken);
+          if (toDeduct > 0) {
+            await tx`
+              INSERT INTO stock_ledger (tenant_id, item_type_id, qty, reason, technician_id, client_id, location_label, ticket_id, note, created_by)
+              VALUES (${user.tenantId}, ${fiberItem.id}, ${-toDeduct}, 'issue', ${b.technicianId}, ${b.clientId ?? null}, ${b.address ?? null}, ${b.ticketId ?? null}, ${`Field job fiber out (${b.title})`}, ${user.userId})`;
+          }
+        }
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "field_schedule.created",
+        entity: "field_schedule",
+        entityId: ins!.id,
+        diff: { title: b.title, jobKind: b.jobKind, fiberMetersTaken: b.fiberMetersTaken },
+      });
       return { id: ins!.id, doubleBookedWarning: overlaps.length > 0 };
     });
     return c.json(out, 201);
@@ -494,14 +590,98 @@ dec14Modules.post(
 dec14Modules.patch(
   "/schedules/:id/status",
   requirePermission("schedule.view"),
-  zValidator("json", z.object({ status: z.enum(["scheduled", "in_progress", "completed", "cancelled"]) })),
+  zValidator("json", z.object({
+    status: z.enum(["scheduled", "in_progress", "worker_finished", "completed", "rescheduled", "cancelled"]),
+    fiberMetersReturned: z.number().nonnegative().optional(),
+    photoName: z.string().max(120).optional(),
+    photoDataUrl: z.string().max(1_500_000).optional(),
+    rescheduleReason: z.string().max(250).optional(),
+    scheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    slotStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    slotEnd: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  })),
   async (c) => {
+    const user = c.get("user");
     const id = c.req.param("id");
-    const { status } = c.req.valid("json");
-    await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`UPDATE field_schedules SET status = ${status} WHERE id = ${id}`);
+    const b = c.req.valid("json");
+    if (b.status === "completed" && user.role === "technician" && !user.permissions.has("settings.manage")) {
+      throw new HTTPException(403, { message: "Only Merchant or supervisor can finalize Complete after worker finishes" });
+    }
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cur] = await tx<{
+        id: string;
+        technician_id: string;
+        client_id: string | null;
+        ticket_id: string | null;
+        address: string | null;
+        title: string;
+        fiber_meters_taken: string;
+        fiber_meters_returned: string;
+      }[]>`
+        SELECT id, technician_id, client_id, ticket_id, address, title,
+               COALESCE(fiber_meters_taken, 0)::text AS fiber_meters_taken,
+               COALESCE(fiber_meters_returned, 0)::text AS fiber_meters_returned
+        FROM field_schedules WHERE id = ${id} FOR UPDATE`;
+      if (!cur) throw new HTTPException(404, { message: "Field job not found" });
+
+      const prevRet = Number(cur.fiber_meters_returned || 0);
+      const nextRet = b.fiberMetersReturned !== undefined ? Math.min(Number(cur.fiber_meters_taken || 0) || b.fiberMetersReturned, b.fiberMetersReturned) : prevRet;
+      const retDelta = Number((nextRet - prevRet).toFixed(2));
+      if (retDelta > 0) {
+        const [fiberItem] = await tx<{ id: string }[]>`
+          SELECT id FROM item_types WHERE tenant_id = ${user.tenantId} AND unit = 'meter'
+          ORDER BY (CASE WHEN lower(name) LIKE '%fiber%' THEN 0 ELSE 1 END), created_at ASC LIMIT 1`;
+        if (fiberItem) {
+          await tx`
+            INSERT INTO stock_ledger (tenant_id, item_type_id, qty, reason, technician_id, client_id, location_label, ticket_id, note, created_by)
+            VALUES (${user.tenantId}, ${fiberItem.id}, ${retDelta}, 'return', ${cur.technician_id}, ${cur.client_id}, ${cur.address}, ${cur.ticket_id}, ${`Field unused fiber returned (${cur.title})`}, ${user.userId})`;
+        }
+      }
+
+      await tx`
+        UPDATE field_schedules
+        SET status = ${b.status},
+            fiber_meters_returned = ${nextRet},
+            photo_name = COALESCE(${b.photoName ?? null}, photo_name),
+            photo_data_url = COALESCE(${b.photoDataUrl ?? null}, photo_data_url),
+            reschedule_reason = COALESCE(${b.rescheduleReason ?? null}, reschedule_reason),
+            scheduled_date = COALESCE(${b.scheduledDate ?? null}::date, scheduled_date),
+            slot_start = COALESCE(${b.slotStart ?? null}::time, slot_start),
+            slot_end = COALESCE(${b.slotEnd ?? null}::time, slot_end),
+            worker_finished_at = CASE WHEN ${b.status === "worker_finished"} THEN now() ELSE worker_finished_at END,
+            worker_finished_by = CASE WHEN ${b.status === "worker_finished"} THEN ${user.userId} ELSE worker_finished_by END,
+            completed_at = CASE WHEN ${b.status === "completed"} THEN now() ELSE completed_at END,
+            completed_by = CASE WHEN ${b.status === "completed"} THEN ${user.userId} ELSE completed_by END
+        WHERE id = ${id}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: `field_schedule.${b.status}`,
+        entity: "field_schedule",
+        entityId: id,
+        diff: { status: b.status, fiberMetersReturned: nextRet, rescheduleReason: b.rescheduleReason ?? null },
+      });
+    });
     return c.json({ ok: true });
   },
 );
+
+dec14Modules.delete("/schedules/:id", requirePermission("schedule.manage"), async (c) => {
+  const user = c.get("user");
+  if (user.role !== "merchant" && user.role !== "manager") {
+    throw new HTTPException(403, { message: "Only Merchant can delete completed field jobs" });
+  }
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cur] = await tx<{ status: string; title: string }[]>`SELECT status, title FROM field_schedules WHERE id = ${id}`;
+    if (!cur) throw new HTTPException(404, { message: "Field job not found" });
+    if (cur.status !== "completed") {
+      throw new HTTPException(400, { message: "Field job can only be deleted after status is Complete" });
+    }
+    await tx`DELETE FROM field_schedules WHERE id = ${id}`;
+    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "field_schedule.deleted", entity: "field_schedule", entityId: id, diff: { title: cur.title } });
+  });
+  return c.json({ ok: true });
+});
 
 /* ───────── 6. Feature 38: Asset Management (§6.9) ───────── */
 
@@ -564,12 +744,15 @@ dec14Modules.get("/assets", requirePermission("assets.view"), async (c) => {
       LEFT JOIN users u ON u.id = a.custodian_user_id
       WHERE (${custodianOnly}::uuid IS NULL OR a.custodian_user_id = ${custodianOnly})
       ORDER BY a.created_at DESC`;
-    const nowMs = Date.now();
+    const todayStr = dhakaToday();
+    const todayUtc = Date.parse(`${todayStr}T00:00:00Z`);
     return rows.map((r) => {
       const price = Number(r["purchasePricePaisa"] ?? 0);
       const life = Math.max(0.5, Number(r["usefulLifeYears"] ?? 5));
-      const pDate = r["purchaseDate"] ? new Date(String(r["purchaseDate"])).getTime() : nowMs;
-      const elapsedYears = Math.max(0, (nowMs - pDate) / (365 * 86_400_000));
+      const pDateStr = r["purchaseDate"] ? String(r["purchaseDate"]).slice(0, 10) : todayStr;
+      const pUtc = Date.parse(`${pDateStr}T00:00:00Z`);
+      const elapsedDays = Number.isFinite(pUtc) ? Math.max(0, Math.floor((todayUtc - pUtc) / 86_400_000)) : 0;
+      const elapsedYears = elapsedDays / 365;
       const bookValuePaisa = r["condition"] === "disposed" ? 0 : Math.max(0, Math.round(price * (1 - Math.min(1, elapsedYears / life))));
       return { ...r, bookValuePaisa };
     });
@@ -627,6 +810,90 @@ dec14Modules.post(
     return c.json(row, 201);
   },
 );
+
+dec14Modules.get("/assets/:id/movements", requirePermission("assets.view"), async (c) => {
+  const id = c.req.param("id");
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT m.id, m.from_location AS "fromLocation", m.to_location AS "toLocation",
+           fu.name AS "fromCustodianName", tu.name AS "toCustodianName",
+           au.name AS "approvedByName", m.note, m.moved_at AS "movedAt"
+    FROM asset_movements m
+    LEFT JOIN users fu ON fu.id = m.from_custodian_id
+    LEFT JOIN users tu ON tu.id = m.to_custodian_id
+    LEFT JOIN users au ON au.id = m.approved_by
+    WHERE m.asset_id = ${id}
+    ORDER BY m.moved_at DESC LIMIT 50`);
+  return c.json({ items });
+});
+
+dec14Modules.patch(
+  "/assets/:id",
+  requirePermission("assets.manage"),
+  zValidator("json", z.object({
+    assetTag: z.string().trim().min(2).max(40).optional(),
+    name: z.string().trim().min(1).max(120).optional(),
+    categoryName: z.string().trim().min(1).max(60).optional(),
+    brandModel: z.string().max(120).nullable().optional(),
+    serialNumber: z.string().max(80).nullable().optional(),
+    purchaseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    purchasePriceTaka: z.number().nonnegative().optional(),
+    usefulLifeYears: z.number().positive().max(50).optional(),
+    locationLabel: z.string().max(120).nullable().optional(),
+    custodianUserId: z.string().uuid().nullable().optional(),
+    condition: z.enum(["new", "good", "damaged", "under_repair"]).optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cur] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM assets WHERE id = ${id}`;
+      if (!cur) throw new HTTPException(404, { message: "asset not found" });
+      await tx`
+        UPDATE assets
+        SET asset_tag = COALESCE(${b.assetTag ?? null}, asset_tag),
+            name = COALESCE(${b.name ?? null}, name),
+            category_name = COALESCE(${b.categoryName ?? null}, category_name),
+            brand_model = CASE WHEN ${b.brandModel !== undefined} THEN ${b.brandModel ?? null} ELSE brand_model END,
+            serial_number = CASE WHEN ${b.serialNumber !== undefined} THEN ${b.serialNumber ?? null} ELSE serial_number END,
+            purchase_date = COALESCE(${b.purchaseDate ?? null}::date, purchase_date),
+            purchase_price_paisa = CASE WHEN ${b.purchasePriceTaka !== undefined} THEN ${b.purchasePriceTaka !== undefined ? takaToPaisa(b.purchasePriceTaka) : 0} ELSE purchase_price_paisa END,
+            useful_life_years = COALESCE(${b.usefulLifeYears ?? null}, useful_life_years),
+            location_label = CASE WHEN ${b.locationLabel !== undefined} THEN ${b.locationLabel ?? null} ELSE location_label END,
+            custodian_user_id = CASE WHEN ${b.custodianUserId !== undefined} THEN ${b.custodianUserId ?? null}::uuid ELSE custodian_user_id END,
+            condition = COALESCE(${b.condition ?? null}, condition)
+        WHERE id = ${id}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "asset.updated",
+        entity: "asset",
+        entityId: id,
+        diff: { name: cur.name, ...b },
+      });
+    });
+    return c.json({ ok: true });
+  },
+);
+
+dec14Modules.delete("/assets/:id", requirePermission("assets.manage"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cur] = await tx<{ id: string; name: string; asset_tag: string }[]>`
+      SELECT id, name, asset_tag FROM assets WHERE id = ${id}`;
+    if (!cur) throw new HTTPException(404, { message: "asset not found" });
+    await tx`DELETE FROM asset_movements WHERE asset_id = ${id}`;
+    await tx`DELETE FROM assets WHERE id = ${id}`;
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "asset.deleted",
+      entity: "asset",
+      entityId: id,
+      diff: { assetTag: cur.asset_tag, name: cur.name },
+    });
+  });
+  return c.json({ ok: true });
+});
 
 dec14Modules.post(
   "/assets/:id/move",

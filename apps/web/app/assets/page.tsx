@@ -3,8 +3,19 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
+import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
+
+interface AssetMovement {
+  id: string;
+  fromLocation: string | null;
+  toLocation: string | null;
+  fromCustodianName: string | null;
+  toCustodianName: string | null;
+  approvedByName: string | null;
+  note: string | null;
+  movedAt: string;
+}
 
 interface AssetItem {
   id: string;
@@ -30,14 +41,23 @@ interface AssetItem {
 }
 
 export default function AssetsPage() {
-  const { lang } = useAppShell();
+  const { lang, me } = useAppShell();
+  const canManage = !me || me.role === "merchant" || me.role === "branch_manager" || me.role === "manager" || me.permissions.includes("assets.manage");
   const [items, setItems] = useState<AssetItem[]>([]);
   const [cats, setCats] = useState<{ id: string; name: string; usefulLifeYears: number }[]>([]);
-  const [emps, setEmps] = useState<{ id: string; fullName: string }[]>([]);
+  const [emps, setEmps] = useState<{ id: string; name?: string; fullName?: string }[]>([]);
   const [exitEmpId, setExitEmpId] = useState("");
   const [addOpen, setAddOpen] = useState(false);
+  const [editAsset, setEditAsset] = useState<AssetItem | null>(null);
   const [maintAsset, setMaintAsset] = useState<AssetItem | null>(null);
   const [dispAsset, setDispAsset] = useState<AssetItem | null>(null);
+  const [moveAsset, setMoveAsset] = useState<AssetItem | null>(null);
+  const [moveToLoc, setMoveToLoc] = useState("");
+  const [moveToCustId, setMoveToCustId] = useState("");
+  const [moveNote, setMoveNote] = useState("");
+  const [movements, setMovements] = useState<AssetMovement[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
 
   // Form states
   const [tag, setTag] = useState("");
@@ -45,9 +65,11 @@ export default function AssetsPage() {
   const [catName, setCatName] = useState("Network");
   const [brandModel, setBrandModel] = useState("");
   const [serial, setSerial] = useState("");
+  const [purchaseDate, setPurchaseDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [priceTaka, setPriceTaka] = useState("0");
   const [custodianId, setCustodianId] = useState("");
   const [locLabel, setLocLabel] = useState("");
+  const [editCond, setEditCond] = useState<"new" | "good" | "damaged" | "under_repair">("good");
 
   // Maint / Dispose
   const [workDone, setWorkDone] = useState("");
@@ -69,28 +91,100 @@ export default function AssetsPage() {
 
   async function saveAsset(e: FormEvent) {
     e.preventDefault();
+    setErr(null);
     const cat = cats.find((c) => c.name === catName);
-    await api("/v1/merchant/assets", {
-      method: "POST",
-      json: {
-        assetTag: tag,
-        name,
-        categoryName: catName,
-        brandModel: brandModel || undefined,
-        serialNumber: serial || undefined,
-        purchasePriceTaka: Number(priceTaka || 0),
-        usefulLifeYears: cat?.usefulLifeYears ?? 5,
-        locationLabel: locLabel || undefined,
-        custodianUserId: custodianId || null,
-      },
-    });
-    setTag(""); setName(""); setBrandModel(""); setSerial(""); setPriceTaka("0"); setLocLabel("");
-    setAddOpen(false);
-    load();
+    try {
+      await api("/v1/merchant/assets", {
+        method: "POST",
+        json: {
+          assetTag: tag,
+          name,
+          categoryName: catName,
+          brandModel: brandModel || undefined,
+          serialNumber: serial || undefined,
+          purchaseDate: purchaseDate || undefined,
+          purchasePriceTaka: Number(priceTaka || 0),
+          usefulLifeYears: cat?.usefulLifeYears ?? 5,
+          locationLabel: locLabel || undefined,
+          custodianUserId: custodianId || null,
+        },
+      });
+      setTag(""); setName(""); setBrandModel(""); setSerial(""); setPriceTaka("0"); setLocLabel("");
+      setAddOpen(false);
+      setNotice(t(lang, "savedMsg"));
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
+  function openEditModal(a: AssetItem) {
+    setEditAsset(a);
+    setTag(a.assetTag);
+    setName(a.name);
+    setCatName(a.categoryName);
+    setBrandModel(a.brandModel ?? "");
+    setSerial(a.serialNumber ?? "");
+    setPurchaseDate(a.purchaseDate ?? new Date().toISOString().slice(0, 10));
+    setPriceTaka(String(Math.round(Number(a.purchasePricePaisa ?? 0) / 100)));
+    setLocLabel(a.locationLabel ?? "");
+    setCustodianId(a.custodianUserId ?? "");
+    setEditCond((["new", "good", "damaged", "under_repair"].includes(a.condition) ? a.condition : "good") as typeof editCond);
+  }
+
+  async function saveEditAsset(e: FormEvent) {
+    e.preventDefault();
+    if (!editAsset) return;
+    setErr(null);
+    try {
+      await api(`/v1/merchant/assets/${editAsset.id}`, {
+        method: "PATCH",
+        json: {
+          assetTag: tag,
+          name,
+          categoryName: catName,
+          brandModel: brandModel || null,
+          serialNumber: serial || null,
+          purchaseDate: purchaseDate || undefined,
+          purchasePriceTaka: Number(priceTaka || 0),
+          locationLabel: locLabel || null,
+          custodianUserId: custodianId || null,
+          condition: editCond,
+        },
+      });
+      setEditAsset(null);
+      setNotice(t(lang, "assetUpdatedMsg"));
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
+  async function deleteAsset(a: AssetItem) {
+    if (!window.confirm(`${t(lang, "assetDeleteConfirmMsg")} ${a.name} (${a.assetTag})?`)) return;
+    setErr(null);
+    try {
+      await api(`/v1/merchant/assets/${a.id}`, { method: "DELETE" });
+      setNotice(`${a.name}: ${t(lang, "deletedMsg")}`);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
   }
 
   const totalPurchase = items.reduce((s, x) => s + Number(x.purchasePricePaisa ?? 0), 0);
   const totalBook = items.reduce((s, x) => s + Number(x.bookValuePaisa ?? 0), 0);
+
+  const openMoveModal = (a: AssetItem) => {
+    setMoveAsset(a);
+    setMoveToLoc(a.locationLabel ?? "");
+    setMoveToCustId(a.custodianUserId ?? "");
+    setMoveNote("");
+    setMovements([]);
+    api<{ items: AssetMovement[] }>(`/v1/merchant/assets/${a.id}/movements`)
+      .then((r) => setMovements(r.items ?? []))
+      .catch(() => {});
+  };
 
   return (
     <Shell>
@@ -98,16 +192,19 @@ export default function AssetsPage() {
         <h2 style={{ margin: 0 }}>{t(lang, "assetsNav")}</h2>
         <div style={{ display: "flex", gap: 8 }}>
           <select value={exitEmpId} onChange={(e) => setExitEmpId(e.target.value)}>
-            <option value="">All Custodians (or Employee Exit Checklist)</option>
-            {emps.map((em) => <option key={em.id} value={em.id}>{em.fullName}</option>)}
+            <option value="">{t(lang, "assetAllCustodiansOpt")}</option>
+            {emps.map((em) => <option key={em.id} value={em.id}>{em.fullName ?? em.name ?? em.id}</option>)}
           </select>
-          <button type="button" className="sc-btn primary" onClick={() => setAddOpen(true)}>{t(lang, "assetAddBtn")}</button>
+          {canManage && <button type="button" className="sc-btn primary" onClick={() => setAddOpen(true)}>{t(lang, "assetAddBtn")}</button>}
         </div>
       </div>
 
+      {notice && <div className="notice" style={{ marginBottom: 12 }}>{notice}</div>}
+      {err && <div className="banner danger" style={{ marginBottom: 12 }}>{err}</div>}
+
       <div className="stats" style={{ marginBottom: 14 }}>
-        <div className="stat"><div className="label">Total Assets</div><div className="num">{formatNum(items.length, lang)}</div></div>
-        <div className="stat"><div className="label">Purchase Value</div><div className="num">{formatMoney(totalPurchase, lang)}</div></div>
+        <div className="stat"><div className="label">{t(lang, "assetTotalCountLabel")}</div><div className="num">{formatNum(items.length, lang)}</div></div>
+        <div className="stat"><div className="label">{t(lang, "assetPurchaseValueLabel")}</div><div className="num">{formatMoney(totalPurchase, lang)}</div></div>
         <div className="stat"><div className="label">{t(lang, "bookValueCol")}</div><div className="num">{formatMoney(totalBook, lang)}</div></div>
       </div>
 
@@ -115,14 +212,14 @@ export default function AssetsPage() {
         <table>
           <thead>
             <tr>
-              <th>Tag</th>
+              <th>{t(lang, "assetTagCol")}</th>
               <th>{t(lang, "nameCol")}</th>
-              <th>Category</th>
-              <th>Location</th>
-              <th>Custodian</th>
-              <th>Purchase</th>
+              <th>{t(lang, "assetCategoryCol")}</th>
+              <th>{t(lang, "assetLocationCol")}</th>
+              <th>{t(lang, "invCustodianLabel")}</th>
+              <th>{t(lang, "assetPurchaseCol")}</th>
               <th>{t(lang, "bookValueCol")}</th>
-              <th>Condition</th>
+              <th>{t(lang, "assetConditionCol")}</th>
               <th>{t(lang, "actionsCol")}</th>
             </tr>
           </thead>
@@ -145,14 +242,20 @@ export default function AssetsPage() {
                   </span>
                 </td>
                 <td>
-                  {a.condition !== "disposed" ? (
-                    <div style={{ display: "flex", gap: 6 }}>
+                  {canManage && a.condition !== "disposed" ? (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button type="button" className="sc-btn" onClick={() => openEditModal(a)}>{t(lang, "assetEditBtn")}</button>
+                      <button type="button" className="sc-btn" onClick={() => openMoveModal(a)}>{t(lang, "assetMoveBtn")}</button>
                       <button type="button" className="sc-btn" onClick={() => setMaintAsset(a)}>{t(lang, "assetMaintenanceBtn")}</button>
                       <button type="button" className="sc-btn danger" onClick={() => setDispAsset(a)}>{t(lang, "assetDisposalBtn")}</button>
+                      <button type="button" className="sc-btn danger" onClick={() => void deleteAsset(a)}>{t(lang, "assetDeleteBtn")}</button>
                     </div>
-                  ) : (
-                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>{formatDisplayDate(a.disposedAt, lang)}</span>
-                  )}
+                  ) : a.condition === "disposed" ? (
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <span style={{ fontSize: 11.5, color: "var(--muted)" }}>{formatDisplayDate(a.disposedAt, lang)}</span>
+                      {canManage && <button type="button" className="sc-btn danger" onClick={() => void deleteAsset(a)}>{t(lang, "assetDeleteBtn")}</button>}
+                    </div>
+                  ) : "—"}
                 </td>
               </tr>
             ))}
@@ -170,32 +273,82 @@ export default function AssetsPage() {
             </div>
             <form className="form" onSubmit={saveAsset}>
               <div className="wiz-grid">
-                <label>Asset Tag *<input required value={tag} onChange={(e) => setTag(e.target.value)} placeholder="AST-001" /></label>
+                <label>{t(lang, "assetTagCol")} *<input required value={tag} onChange={(e) => setTag(e.target.value)} placeholder="AST-001" /></label>
                 <label>{t(lang, "nameCol")} *<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
               </div>
               <div className="wiz-grid">
-                <label>Category
+                <label>{t(lang, "assetCategoryCol")}
                   <select value={catName} onChange={(e) => setCatName(e.target.value)}>
-                    {cats.map((c) => <option key={c.id} value={c.name}>{c.name} ({c.usefulLifeYears}y)</option>)}
+                    {cats.map((c) => <option key={c.id} value={c.name}>{c.name} ({formatNum(c.usefulLifeYears, lang)}y)</option>)}
                   </select>
                 </label>
-                <label>Brand / Model<input value={brandModel} onChange={(e) => setBrandModel(e.target.value)} /></label>
+                <label>{t(lang, "assetBrandModelLabel")}<input value={brandModel} onChange={(e) => setBrandModel(e.target.value)} /></label>
               </div>
               <div className="wiz-grid">
-                <label>Serial<input value={serial} onChange={(e) => setSerial(e.target.value)} /></label>
-                <label>Purchase Price (৳)<input type="number" min={0} value={priceTaka} onChange={(e) => setPriceTaka(e.target.value)} /></label>
+                <label>{t(lang, "invSerialLabel")}<input value={serial} onChange={(e) => setSerial(e.target.value)} /></label>
+                <label>{t(lang, "assetPriceTakaLabel")}<input type="number" min={0} step="any" value={priceTaka} onChange={(e) => setPriceTaka(e.target.value)} /></label>
+                <label>{t(lang, "dateLabel")}<DateInput value={purchaseDate} onChange={setPurchaseDate} /></label>
               </div>
               <div className="wiz-grid">
-                <label>Location<input value={locLabel} onChange={(e) => setLocLabel(e.target.value)} /></label>
-                <label>Custodian
+                <label>{t(lang, "assetLocationCol")}<input value={locLabel} onChange={(e) => setLocLabel(e.target.value)} /></label>
+                <label>{t(lang, "invCustodianLabel")}
                   <select value={custodianId} onChange={(e) => setCustodianId(e.target.value)}>
                     <option value="">—</option>
-                    {emps.map((em) => <option key={em.id} value={em.id}>{em.fullName}</option>)}
+                    {emps.map((em) => <option key={em.id} value={em.id}>{em.fullName ?? em.name ?? em.id}</option>)}
                   </select>
                 </label>
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setAddOpen(false)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {editAsset && (
+        <div className="modal-backdrop">
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "assetEditTitle")}: {editAsset.assetTag}</h3>
+              <button type="button" className="sc-btn" onClick={() => setEditAsset(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <form className="form" onSubmit={saveEditAsset}>
+              <div className="wiz-grid">
+                <label>{t(lang, "assetTagCol")} *<input required value={tag} onChange={(e) => setTag(e.target.value)} /></label>
+                <label>{t(lang, "nameCol")} *<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
+              </div>
+              <div className="wiz-grid">
+                <label>{t(lang, "assetCategoryCol")}
+                  <select value={catName} onChange={(e) => setCatName(e.target.value)}>
+                    {cats.map((c) => <option key={c.id} value={c.name}>{c.name}</option>)}
+                  </select>
+                </label>
+                <label>{t(lang, "assetConditionCol")}
+                  <select value={editCond} onChange={(e) => setEditCond(e.target.value as typeof editCond)}>
+                    <option value="new">{formatStatusLabel("new", lang)}</option>
+                    <option value="good">{formatStatusLabel("good", lang)}</option>
+                    <option value="damaged">{formatStatusLabel("damaged", lang)}</option>
+                    <option value="under_repair">{formatStatusLabel("under_repair", lang)}</option>
+                  </select>
+                </label>
+              </div>
+              <div className="wiz-grid">
+                <label>{t(lang, "assetPriceTakaLabel")}<input type="number" min={0} step="any" value={priceTaka} onChange={(e) => setPriceTaka(e.target.value)} /></label>
+                <label>{t(lang, "dateLabel")}<DateInput value={purchaseDate} onChange={setPurchaseDate} /></label>
+              </div>
+              <div className="wiz-grid">
+                <label>{t(lang, "assetLocationCol")}<input value={locLabel} onChange={(e) => setLocLabel(e.target.value)} /></label>
+                <label>{t(lang, "invCustodianLabel")}
+                  <select value={custodianId} onChange={(e) => setCustodianId(e.target.value)}>
+                    <option value="">—</option>
+                    {emps.map((em) => <option key={em.id} value={em.id}>{em.fullName ?? em.name ?? em.id}</option>)}
+                  </select>
+                </label>
+              </div>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setEditAsset(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
               </div>
             </form>
@@ -212,15 +365,20 @@ export default function AssetsPage() {
             </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
-              await api(`/v1/merchant/assets/${maintAsset.id}/maintenance`, {
-                method: "POST",
-                json: { serviceDate: maintDate, workDone, costTaka: Number(maintCost || 0) },
-              });
-              setMaintAsset(null); setWorkDone(""); setMaintCost("0"); load();
+              setErr(null);
+              try {
+                await api(`/v1/merchant/assets/${maintAsset.id}/maintenance`, {
+                  method: "POST",
+                  json: { serviceDate: maintDate, workDone, costTaka: Number(maintCost || 0) },
+                });
+                setMaintAsset(null); setWorkDone(""); setMaintCost("0"); load();
+              } catch (ex) {
+                setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+              }
             }}>
               <label>{t(lang, "dateLabel")}<DateInput required value={maintDate} onChange={setMaintDate} /></label>
-              <label>Work Done *<input required value={workDone} onChange={(e) => setWorkDone(e.target.value)} /></label>
-              <label>Cost (৳ → Accounts Expense)<input type="number" min={0} value={maintCost} onChange={(e) => setMaintCost(e.target.value)} /></label>
+              <label>{t(lang, "assetWorkDoneLabel")} *<input required value={workDone} onChange={(e) => setWorkDone(e.target.value)} /></label>
+              <label>{t(lang, "assetMaintCostLabel")}<input type="number" min={0} value={maintCost} onChange={(e) => setMaintCost(e.target.value)} /></label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setMaintAsset(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
@@ -239,19 +397,89 @@ export default function AssetsPage() {
             </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
-              await api(`/v1/merchant/assets/${dispAsset.id}/dispose`, {
-                method: "POST",
-                json: { reason: dispReason, saleTaka: Number(dispSale || 0) },
-              });
-              setDispAsset(null); setDispReason(""); setDispSale("0"); load();
+              setErr(null);
+              try {
+                await api(`/v1/merchant/assets/${dispAsset.id}/dispose`, {
+                  method: "POST",
+                  json: { reason: dispReason, saleTaka: Number(dispSale || 0) },
+                });
+                setDispAsset(null); setDispReason(""); setDispSale("0"); load();
+              } catch (ex) {
+                setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+              }
             }}>
-              <label>Reason *<input required value={dispReason} onChange={(e) => setDispReason(e.target.value)} /></label>
-              <label>Sale Price (৳)<input type="number" min={0} value={dispSale} onChange={(e) => setDispSale(e.target.value)} /></label>
+              <label>{t(lang, "assetDisposeReasonLabel")} *<input required value={dispReason} onChange={(e) => setDispReason(e.target.value)} /></label>
+              <label>{t(lang, "assetSalePriceLabel")}<input type="number" min={0} value={dispSale} onChange={(e) => setDispSale(e.target.value)} /></label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setDispAsset(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn danger">{t(lang, "assetDisposalBtn")}</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {moveAsset && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(620px, 95vw)", maxHeight: "88vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "assetMoveBtn")}: {moveAsset.assetTag} — {moveAsset.name}</h3>
+              <button type="button" className="sc-btn" onClick={() => setMoveAsset(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              setErr(null);
+              try {
+                await api(`/v1/merchant/assets/${moveAsset.id}/move`, {
+                  method: "POST",
+                  json: { toLocation: moveToLoc, toCustodianId: moveToCustId || null, note: moveNote || undefined },
+                });
+                setMoveNote("");
+                const hist = await api<{ items: AssetMovement[] }>(`/v1/merchant/assets/${moveAsset.id}/movements`);
+                setMovements(hist.items ?? []);
+                load();
+              } catch (ex) {
+                setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+              }
+            }}>
+              <label>{t(lang, "assetToLocationLabel")}<input required value={moveToLoc} onChange={(e) => setMoveToLoc(e.target.value)} /></label>
+              <label>{t(lang, "assetToCustodianLabel")}
+                <select value={moveToCustId} onChange={(e) => setMoveToCustId(e.target.value)}>
+                  <option value="">—</option>
+                  {emps.map((em) => <option key={em.id} value={em.id}>{em.fullName ?? em.name ?? em.id}</option>)}
+                </select>
+              </label>
+              <label>{t(lang, "noteLabel")}<input value={moveNote} onChange={(e) => setMoveNote(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setMoveAsset(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "assetMoveBtn")}</button>
+              </div>
+            </form>
+
+            <h4 style={{ marginTop: 16, marginBottom: 8 }}>{t(lang, "assetMoveHistoryTitle")} ({formatNum(movements.length, lang)})</h4>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>{t(lang, "dateCol")}</th>
+                    <th>{t(lang, "assetFromToCol")}</th>
+                    <th>{t(lang, "invCustodianLabel")}</th>
+                    <th>{t(lang, "noteLabel")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {movements.map((m) => (
+                    <tr key={m.id}>
+                      <td style={{ fontSize: 12 }}>{formatDateTime(m.movedAt, lang)}</td>
+                      <td>{(m.fromLocation ?? "—") + " → " + (m.toLocation ?? "—")}</td>
+                      <td>{(m.fromCustodianName ?? "—") + " → " + (m.toCustodianName ?? "—")}</td>
+                      <td>{m.note ?? "—"}</td>
+                    </tr>
+                  ))}
+                  {movements.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}

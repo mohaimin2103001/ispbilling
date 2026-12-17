@@ -25,6 +25,12 @@ export default function HostedExpirePage() {
   const [trxId, setTrxId] = useState("");
   const [paying, setPaying] = useState(false);
   const [payReceipt, setPayReceipt] = useState<{ paymentId: string; amountPaidPaisa: number; newExpiresOn: string | null } | null>(null);
+  const [portalTickets, setPortalTickets] = useState<{ id: string; ticketNo: string; subject: string; status: string; topic: string; team: string | null; messages: { id: string; body: string; createdAt: string }[] }[]>([]);
+  const [portalTopics, setPortalTopics] = useState<{ id: string; name: string; team: string; slaHours: number }[]>([]);
+  const [portalTopicId, setPortalTopicId] = useState("");
+  const [portalSubject, setPortalSubject] = useState("");
+  const [portalBody, setPortalBody] = useState("");
+  const [portalReplyText, setPortalReplyText] = useState<Record<string, string>>({});
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -40,6 +46,20 @@ export default function HostedExpirePage() {
     if (typeof window !== "undefined") window.localStorage.setItem("isp_lang", next);
   };
 
+  async function loadPortalTickets(username: string) {
+    if (!username) return;
+    try {
+      const r = await api<{ allowTickets: boolean; topics: typeof portalTopics; items: typeof portalTickets }>(
+        `/v1/public/portal-tickets?pppoe=${encodeURIComponent(username)}`,
+      );
+      setPortalTopics(r.topics ?? []);
+      setPortalTickets(r.items ?? []);
+      if (r.topics?.[0] && !portalTopicId) setPortalTopicId(r.topics[0].id);
+    } catch {
+      setPortalTickets([]);
+    }
+  }
+
   async function lookup(e: FormEvent) {
     e.preventDefault();
     setErr(null);
@@ -49,8 +69,37 @@ export default function HostedExpirePage() {
       const slug = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("slug") ?? "" : "";
       const r = await api<LookupSnapshot>(`/v1/public/expire-lookup?pppoe=${encodeURIComponent(pppoe.trim())}&slug=${encodeURIComponent(slug)}`);
       setData(r);
+      void loadPortalTickets(pppoe.trim());
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "notFoundError"));
+    }
+  }
+
+  async function submitPortalTicket(e: FormEvent) {
+    e.preventDefault();
+    if (!pppoe.trim() || !portalTopicId || portalSubject.trim().length < 3) return;
+    try {
+      await api("/v1/public/portal-tickets", {
+        method: "POST",
+        json: { pppoe: pppoe.trim(), topicId: portalTopicId, subject: portalSubject.trim(), body: portalBody.trim() || undefined },
+      });
+      setPortalSubject("");
+      setPortalBody("");
+      await loadPortalTickets(pppoe.trim());
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
+  async function submitPortalReply(ticketId: string) {
+    const body = (portalReplyText[ticketId] ?? "").trim();
+    if (!pppoe.trim() || !body) return;
+    try {
+      await api(`/v1/public/portal-tickets/${ticketId}/reply`, { method: "POST", json: { pppoe: pppoe.trim(), body } });
+      setPortalReplyText((prev) => ({ ...prev, [ticketId]: "" }));
+      await loadPortalTickets(pppoe.trim());
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
     }
   }
 
@@ -162,6 +211,39 @@ export default function HostedExpirePage() {
                 )}
               </div>
             </div>
+
+            {portalTopics.length > 0 && (
+              <div style={{ marginTop: 10, padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface2)", display: "grid", gap: 8 }}>
+                <strong style={{ fontSize: 13.5 }}>{t(lang, "portalTicketsTabTitle")}</strong>
+                <form className="form" style={{ maxWidth: "100%" }} onSubmit={submitPortalTicket}>
+                  <select value={portalTopicId} onChange={(e) => setPortalTopicId(e.target.value)}>
+                    {portalTopics.map((tp) => <option key={tp.id} value={tp.id}>{tp.name} ({tp.team})</option>)}
+                  </select>
+                  <input required minLength={3} placeholder={t(lang, "subjectLabel")} value={portalSubject} onChange={(e) => setPortalSubject(e.target.value)} />
+                  <textarea rows={2} placeholder={t(lang, "descriptionLabel")} value={portalBody} onChange={(e) => setPortalBody(e.target.value)} />
+                  <button type="submit" className="sc-btn primary">{t(lang, "portalOpenTicketBtn")}</button>
+                </form>
+                {portalTickets.map((pt) => (
+                  <div key={pt.id} style={{ padding: 8, borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface)" }}>
+                    <div style={{ fontSize: 12.5 }}>
+                      <strong>{pt.ticketNo}</strong> · {pt.subject} · <span className="pill gray">{formatStatusLabel(pt.status, lang)}</span> {pt.team ? `(${pt.team})` : ""}
+                    </div>
+                    {(pt.messages ?? []).map((m) => (
+                      <div key={m.id} style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>↳ {m.body}</div>
+                    ))}
+                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                      <input
+                        value={portalReplyText[pt.id] ?? ""}
+                        onChange={(e) => setPortalReplyText((prev) => ({ ...prev, [pt.id]: e.target.value }))}
+                        placeholder={t(lang, "replyTabLabel")}
+                        style={{ flex: 1 }}
+                      />
+                      <button type="button" className="sc-btn" onClick={() => void submitPortalReply(pt.id)}>{t(lang, "sendMessageBtn")}</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>

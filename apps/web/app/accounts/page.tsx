@@ -214,15 +214,15 @@ export default function AccountsPage() {
       <div className="stats">
         <div className="stat"><div className="label">{t(lang, "incomeLabel")} ({formatNum(month, lang)})</div><div className="num">{formatMoney(summary.data?.incomePaisa ?? 0, lang)}</div></div>
         <div className="stat"><div className="label">{t(lang, "expenseLabel")} ({formatNum(month, lang)})</div><div className="num">{formatMoney(summary.data?.expensePaisa ?? 0, lang)}</div></div>
-        <div className="stat"><div className="label">{t(lang, "netLabel")}</div><div className="num">{formatMoney(summary.data?.netPaisa ?? 0, lang)}</div></div>
-        <div className="stat"><div className="label">{t(lang, "cashMethod")}</div><div className="num" style={{ color: "var(--green-600)" }}>{formatMoney(summary.data?.cashBalancePaisa ?? 0, lang)}</div></div>
-        <div className="stat"><div className="label">{t(lang, "bankAccountsTab")}</div><div className="num" style={{ color: "var(--green-600)" }}>{formatMoney(totalBankBalance, lang)}</div></div>
+        <div className="stat"><div className="label">{t(lang, "netLabel")}</div><div className="num" style={{ color: (summary.data?.netPaisa ?? 0) < 0 ? "var(--red)" : "var(--green-600)" }}>{formatMoney(summary.data?.netPaisa ?? 0, lang)}</div></div>
+        <div className="stat"><div className="label">{t(lang, "cashMethod")}</div><div className="num" style={{ color: (summary.data?.cashBalancePaisa ?? 0) < 0 ? "var(--red)" : "var(--green-600)" }}>{formatMoney(summary.data?.cashBalancePaisa ?? 0, lang)}</div></div>
+        <div className="stat"><div className="label">{t(lang, "bankAccountsTab")}</div><div className="num" style={{ color: totalBankBalance < 0 ? "var(--red)" : "var(--green-600)" }}>{formatMoney(totalBankBalance, lang)}</div></div>
       </div>
 
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
-      {/* TAB 1: Bank Accounts (SL, Account Name, Account No, Bank Name, Branch Name, Opening Balance, Balance, Action) */}
+      {/* TAB 1: Bank Accounts (Balance columns removed per 2.10) */}
       {tab === "banks" && (
         <div className="card">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
@@ -238,8 +238,6 @@ export default function AccountsPage() {
                   <th>{t(lang, "accountNoCol")}</th>
                   <th>{t(lang, "bankNameCol")}</th>
                   <th>{t(lang, "branchNameCol")}</th>
-                  <th>{t(lang, "openingBalanceCol")}</th>
-                  <th>{t(lang, "balanceCol")}</th>
                   <th>{t(lang, "statusCol")}</th>
                   <th>{t(lang, "actionsCol")}</th>
                 </tr>
@@ -252,8 +250,6 @@ export default function AccountsPage() {
                     <td><code>{formatNum(b.accountNo, lang)}</code></td>
                     <td>{b.bankName}</td>
                     <td>{b.branchName || "—"}</td>
-                    <td>{formatMoney(b.openingBalancePaisa, lang)}</td>
-                    <td style={{ fontWeight: 800, color: "var(--green-600)" }}>{formatMoney(b.balancePaisa, lang)}</td>
                     <td><span className={`pill ${b.status === "active" ? "green" : "gray"}`}>{formatStatusLabel(b.status, lang)}</span></td>
                     <td>
                       <button
@@ -272,7 +268,7 @@ export default function AccountsPage() {
                     </td>
                   </tr>
                 ))}
-                {banks.length === 0 && <tr><td colSpan={9} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                {banks.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
           </div>
@@ -570,7 +566,7 @@ export default function AccountsPage() {
                   <option value="inactive">{formatStatusLabel("inactive", lang)}</option>
                 </select>
               </label>
-              <label>{t(lang, "openingBalanceCol")} (৳)<input type="number" min={0} step="1" value={openingTaka} onChange={(e) => setOpeningTaka(e.target.value)} /></label>
+              <label>{lang === "bn" ? "শুরুর জমা" : "Opening Amount"} (৳)<input type="number" min={0} step="1" value={openingTaka} onChange={(e) => setOpeningTaka(e.target.value)} /></label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setShowAddBank(false)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>

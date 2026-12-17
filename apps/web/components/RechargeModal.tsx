@@ -41,44 +41,43 @@ export function RechargeModal({
   const [discountPaisa, setDiscountPaisa] = useState(0);
   const [couponMsg, setCouponMsg] = useState<string | null>(null);
   const [vatCfg, setVatCfg] = useState<{ vatEnabled: boolean; vatPercent: number }>({ vatEnabled: false, vatPercent: 0 });
+  const [effectiveCapPaisa, setEffectiveCapPaisa] = useState(partialDueCapPaisa);
   const [paidTouched, setPaidTouched] = useState(false);
 
   const billTaka = Math.max(0, Math.round(client.monthlyBillPaisa / 100));
-  const afterDiscountPaisa = Math.max(0, client.monthlyBillPaisa - discountPaisa);
-  const vatPaisa = vatCfg.vatEnabled && vatCfg.vatPercent > 0 ? Math.round((afterDiscountPaisa * vatCfg.vatPercent) / 100) : 0;
-  const payablePaisa = afterDiscountPaisa + vatPaisa;
-  const payableTaka = Math.round(payablePaisa / 100);
+  const isSecondSameMonth = Boolean(client.rechargedMonths?.includes(billingMonth));
+  const afterDiscountPaisa = isSecondSameMonth ? 0 : Math.max(0, client.monthlyBillPaisa - discountPaisa);
+  const vatPaisa = !isSecondSameMonth && vatCfg.vatEnabled && vatCfg.vatPercent > 0
+    ? Math.round((afterDiscountPaisa * vatCfg.vatPercent) / 100)
+    : 0;
+  const currentMonthPayablePaisa = afterDiscountPaisa + vatPaisa;
 
-  const [paidTaka, setPaidTaka] = useState(String(Math.round(client.monthlyBillPaisa / 100)));
-  const [advanceTaka, setAdvanceTaka] = useState("0");
-  const [includeDue, setIncludeDue] = useState(false);
-  const [payDueTaka, setPayDueTaka] = useState(String(Math.round(client.duePaisa / 100)));
+  const defaultTotalHandedPaisa = currentMonthPayablePaisa + Math.max(0, client.duePaisa);
+  const [paidTaka, setPaidTaka] = useState(String(Math.round(defaultTotalHandedPaisa / 100)));
   const [trxId, setTrxId] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    api<{ vatEnabled?: boolean; vatPercent?: number }>("/v1/merchant/settings/invoice")
+    api<{ vatEnabled?: boolean; vatPercent?: number; partialDueCapPaisa?: number }>("/v1/merchant/settings/invoice")
       .then((r) => {
         const nextCfg = { vatEnabled: Boolean(r.vatEnabled), vatPercent: Number(r.vatPercent ?? 0) };
         setVatCfg(nextCfg);
-        if (!paidTouched && nextCfg.vatEnabled && nextCfg.vatPercent > 0) {
-          const rem = Math.max(0, client.monthlyBillPaisa - discountPaisa);
-          const v = Math.round((rem * nextCfg.vatPercent) / 100);
-          setPaidTaka(String(Math.round((rem + v) / 100)));
+        if (r.partialDueCapPaisa !== undefined) setEffectiveCapPaisa(Number(r.partialDueCapPaisa));
+        if (!paidTouched) {
+          const rem = isSecondSameMonth ? 0 : Math.max(0, client.monthlyBillPaisa - discountPaisa);
+          const v = !isSecondSameMonth && nextCfg.vatEnabled && nextCfg.vatPercent > 0
+            ? Math.round((rem * nextCfg.vatPercent) / 100)
+            : 0;
+          setPaidTaka(String(Math.round((rem + v + Math.max(0, client.duePaisa)) / 100)));
         }
       })
       .catch(() => {});
-  }, [client.monthlyBillPaisa, discountPaisa, paidTouched]);
-
-  const isSecondSameMonth = Boolean(client.rechargedMonths?.includes(billingMonth));
-
-  // Part 10.1: Coupon allowed on ALL payment methods inside software
-  const couponEnabled = true;
+  }, [client.monthlyBillPaisa, client.duePaisa, discountPaisa, isSecondSameMonth, paidTouched]);
 
   const applyCoupon = async () => {
     const code = couponCode.trim();
-    if (!couponEnabled || !code) return;
+    if (!code) return;
     setCouponMsg(null);
     setErr(null);
     try {
@@ -88,10 +87,20 @@ export function RechargeModal({
       });
       setDiscountMode("coupon");
       setDiscountPaisa(r.discountPaisa);
-      const nextVat = vatCfg.vatEnabled && vatCfg.vatPercent > 0 ? Math.round((Math.max(0, client.monthlyBillPaisa - r.discountPaisa) * vatCfg.vatPercent) / 100) : 0;
-      setPaidTaka(String(Math.round((Math.max(0, client.monthlyBillPaisa - r.discountPaisa) + nextVat) / 100)));
+      const rem = Math.max(0, client.monthlyBillPaisa - r.discountPaisa);
+      const nextVat = vatCfg.vatEnabled && vatCfg.vatPercent > 0 ? Math.round((rem * vatCfg.vatPercent) / 100) : 0;
+      setPaidTaka(String(Math.round((rem + nextVat + Math.max(0, client.duePaisa)) / 100)));
+      setPaidTouched(false);
       setCouponMsg(`${r.code}: -${formatMoney(r.discountPaisa, lang)}`);
-    } catch {
+    } catch (ex) {
+      const msg1 = ex instanceof Error ? ex.message : "";
+      if (msg1.toLowerCase().includes("exceed") || msg1.toLowerCase().includes("minimum")) {
+        setDiscountMode("none");
+        setDiscountPaisa(0);
+        setCouponMsg(msg1);
+        setErr(msg1);
+        return;
+      }
       try {
         const vr = await api<{ ok: boolean; discountPaisa: number }>("/v1/merchant/vouchers/validate", {
           method: "POST",
@@ -101,34 +110,62 @@ export function RechargeModal({
         setDiscountPaisa(vr.discountPaisa);
         const rem = Math.max(0, client.monthlyBillPaisa - vr.discountPaisa);
         const nextVat = vatCfg.vatEnabled && vatCfg.vatPercent > 0 ? Math.round((rem * vatCfg.vatPercent) / 100) : 0;
-        setPaidTaka(String(Math.round((rem + nextVat) / 100)));
+        setPaidTaka(String(Math.round((rem + nextVat + Math.max(0, client.duePaisa)) / 100)));
+        setPaidTouched(false);
         setCouponMsg(`Voucher ${code.toUpperCase()}: -${formatMoney(vr.discountPaisa, lang)}`);
       } catch (ve) {
         setDiscountMode("none");
         setDiscountPaisa(0);
-        setCouponMsg(ve instanceof Error ? ve.message : "Invalid coupon / voucher");
+        const vErr = ve instanceof Error ? ve.message : "Invalid coupon / voucher";
+        setCouponMsg(vErr);
+        setErr(vErr);
       }
     }
   };
 
-  const paidPaisa = Math.max(0, Math.round((Number(paidTaka) || 0) * 100));
-  const partialShortfall = isSecondSameMonth ? 0 : Math.max(0, payablePaisa - paidPaisa);
-  const capExceeded = !isSecondSameMonth && partialShortfall > partialDueCapPaisa;
+  // Unified ONE Paid Amount waterfall (2.5):
+  // 1) Covers Current Month Bill first (or Advance if 2nd recharge in same month)
+  // 2) Covers Prior Due next from remaining handed-over money
+  // 3) Anything above Current Month Bill + Prior Due goes to Advance
+  const totalHandedNum = Number(paidTaka);
+  const negativePaid = !Number.isFinite(totalHandedNum) || totalHandedNum < 0;
+  const totalHandedPaisa = negativePaid ? 0 : Math.round(totalHandedNum * 100);
 
-  const overpaymentPaisa = isSecondSameMonth ? paidPaisa : Math.max(0, paidPaisa - payablePaisa);
-  const advInputPaisa = Math.max(0, Math.round((Number(advanceTaka) || 0) * 100));
-  const advPoolPaisa = (client.advancePaisa ?? 0) + overpaymentPaisa + advInputPaisa;
+  let paidForCurrentBillPaisa = 0;
+  let payDuePaisa = 0;
+  let advanceAddedPaisa = 0;
+
+  if (isSecondSameMonth) {
+    payDuePaisa = Math.min(Math.max(0, client.duePaisa), totalHandedPaisa);
+    advanceAddedPaisa = Math.max(0, totalHandedPaisa - payDuePaisa);
+  } else {
+    paidForCurrentBillPaisa = Math.min(currentMonthPayablePaisa, totalHandedPaisa);
+    const leftAfterCurrent = Math.max(0, totalHandedPaisa - currentMonthPayablePaisa);
+    payDuePaisa = Math.min(Math.max(0, client.duePaisa), leftAfterCurrent);
+    advanceAddedPaisa = Math.max(0, leftAfterCurrent - payDuePaisa);
+  }
+
+  const partialShortfallPaisa = isSecondSameMonth ? 0 : Math.max(0, currentMonthPayablePaisa - paidForCurrentBillPaisa);
+  const capExceeded = !isSecondSameMonth && partialShortfallPaisa > effectiveCapPaisa;
+  const newDuePreviewPaisa = Math.max(0, client.duePaisa - payDuePaisa) + partialShortfallPaisa;
+
+  const advPoolPaisa = (client.advancePaisa ?? 0) + advanceAddedPaisa;
   const advCoverage = calculateAdvanceCoverage(advPoolPaisa, client.monthlyBillPaisa);
   const advMonths = isSecondSameMonth ? 0 : advCoverage.months;
   const advRemainder = isSecondSameMonth ? advPoolPaisa : advCoverage.remainingPaisa;
 
-  const payDuePaisa = includeDue ? Math.min(client.duePaisa, Math.max(0, Math.round((Number(payDueTaka) || 0) * 100))) : 0;
-  const newDuePreviewPaisa = Math.max(0, client.duePaisa - payDuePaisa) + partialShortfall;
-
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (negativePaid) {
+      setErr(`${t(lang, "paidAmountLabel")}: amount cannot be negative`);
+      return;
+    }
+    if (totalHandedPaisa <= 0 && currentMonthPayablePaisa > 0 && effectiveCapPaisa < currentMonthPayablePaisa) {
+      setErr(`${t(lang, "paidAmountLabel")}: shortfall ${formatMoney(partialShortfallPaisa, lang)} exceeds partial due cap ${formatMoney(effectiveCapPaisa, lang)}`);
+      return;
+    }
     if (capExceeded) {
-      setErr(`${t(lang, "newDuePreview")} > ${formatMoney(partialDueCapPaisa, lang)}`);
+      setErr(`${t(lang, "paidAmountLabel")}: ${t(lang, "newDuePreview")} ${formatMoney(partialShortfallPaisa, lang)} > ${formatMoney(effectiveCapPaisa, lang)}`);
       return;
     }
     setSaving(true);
@@ -140,9 +177,9 @@ export function RechargeModal({
           clientId: client.id,
           billingMonth,
           method,
-          paidAmountTaka: Number(paidTaka) || 0,
-          advanceExtraTaka: Number(advanceTaka) || 0,
-          payDueTaka: includeDue ? Number(payDueTaka) || 0 : 0,
+          paidAmountTaka: Math.round(paidForCurrentBillPaisa) / 100,
+          advanceExtraTaka: Math.round(advanceAddedPaisa) / 100,
+          payDueTaka: Math.round(payDuePaisa) / 100,
           couponCode: discountMode === "coupon" && discountPaisa > 0 ? couponCode.trim() : null,
           voucherCode: discountMode === "voucher" && discountPaisa > 0 ? couponCode.trim() : null,
           voucherDoor: "office",
@@ -226,50 +263,46 @@ export function RechargeModal({
               </button>
             </div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
-              {couponMsg ?? `${t(lang, "subtotalAfterDiscLabel")}: ${formatMoney(afterDiscountPaisa, lang)}${vatPaisa > 0 ? ` · ${t(lang, "vatPercentRateLabel")} (${formatNum(vatCfg.vatPercent, lang)}%): ${formatMoney(vatPaisa, lang)}` : ""} · ${t(lang, "payableTotalLabel")}: ${formatMoney(payablePaisa, lang)}`}
+              {couponMsg ?? `${t(lang, "subtotalAfterDiscLabel")}: ${formatMoney(afterDiscountPaisa, lang)}${vatPaisa > 0 ? ` · ${t(lang, "vatPercentRateLabel")} (${formatNum(vatCfg.vatPercent, lang)}%): ${formatMoney(vatPaisa, lang)}` : ""} · ${t(lang, "payableTotalLabel")}: ${formatMoney(currentMonthPayablePaisa, lang)}`}
             </div>
           </div>
 
-          <div className="wiz-grid">
-            <label>{t(lang, "paidAmountLabel")}
-              <input type="number" min={0} step="1" value={paidTaka} onChange={(e) => { setPaidTouched(true); setPaidTaka(e.target.value); }} required />
-              {partialShortfall > 0 && (
-                <span style={{ fontSize: 11.5, color: capExceeded ? "var(--red)" : "var(--amber)" }}>
-                  +{formatMoney(partialShortfall, lang)} (≤ {formatMoney(partialDueCapPaisa, lang)})
-                </span>
-              )}
-              {overpaymentPaisa > 0 && !isSecondSameMonth && (
-                <span style={{ fontSize: 11.5, color: "var(--green-600)" }}>
-                  {t(lang, "overpaymentAdvPreview")} +{formatNum(advMonths, lang)}{t(lang, "monthsUnitWord")} · {formatMoney(advRemainder, lang)}
-                </span>
-              )}
-            </label>
-            <label>{t(lang, "advanceAmountLabel")}
-              <input type="number" min={0} step="1" value={advanceTaka} onChange={(e) => setAdvanceTaka(e.target.value)} />
-              <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                +{formatNum(advMonths, lang)}{t(lang, "monthsUnitWord")} ({formatNum(advCoverage.days, lang)}{t(lang, "daysUnitWord")}) · {formatMoney(advRemainder, lang)}
-              </span>
-            </label>
-          </div>
+          {/* Single Unified Paid Amount Field + Transparent Breakdown (2.5) */}
+          <label>{t(lang, "paidAmountLabel")} (Total Handed Over)
+            <input
+              type="number"
+              step="1"
+              value={paidTaka}
+              onChange={(e) => { setPaidTouched(true); setPaidTaka(e.target.value); setErr(null); }}
+              required
+            />
+          </label>
 
-          {client.duePaisa > 0 && (
-            <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 10 }}>
-              <label style={{ display: "flex", flexDirection: "row", alignItems: "center", gap: 8, cursor: "pointer" }}>
-                <input type="checkbox" style={{ width: "auto", minHeight: 16 }} checked={includeDue} onChange={(e) => setIncludeDue(e.target.checked)} />
-                <span>{t(lang, "payPriorDueLabel")} ({formatMoney(client.duePaisa, lang)})</span>
-              </label>
-              {includeDue && (
-                <input
-                  style={{ marginTop: 8, width: "100%" }}
-                  type="number"
-                  min={0}
-                  max={Math.round(client.duePaisa / 100)}
-                  value={payDueTaka}
-                  onChange={(e) => setPayDueTaka(e.target.value)}
-                />
-              )}
+          <div className="card" style={{ padding: 10, background: "var(--surface2)", fontSize: 12.5, display: "grid", gap: 4 }}>
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span>{t(lang, "monthlyBillLabel")}{vatPaisa > 0 ? ` (+ ${formatNum(vatCfg.vatPercent, lang)}% VAT)` : ""}:</span>
+              <strong>{formatMoney(paidForCurrentBillPaisa, lang)}</strong>
             </div>
-          )}
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span>{t(lang, "payPriorDueLabel")} ({formatMoney(client.duePaisa, lang)}):</span>
+              <strong>{formatMoney(payDuePaisa, lang)}</strong>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span>{t(lang, "advanceAmountLabel")}:</span>
+              <strong>
+                {formatMoney(advanceAddedPaisa, lang)}
+                {advanceAddedPaisa > 0 && ` (+${formatNum(advMonths, lang)}${t(lang, "monthsUnitWord")} · ${formatMoney(advRemainder, lang)})`}
+              </strong>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", borderTop: "1px solid var(--line)", paddingTop: 4, fontWeight: 700 }}>
+              <span>{t(lang, "totalLabel")}:</span>
+              <span>{formatMoney(totalHandedPaisa, lang)}</span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", color: capExceeded ? "var(--red)" : "var(--muted)", fontSize: 12 }}>
+              <span>{t(lang, "newDuePreview")}:</span>
+              <span>{formatMoney(newDuePreviewPaisa, lang)}{partialShortfallPaisa > 0 ? ` (Cap ≤ ${formatMoney(effectiveCapPaisa, lang)})` : ""}</span>
+            </div>
+          </div>
 
           {method !== "cash" && (
             <label>{t(lang, "trxIdLabel")}
@@ -279,13 +312,13 @@ export function RechargeModal({
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13, color: "var(--muted)", borderTop: "1px solid var(--line)", paddingTop: 10 }}>
             <span>{t(lang, "collectedByAutoLabel")}: <strong style={{ color: "var(--ink)" }}>{receivedByName}</strong></span>
-            <span>{formatMoney(payablePaisa, lang)}</span>
+            <strong>{formatMoney(totalHandedPaisa, lang)}</strong>
           </div>
 
           <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
             <button type="button" className="sc-btn" onClick={onClose}>{t(lang, "cancel")}</button>
-            <button type="submit" className="sc-btn primary" disabled={saving || capExceeded}>
-              {saving ? t(lang, "saving") : `${t(lang, "rechargeBtn")} (${formatMoney(paidPaisa + advInputPaisa + payDuePaisa, lang)})`}
+            <button type="submit" className="sc-btn primary" disabled={saving}>
+              {saving ? t(lang, "saving") : `${t(lang, "rechargeBtn")} (${formatMoney(totalHandedPaisa, lang)})`}
             </button>
           </div>
         </form>

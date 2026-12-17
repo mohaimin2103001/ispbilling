@@ -91,6 +91,12 @@ export async function seedDemoMerchant(
 
     const clientIds: Record<string, string> = {};
     for (const s of specs) {
+      const expiresSql =
+        s.type === "vip" || s.type === "free"
+          ? tx`null::date`
+          : s.status === "expired" || s.status === "blocked"
+            ? tx`(now() AT TIME ZONE 'Asia/Dhaka')::date - 5`
+            : tx`(now() AT TIME ZONE 'Asia/Dhaka')::date + 15`;
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
           tenant_id, branch_id, pop_id, zone_id, area_id, splitter_box_id, router_id,
@@ -100,7 +106,7 @@ export async function seedDemoMerchant(
         VALUES (
           ${boot.tenantId}, ${branch!.id}, ${pop!.id}, ${zone!.id}, ${area!.id}, ${box!.id}, ${router!.id},
           ${s.code}, ${s.name}, ${s.phone}, ${s.pppoe}, ${pkg10!.id}, 5, ${s.status}, ${s.type},
-          ${s.due}, ${s.blocked}, ${s.inactive}, ${s.mac}, ${s.macAddr}, (now() AT TIME ZONE 'Asia/Dhaka')::date + 5
+          ${s.due}, ${s.blocked}, ${s.inactive}, ${s.mac}, ${s.macAddr}, ${expiresSql}
         )
         RETURNING id`;
       clientIds[s.key] = cl!.id;

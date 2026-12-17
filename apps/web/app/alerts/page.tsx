@@ -215,6 +215,9 @@ export default function AlertsPage() {
 
   const mikrotikRows = openAlerts.filter((a) => a.category === "mikrotik" && matchesTab(a));
   const oltRows = openAlerts.filter((a) => a.category === "olt" && matchesTab(a));
+  const openIncidentsCount = incidents.filter((i) => i.state === "open").length;
+  const openBwCount = abnormalBw.filter((a) => !a.acknowledged).length;
+  const totalActiveCount = summary.activeAlerts + openIncidentsCount + openBwCount;
 
   return (
     <Shell>
@@ -252,8 +255,8 @@ export default function AlertsPage() {
       <div className="stats" style={{ marginBottom: 16 }}>
         <div className="stat clickable" onClick={() => setTab("all")}>
           <div className="k">{t(lang, "alertActiveCard")}</div>
-          <div className="v" style={{ color: summary.activeAlerts > 0 ? "var(--red)" : "var(--green-600)" }}>
-            {formatNum(summary.activeAlerts, lang)}
+          <div className="v" style={{ color: totalActiveCount > 0 ? "var(--red)" : "var(--green-600)" }}>
+            {formatNum(totalActiveCount, lang)}
           </div>
         </div>
         <div className="stat clickable" onClick={() => setTab("mikrotik")}>
@@ -302,7 +305,7 @@ export default function AlertsPage() {
         })}
       </div>
 
-      {openAlerts.length === 0 && (
+      {openAlerts.length === 0 && openIncidentsCount === 0 && openBwCount === 0 && (
         <div className="banner" style={{ marginBottom: 16 }}>{t(lang, "allHealthyMsg")}</div>
       )}
 

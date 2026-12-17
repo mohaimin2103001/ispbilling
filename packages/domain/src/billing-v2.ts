@@ -68,16 +68,30 @@ export function computeFixedDateRenewal(
     return billDateInMonth(billDay, ny, nm);
   }
 
-  let anchor: DateStr;
-  if (currentExpiresOn) {
-    const fromCurrent = nextCycleAfter(currentExpiresOn);
-    anchor = fromCurrent >= paymentDate ? currentExpiresOn : paymentDate;
-  } else {
-    anchor = paymentDate;
-  }
+  const daysBetween = (a: DateStr, b: DateStr): number => {
+    const pa = parseDate(a);
+    const pb = parseDate(b);
+    return Math.round((Date.UTC(pb.y, pb.m - 1, pb.d) - Date.UTC(pa.y, pa.m - 1, pa.d)) / 86_400_000);
+  };
 
-  // Jump to first cycle date strictly after anchor
-  let result = nextCycleAfter(anchor);
+  let result: DateStr;
+  if (currentExpiresOn && currentExpiresOn < paymentDate) {
+    // Expired client recharging: guarantee at least a full cycle (>= 28 days) from paymentDate
+    result = nextCycleAfter(paymentDate);
+    if (daysBetween(paymentDate, result) < 28) {
+      result = nextCycleAfter(result);
+    }
+  } else {
+    let anchor: DateStr;
+    if (currentExpiresOn) {
+      const fromCurrent = nextCycleAfter(currentExpiresOn);
+      anchor = fromCurrent >= paymentDate ? currentExpiresOn : paymentDate;
+    } else {
+      anchor = paymentDate;
+    }
+    // Jump to first cycle date strictly after anchor
+    result = nextCycleAfter(anchor);
+  }
   // Advance remaining months
   for (let i = 1; i < monthsToExtend; i++) {
     const { y, m } = parseDate(result);

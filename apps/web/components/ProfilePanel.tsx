@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
 import { formatDateTime, formatNum } from "../lib/format";
 import { t } from "../lib/i18n";
+import { PasswordInput } from "./PasswordInput";
 import { useAppShell } from "./Shell";
 
 const BD_GEO: Record<string, Record<string, string[]>> = {
@@ -255,8 +256,8 @@ export function ProfilePanel() {
               <hr style={{ margin: "16px 0", borderColor: "var(--line)" }} />
               <h4>{t(lang, "changePasswordTitle")}</h4>
               <form className="form" onSubmit={changePassword}>
-                <input type="password" required placeholder={t(lang, "currentPasswordLabel")} value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
-                <input type="password" required minLength={10} placeholder={t(lang, "newPasswordLabel")} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+                <PasswordInput required placeholder={t(lang, "currentPasswordLabel")} value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
+                <PasswordInput required minLength={10} placeholder={t(lang, "newPasswordLabel")} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
                 <button type="submit" className="sc-btn">{t(lang, "updatePasswordBtn")}</button>
               </form>
             </div>

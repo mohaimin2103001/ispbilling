@@ -1,4 +1,4 @@
-import { collectPaymentV2, pushClientSecretLive, rechargeClientV2, tenantTx } from "@isp/db";
+import { addTicketMessage, collectPaymentV2, createTicket, pushClientSecretLive, rechargeClientV2, tenantTx } from "@isp/db";
 import { dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -193,6 +193,90 @@ export function createApp(deps: Deps) {
       const refreshed = await deps.sql`SELECT * FROM public_expire_lookup(${b.pppoe}, ${b.slug || null})`;
       const { tenantId: _t, clientId: _c, ...safeSnapshot } = (refreshed[0] ?? {}) as Record<string, unknown>;
       return c.json({ ok: true, ...out, snapshot: safeSnapshot }, 201);
+    },
+  );
+
+  /* ── Public Customer Portal Tickets (Item 4.6: auto-assign Team by Topic + public thread only) ── */
+  app.get("/v1/public/portal-tickets", async (c) => {
+    const pppoe = (c.req.query("pppoe") ?? "").trim();
+    if (!pppoe) throw new HTTPException(400, { message: "pppoe is required" });
+    const rows = await deps.sql<{
+      id: string | null;
+      tenantId: string;
+      clientId: string;
+      allowTickets: boolean;
+      ticketNo: string | null;
+      subject: string | null;
+      status: string | null;
+      topic: string | null;
+      team: string | null;
+      createdAt: string | null;
+    }[]>`SELECT * FROM portal_client_tickets(${pppoe})`;
+    if (!rows.length) throw new HTTPException(404, { message: "Subscriber not found" });
+    const meta = rows[0]!;
+    if (!meta.allowTickets) throw new HTTPException(403, { message: "Portal tickets disabled for this ISP" });
+    const topics = await tenantTx(deps.sql, { tenantId: meta.tenantId }, (tx) =>
+      tx`SELECT id, name, team, sla_hours AS "slaHours" FROM ticket_topics WHERE COALESCE(is_new_connection, false) = false ORDER BY name`);
+    const ticketsOut = await Promise.all(
+      rows
+        .filter((r) => r.id !== null)
+        .map(async (r) => {
+          const msgs = await tenantTx(deps.sql, { tenantId: meta.tenantId }, (tx) => tx`
+            SELECT id, body, created_at AS "createdAt"
+            FROM ticket_messages
+            WHERE ticket_id = ${r.id!} AND kind = 'reply'
+            ORDER BY created_at ASC`);
+          return { ...r, messages: msgs };
+        }),
+    );
+    return c.json({ allowTickets: meta.allowTickets, topics, items: ticketsOut });
+  });
+
+  app.post(
+    "/v1/public/portal-tickets",
+    zValidator("json", z.object({
+      pppoe: z.string().trim().min(1).max(64),
+      topicId: z.string().uuid(),
+      subject: z.string().trim().min(3).max(200),
+      body: z.string().trim().max(4000).optional(),
+    })),
+    async (c) => {
+      const b = c.req.valid("json");
+      const rows = await deps.sql<{ tenantId: string; clientId: string; allowTickets: boolean }[]>`
+        SELECT DISTINCT "tenantId", "clientId", "allowTickets" FROM portal_client_tickets(${b.pppoe}) LIMIT 1`;
+      const meta = rows[0];
+      if (!meta) throw new HTTPException(404, { message: "Subscriber not found" });
+      if (!meta.allowTickets) throw new HTTPException(403, { message: "Portal tickets disabled" });
+      const created = await tenantTx(deps.sql, { tenantId: meta.tenantId }, (tx) =>
+        createTicket(tx, meta.tenantId, null, {
+          clientId: meta.clientId,
+          topicId: b.topicId,
+          subject: b.subject,
+          ticketSource: "portal",
+          ...(b.body ? { body: b.body } : {}),
+        }),
+      );
+      return c.json(created, 201);
+    },
+  );
+
+  app.post(
+    "/v1/public/portal-tickets/:id/reply",
+    zValidator("json", z.object({
+      pppoe: z.string().trim().min(1).max(64),
+      body: z.string().trim().min(1).max(4000),
+    })),
+    async (c) => {
+      const ticketId = c.req.param("id");
+      const b = c.req.valid("json");
+      const rows = await deps.sql<{ tenantId: string; clientId: string }[]>`
+        SELECT DISTINCT "tenantId", "clientId" FROM portal_client_tickets(${b.pppoe}) WHERE id = ${ticketId} LIMIT 1`;
+      const meta = rows[0];
+      if (!meta) throw new HTTPException(404, { message: "Ticket not found for subscriber" });
+      await tenantTx(deps.sql, { tenantId: meta.tenantId }, (tx) =>
+        addTicketMessage(tx, meta.tenantId, null, ticketId, "reply", b.body),
+      );
+      return c.json({ ok: true }, 201);
     },
   );
 
