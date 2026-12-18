@@ -1,6 +1,6 @@
 "use client";
-import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { DateInput } from "../../components/DateInput";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { RechargeModal } from "../../components/RechargeModal";
@@ -86,17 +86,22 @@ const LABEL: Record<string, string> = {
   left: "Left",
 };
 
-export default function ClientsPage() {
+function ClientsPageInner() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { me, lang } = useAppShell();
-  const [q, setQ] = useState("");
-  const [status, setStatus] = useState("");
+  const [q, setQ] = useState(() => searchParams.get("q") ?? "");
+  const [status, setStatus] = useState(() => searchParams.get("status") ?? "");
+  const openedAddRef = useRef(false);
   useEffect(() => {
-    const s = new URLSearchParams(window.location.search).get("status");
-    if (s) setStatus(s);
-    const qParam = new URLSearchParams(window.location.search).get("q");
-    if (qParam) setQ(qParam);
-  }, []);
+    const s = searchParams.get("status");
+    if (s !== null) setStatus(s);
+    const qParam = searchParams.get("q");
+    if (qParam !== null) {
+      setQ(qParam);
+      setPage(1);
+    }
+  }, [searchParams]);
   const [rows, setRows] = useState<ClientRow[]>([]);
   const [popFilter, setPopFilter] = useState("");
   const [zoneFilter, setZoneFilter] = useState("");
@@ -381,8 +386,17 @@ export default function ClientsPage() {
     }
   };
 
+  const isValidBdPhoneInput = (raw: string) => {
+    const d = raw.replace(/[^\d]/g, "");
+    return /^01\d{9}$/.test(d) || /^8801\d{9}$/.test(d);
+  };
+
   const submitLessInfo = async (e: FormEvent) => {
     e.preventDefault();
+    if (!isValidBdPhoneInput(lessPhone)) {
+      setLessErr(t(lang, "invalidPhoneErr"));
+      return;
+    }
     setLessSaving(true);
     setLessErr(null);
     try {
@@ -407,7 +421,7 @@ export default function ClientsPage() {
     }
   };
 
-  const openWizard = () => {
+  const openWizard = useCallback(() => {
     setStep(1);
     setWizErr(null);
     setWizLat("");
@@ -424,7 +438,14 @@ export default function ClientsPage() {
         .catch(() => {});
       api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items ?? [])).catch(() => {});
     }
-  };
+  }, [packages.length, packageId]);
+
+  useEffect(() => {
+    if (searchParams.get("add") === "1" && !openedAddRef.current) {
+      openedAddRef.current = true;
+      openWizard();
+    }
+  }, [searchParams, openWizard]);
 
   const hasDirtyData = Boolean(
     pppoeUsername || pppoePassword || fullName || phone || address || email || nidNumber || notes,
@@ -439,6 +460,14 @@ export default function ClientsPage() {
     setWizErr(null);
     if (!pppoeUsername.trim() || pppoePassword.length < 4 || !fullName.trim() || phone.trim().length < 10 || !packageId || !expireDate) {
       setWizErr(t(lang, "requiredFieldsErr"));
+      return;
+    }
+    if (!isValidBdPhoneInput(phone)) {
+      setWizErr(t(lang, "invalidPhoneErr"));
+      return;
+    }
+    if (connectionType === "pppoe" && routers.length > 0 && !routerId) {
+      setWizErr(t(lang, "mikrotikRequiredErr"));
       return;
     }
     try {
@@ -458,6 +487,11 @@ export default function ClientsPage() {
   const finishWizard = async () => {
     setSubmitting(true);
     setWizErr(null);
+    if (freeFlag && vipFlag) {
+      setWizErr(t(lang, "vipAndFreeConflictErr"));
+      setSubmitting(false);
+      return;
+    }
     try {
       const clientType = freeFlag ? "free" : vipFlag ? "vip" : "regular";
       const res = await api<{ id: string; livePushed?: boolean }>("/v1/merchant/clients/full", {
@@ -513,6 +547,7 @@ export default function ClientsPage() {
     phone.trim().length >= 10 &&
     Boolean(packageId) &&
     Boolean(expireDate) &&
+    (connectionType === "mac" || routers.length === 0 || Boolean(routerId)) &&
     !checkingUser &&
     !dupOwner;
 
@@ -800,6 +835,11 @@ export default function ClientsPage() {
         })}
         <div style={{ display: "flex", gap: 6, marginLeft: "auto", flexWrap: "wrap" }}>
           {isMerchant && (
+            <button type="button" className="sc-btn" onClick={() => router.push("/due/?tab=reports")}>
+              📊 {t(lang, "clientReportFilterTab")}
+            </button>
+          )}
+          {isMerchant && (
             <button type="button" className="sc-btn" onClick={downloadBtrcCsv}>
               ⬇ {t(lang, "btrcExportBtn")}
             </button>
@@ -940,10 +980,16 @@ export default function ClientsPage() {
                       <td onClick={(e) => e.stopPropagation()} style={{ position: "relative" }}>
                         <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
                           {c.clientType !== "vip" && c.clientType !== "free" && (
-                            <button type="button" className="sc-btn" title={t(lang, "rechargeBtn")} onClick={() => {
-                              setRechargeClient(c);
-                              setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100));
-                            }}>💳</button>
+                            <button
+                              type="button"
+                              className="sc-btn"
+                              disabled={c.status === "blocked"}
+                              title={c.status === "blocked" ? t(lang, "blockedClientNoRechargeTitle") : t(lang, "rechargeBtn")}
+                              onClick={() => {
+                                setRechargeClient(c);
+                                setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100));
+                              }}
+                            >💳</button>
                           )}
                           <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => {
                             setEditClient(c);
@@ -985,7 +1031,13 @@ export default function ClientsPage() {
                           >
                             <div style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)", marginTop: 2 }}>{t(lang, "groupMoney")}</div>
                             {c.clientType !== "vip" && c.clientType !== "free" && (
-                              <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setRechargeClient(c); setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100)); }}>{t(lang, "rechargeBtn")}</button>
+                              <button
+                                type="button"
+                                className="sc-btn"
+                                disabled={c.status === "blocked"}
+                                title={c.status === "blocked" ? t(lang, "blockedClientNoRechargeTitle") : undefined}
+                                onClick={() => { setOpenMenuId(null); setRechargeClient(c); setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100)); }}
+                              >{t(lang, "rechargeBtn")}</button>
                             )}
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("due"))}>{t(lang, "duePromiseTitle")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("advance"))}>{t(lang, "advanceApplyTitle")}</button>
@@ -1389,7 +1441,16 @@ export default function ClientsPage() {
       {/* 3-Step Client Add Wizard */}
       {wizardOpen && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(640px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal-card"
+            style={{ width: "min(640px, 96vw)", maxHeight: "90vh", overflowY: "auto" }}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.target as HTMLElement)?.tagName !== "TEXTAREA") {
+                e.preventDefault();
+              }
+            }}
+          >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <h3 style={{ fontSize: 19 }}>{t(lang, "wizardTitle")}</h3>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1463,18 +1524,20 @@ export default function ClientsPage() {
                       PPPoE
                     </label>
                     <label>
-                      <input type="radio" name="wiz_conntype" checked={connectionType === "mac"} onChange={() => setConnectionType("mac")} />
+                      <input type="radio" name="wiz_conntype" checked={connectionType === "mac"} onChange={() => { setConnectionType("mac"); setRouterId(""); setMacAddress(""); }} />
                       MAC
                     </label>
                   </div>
                 </div>
-                <label className="wiz-field">
-                  <span>{t(lang, "mikrotikRouter")}</span>
-                  <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
-                    <option value="">{t(lang, "noMikrotikOption")}</option>
-                    {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-                  </select>
-                </label>
+                {connectionType === "pppoe" && (
+                  <label className="wiz-field">
+                    <span>{t(lang, "mikrotikRouter")} <span className="wiz-star">*</span></span>
+                    <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
+                      <option value="">{t(lang, "selectShort")}</option>
+                      {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                    </select>
+                  </label>
+                )}
                 <div className="wiz-field">
                   <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
                     <input type="checkbox" checked={customIdEnabled} onChange={(e) => setCustomIdEnabled(e.target.checked)} style={{ width: "auto" }} />
@@ -1484,12 +1547,6 @@ export default function ClientsPage() {
                     <input value={customClientId} onChange={(e) => setCustomClientId(e.target.value)} placeholder="e.g. VIP-101" />
                   )}
                 </div>
-                {connectionType === "mac" && (
-                  <label className="wiz-field full">
-                    <span>{t(lang, "macAddress")}</span>
-                    <input value={macAddress} onChange={(e) => setMacAddress(e.target.value)} placeholder="AA:BB:CC:DD:EE:FF" />
-                  </label>
-                )}
               </div>
             )}
 
@@ -1556,11 +1613,11 @@ export default function ClientsPage() {
                 </label>
                 <label className="wiz-field">
                   <span>{t(lang, "latitudeLabel")}</span>
-                  <input type="number" step="0.000001" value={wizLat} onChange={(e) => setWizLat(e.target.value)} placeholder="24.3745" />
+                  <input type="number" step="0.000001" value={wizLat} onChange={(e) => setWizLat(e.target.value)} placeholder="e.g. 24.3745" />
                 </label>
                 <label className="wiz-field">
                   <span>{t(lang, "longitudeLabel")}</span>
-                  <input type="number" step="0.000001" value={wizLng} onChange={(e) => setWizLng(e.target.value)} placeholder="88.6042" />
+                  <input type="number" step="0.000001" value={wizLng} onChange={(e) => setWizLng(e.target.value)} placeholder="e.g. 88.6042" />
                 </label>
               </div>
             )}
@@ -1658,5 +1715,13 @@ export default function ClientsPage() {
         </div>
       )}
     </Shell>
+  );
+}
+
+export default function ClientsPage() {
+  return (
+    <Suspense fallback={<div style={{ padding: 24 }}>…</div>}>
+      <ClientsPageInner />
+    </Suspense>
   );
 }

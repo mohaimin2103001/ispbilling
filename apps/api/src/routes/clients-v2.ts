@@ -13,7 +13,7 @@ import {
   syncClientFiberInventory,
   tenantTx,
 } from "@isp/db";
-import { computeFixedDateRenewal, dhakaToday, lookupBangladeshMacVendor, normalizeMac, takaToPaisa } from "@isp/domain";
+import { computeFixedDateRenewal, dhakaToday, lookupBangladeshMacVendor, normalizeBdPhone, normalizeMac, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -40,6 +40,16 @@ const TERMINATE_CAUSE_KEY: Record<string, string> = {
   "Session-Timeout": "billing_or_session_timeout",
   "Admin-Reset": "admin_or_auto_expire_reset",
 };
+
+function assertValidBdPhone(raw: string): string {
+  const n = normalizeBdPhone(raw);
+  if (!n) {
+    throw new HTTPException(400, {
+      message: "Phone: invalid Bangladeshi mobile number (expected 01XXXXXXXXX or +8801XXXXXXXXX)",
+    });
+  }
+  return n;
+}
 
 /**
  * Check duplicate PPPoE username for Step 1 of the 3-step wizard.
@@ -126,6 +136,7 @@ clientsV2.post(
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
+    const normPhone = assertValidBdPhone(b.phone);
     const branchId = getBranchScope(user);
     const billDay = b.billDay ?? Number(b.expireDate.slice(8, 10));
 
@@ -217,7 +228,7 @@ clientsV2.post(
         VALUES (
           ${user.tenantId}, ${resolved.branchId ?? branchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null},
           ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${b.subArea ?? null},
-          ${code}, ${b.name}, ${b.phone}, ${b.altPhone ?? null}, ${b.email ?? null}, ${b.address ?? null},
+          ${code}, ${b.name}, ${normPhone}, ${b.altPhone ?? null}, ${b.email ?? null}, ${b.address ?? null},
           ${b.division ?? null}, ${b.district ?? null}, ${b.thana ?? null},
           ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
           ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'full',
@@ -303,6 +314,7 @@ clientsV2.post(
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
+    const normPhone = assertValidBdPhone(b.phone);
     const branchId = getBranchScope(user);
     const billDay = Number(b.expireDate.slice(8, 10));
 
@@ -329,6 +341,11 @@ clientsV2.post(
       const [pkg] = await tx<{ id: string; price_paisa: string; mikrotik_profile: string }[]>`
         SELECT id, price_paisa, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
       if (!pkg) throw new HTTPException(400, { message: "package not found" });
+      const [dupPppoe] = await tx<{ id: string; name: string; code: string }[]>`
+        SELECT id, name, code FROM clients WHERE lower(pppoe_username::text) = lower(${b.pppoeUsername}) AND deleted_at IS NULL LIMIT 1`;
+      if (dupPppoe) {
+        throw new HTTPException(409, { message: `pppoeUsername already belongs to ${dupPppoe.name} (${dupPppoe.code})` });
+      }
 
       const code = await allocateClientCode(tx, user.tenantId, {
         pppoeUsername: b.pppoeUsername,
@@ -353,7 +370,7 @@ clientsV2.post(
         )
         VALUES (
           ${user.tenantId}, ${branchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null}, ${b.staticIp ?? null}::inet,
-          ${code}, ${b.name}, ${b.phone}, ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
+          ${code}, ${b.name}, ${normPhone}, ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
           ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'less_info', ${approvalStatus}
         )
         RETURNING id`;
@@ -1475,15 +1492,42 @@ clientsV2.post(
     }
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
       await assertClientInScope(tx, user, id);
-      const [prev] = await tx<{ reseller_id: string | null; sub_reseller_id: string | null; pop_id: string | null; zone_id: string | null; area_id: string | null; branch_id: string | null; due_paisa: string }[]>`
-        SELECT reseller_id, sub_reseller_id, pop_id, zone_id, area_id, branch_id, due_paisa FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+      const [prev] = await tx<{
+        reseller_id: string | null;
+        sub_reseller_id: string | null;
+        pop_id: string | null;
+        zone_id: string | null;
+        area_id: string | null;
+        branch_id: string | null;
+        due_paisa: string;
+        advance_paisa: string;
+        is_blocked: boolean;
+        is_inactive: boolean;
+      }[]>`
+        SELECT reseller_id, sub_reseller_id, pop_id, zone_id, area_id, branch_id,
+               due_paisa, advance_paisa, is_blocked, is_inactive
+        FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
       if (!prev) throw new HTTPException(404, { message: "client not found" });
+      if (prev.is_blocked || prev.is_inactive) {
+        throw new HTTPException(409, { message: "Cannot transfer a blocked or inactive client" });
+      }
 
       let nextReseller = b.resellerId !== undefined ? b.resellerId : prev.reseller_id;
       let nextSubReseller = b.subResellerId !== undefined ? b.subResellerId : prev.sub_reseller_id;
+      if (nextReseller) {
+        const [rsRow] = await tx<{ active: boolean }[]>`
+          SELECT active FROM users WHERE id = ${nextReseller} AND tenant_id = ${user.tenantId}`;
+        if (!rsRow || !rsRow.active) {
+          throw new HTTPException(400, { message: "Target reseller not found or inactive" });
+        }
+      }
       if (b.subResellerId) {
-        const [sr] = await tx<{ parent_user_id: string | null }[]>`SELECT parent_user_id FROM users WHERE id = ${b.subResellerId}`;
-        if (sr?.parent_user_id) nextReseller = sr.parent_user_id;
+        const [sr] = await tx<{ parent_user_id: string | null; active: boolean }[]>`
+          SELECT parent_user_id, active FROM users WHERE id = ${b.subResellerId} AND tenant_id = ${user.tenantId}`;
+        if (!sr || !sr.active) {
+          throw new HTTPException(400, { message: "Target sub-reseller not found or inactive" });
+        }
+        if (sr.parent_user_id) nextReseller = sr.parent_user_id;
       } else if (b.resellerId === null) {
         nextSubReseller = null;
       }
@@ -1498,7 +1542,7 @@ clientsV2.post(
           })
         : { branchId: prev.branch_id, popId: prev.pop_id, zoneId: prev.zone_id, areaId: prev.area_id };
 
-      // Part 5.1: Due travels with the client untouched
+      // Part 5.1 (6.4): Both Due and Advance travel with the client untouched
       await tx`
         UPDATE clients
         SET reseller_id = ${nextReseller},
@@ -1521,10 +1565,20 @@ clientsV2.post(
           fromSubResellerId: prev.sub_reseller_id,
           toSubResellerId: nextSubReseller,
           dueCarriedPaisa: Number(prev.due_paisa),
+          advanceCarriedPaisa: Number(prev.advance_paisa),
           reason: b.reason ?? null,
         },
       });
-      return { ok: true, resellerId: nextReseller, subResellerId: nextSubReseller, popId: resolved.popId, zoneId: resolved.zoneId, areaId: resolved.areaId };
+      return {
+        ok: true,
+        resellerId: nextReseller,
+        subResellerId: nextSubReseller,
+        popId: resolved.popId,
+        zoneId: resolved.zoneId,
+        areaId: resolved.areaId,
+        dueCarriedPaisa: Number(prev.due_paisa),
+        advanceCarriedPaisa: Number(prev.advance_paisa),
+      };
     });
     return c.json(out);
   },
@@ -1626,6 +1680,7 @@ clientsV2.patch(
     const user = c.get("user");
     const id = c.req.param("id");
     const b = c.req.valid("json");
+    const normPhone = b.phone !== undefined ? assertValidBdPhone(b.phone) : null;
     const hierarchyTouched = b.popId !== undefined || b.zoneId !== undefined || b.areaId !== undefined;
     if (hierarchyTouched && user.role !== "merchant" && !user.permissions.has("clients.edit.zone")) {
       throw new HTTPException(403, { message: "Missing Zone edit permission (clients.edit.zone)" });
@@ -1661,7 +1716,7 @@ clientsV2.patch(
       await tx`
         UPDATE clients
         SET name = COALESCE(${b.name ?? null}, name),
-            phone = COALESCE(${b.phone ?? null}, phone),
+            phone = COALESCE(${normPhone}, phone),
             address = COALESCE(${b.address ?? null}, address),
             division = CASE WHEN ${b.division !== undefined} THEN ${b.division ?? null} ELSE division END,
             district = CASE WHEN ${b.district !== undefined} THEN ${b.district ?? null} ELSE district END,

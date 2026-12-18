@@ -220,7 +220,7 @@ export function ProfilePanel() {
                 <div style={{ fontSize: 13, color: "var(--muted)" }}>
                   NID: {data.profile.nidLast4 ? `****-****-${data.profile.nidLast4}` : "—"}
                 </div>
-                <label>{t(lang, "nidNumberLabel")}<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} placeholder="10-17" /></label>
+                <label>{t(lang, "nidNumberLabel")}<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} placeholder={lang === "bn" ? "১০, ১৩ বা ১৭ ডিজিট" : "10, 13, or 17 digits"} /></label>
                 <label>{t(lang, "nidDocLabel")}
                   <input type="file" accept="image/*,.pdf" onChange={(e) => {
                     const f = e.target.files?.[0];

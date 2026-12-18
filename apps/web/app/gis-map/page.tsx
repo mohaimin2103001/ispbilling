@@ -2,14 +2,30 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatNum, formatStatusLabel } from "../../lib/format";
+import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
 interface GisData {
   pops: { id: string; name: string; latitude: number; longitude: number }[];
   olts: { id: string; name: string; status: string; latitude: number; longitude: number; popName: string | null }[];
   boxes: { id: string; name: string; capacity: number; latitude: number; longitude: number; popName: string | null; areaName: string | null }[];
-  clients: { id: string; code: string; name: string; pppoeUsername: string; status: string; isOnline: boolean; latitude: number; longitude: number; hierarchyPath: string }[];
+  clients: {
+    id: string;
+    code: string;
+    name: string;
+    phone?: string | null;
+    pppoeUsername: string;
+    status: string;
+    isOnline: boolean;
+    latitude: number;
+    longitude: number;
+    packageName?: string | null;
+    displaySpeedMbps?: number | null;
+    expiresOn?: string | null;
+    duePaisa?: string | number | null;
+    rxPowerDbm?: number | null;
+    hierarchyPath: string;
+  }[];
   unpinnedClientCount: number;
   allPops: { id: string; name: string; latitude: number | null; longitude: number | null }[];
   allBoxes: { id: string; name: string; latitude: number | null; longitude: number | null }[];
@@ -112,8 +128,32 @@ export default function GisMapPage() {
       for (const cl of filteredClients) {
         const col = cl.status === "expired" || cl.status === "blocked" ? "#dc2626" : cl.isOnline ? "#16a34a" : "#d97706";
         const m = L.circleMarker([cl.latitude, cl.longitude], { radius: 6, color: col, fillColor: col, fillOpacity: 0.9 });
+        const statusText = cl.status === "expired"
+          ? formatStatusLabel("expired", lang)
+          : cl.status === "blocked"
+            ? formatStatusLabel("blocked", lang)
+            : formatStatusLabel(cl.isOnline ? "online" : "offline", lang);
+        const rxStr = cl.rxPowerDbm != null ? `${formatNum(Number(cl.rxPowerDbm).toFixed(1), lang)} dBm` : "—";
+        const dueStr = formatMoney(Number(cl.duePaisa ?? 0), lang);
+        const pkgStr = cl.packageName
+          ? `${cl.packageName}${cl.displaySpeedMbps ? ` (${formatNum(cl.displaySpeedMbps, lang)} Mbps)` : ""}`
+          : "—";
+        const telHtml = cl.phone
+          ? `<a href="tel:${cl.phone}">${formatNum(cl.phone, lang)}</a>`
+          : "—";
         m.bindPopup(
-          `<strong>${cl.name}</strong> (${cl.code})<br/>PPPoE: <code>${cl.pppoeUsername}</code><br/>${cl.hierarchyPath || "—"}<br/><a href="/clients/profile/?id=${cl.id}">${t(lang, "viewProfileBtn")}</a>`,
+          `<div style="min-width:210px;line-height:1.45;font-size:12.5px">` +
+            `<div><strong>${cl.name}</strong> <span style="opacity:.7">(${cl.code})</span></div>` +
+            `<div style="margin:3px 0"><span style="display:inline-block;padding:1px 7px;border-radius:999px;background:${col};color:#fff;font-size:11px;font-weight:600">${statusText}</span></div>` +
+            `<div>PPPoE: <code>${cl.pppoeUsername}</code></div>` +
+            `<div>${t(lang, "packageLabel")}: <strong>${pkgStr}</strong></div>` +
+            `<div>${t(lang, "expireDate")}: ${formatDisplayDate(cl.expiresOn ?? null, lang)}</div>` +
+            `<div>${t(lang, "dueCard")}: <strong>${dueStr}</strong></div>` +
+            `<div>ONU RX: <strong>${rxStr}</strong></div>` +
+            `<div>${t(lang, "phone")}: ${telHtml}</div>` +
+            `<div style="color:#555;margin-top:3px">${cl.hierarchyPath || "—"}</div>` +
+            `<div style="margin-top:6px"><a class="sc-btn primary" style="display:inline-block;padding:4px 10px;font-size:11.5px;text-decoration:none" href="/clients/profile/?id=${cl.id}">${t(lang, "viewProfileBtn")}</a></div>` +
+          `</div>`,
         );
         cluster.addLayer(m);
       }
@@ -169,6 +209,7 @@ export default function GisMapPage() {
           <div className="stat"><div className="label">OLT</div><div className="num">{formatNum(data.olts.length, lang)}</div></div>
           <div className="stat"><div className="label">Box</div><div className="num">{formatNum(data.boxes.length, lang)}</div></div>
           <div className="stat"><div className="label">{t(lang, "clients")}</div><div className="num">{formatNum(data.clients.length, lang)}</div></div>
+          <div className="stat"><div className="label">{t(lang, "unpinnedNoticeLabel")}</div><div className="num">{formatNum(data.unpinnedClientCount, lang)}</div></div>
         </div>
       )}
 

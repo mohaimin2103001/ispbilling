@@ -3,6 +3,7 @@ import { encrypt } from "@isp/crypto";
 import {
   addExpense,
   appendActivity,
+  applyFieldJobFiberStock,
   checkAbnormalBandwidthAlerts,
   checkAndCreditReferralBonus,
   computeClientRankings,
@@ -233,10 +234,15 @@ dec14Modules.get("/gis/nodes", requirePermission("clients.view"), async (c) => {
           LEFT JOIN pops p ON p.id = sb.pop_id
           LEFT JOIN areas a ON a.id = sb.area_id`;
     const clients = await tx`
-      SELECT c.id, c.code, c.name, c.pppoe_username AS "pppoeUsername", c.status, c.is_online AS "isOnline",
+      SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername", c.status, c.is_online AS "isOnline",
              c.latitude, c.longitude,
-             CONCAT_WS(' > ', p.name, z.name, a.name, sb.name, c.name) AS "hierarchyPath"
+             pk.name AS "packageName", pk.display_speed_mbps AS "displaySpeedMbps",
+             to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
+             c.due_paisa::text AS "duePaisa",
+             (SELECT onu.rx_power_dbm FROM olt_onus onu WHERE onu.client_id = c.id ORDER BY onu.last_sync_at DESC NULLS LAST LIMIT 1) AS "rxPowerDbm",
+             CONCAT_WS(' > ', p.name, z.name, a.name, sb.name) AS "hierarchyPath"
       FROM clients c
+      JOIN packages pk ON pk.id = c.package_id
       LEFT JOIN pops p ON p.id = c.pop_id
       LEFT JOIN zones z ON z.id = c.zone_id
       LEFT JOIN areas a ON a.id = c.area_id
@@ -485,6 +491,15 @@ dec14Modules.post("/routers/commands/:id/retry", requirePermission("mikrotik.syn
 
 /* ───────── 5. Field Schedule (§6.8) ───────── */
 
+function computeSlotEndFromDuration(slotStart: string, durationMin = 60): string {
+  const [hStr, mStr] = slotStart.split(":");
+  const startTotal = Math.max(0, Number(hStr) * 60 + Number(mStr));
+  const endTotal = Math.min(23 * 60 + 59, startTotal + Math.max(15, Math.min(720, Math.round(durationMin))));
+  const hh = String(Math.floor(endTotal / 60)).padStart(2, "0");
+  const mm = String(endTotal % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
 dec14Modules.get("/schedules", requirePermission("schedule.view"), async (c) => {
   const fromDate = c.req.query("from") ?? dhakaToday();
   const toDate = c.req.query("to") ?? fromDate;
@@ -499,14 +514,18 @@ dec14Modules.get("/schedules", requirePermission("schedule.view"), async (c) => 
            to_char(fs.scheduled_date, 'YYYY-MM-DD') AS "scheduledDate",
            to_char(fs.slot_start, 'HH24:MI') AS "slotStart",
            to_char(fs.slot_end, 'HH24:MI') AS "slotEnd",
+           COALESCE(fs.est_duration_min, 60) AS "estDurationMin",
            COALESCE(fs.job_kind, 'fiber_maintenance') AS "jobKind",
            COALESCE(fs.fiber_meters_taken, 0)::text AS "fiberMetersTaken",
            COALESCE(fs.fiber_meters_returned, 0)::text AS "fiberMetersReturned",
            fs.photo_name AS "photoName",
            fs.photo_data_url AS "photoDataUrl",
+           fs.on_the_way_at AS "onTheWayAt",
+           fs.arrived_at AS "arrivedAt",
            fs.worker_finished_at AS "workerFinishedAt",
            fs.completed_at AS "completedAt",
            fs.reschedule_reason AS "rescheduleReason",
+           (fs.scheduled_date < (now() AT TIME ZONE 'Asia/Dhaka')::date AND fs.status NOT IN ('worker_finished', 'completed', 'cancelled')) AS "isOverdue",
            fs.title, fs.notes, fs.status
     FROM field_schedules fs
     JOIN users u ON u.id = fs.technician_id
@@ -528,58 +547,55 @@ dec14Modules.post(
     jobKind: z.enum(["new_connection", "fiber_maintenance", "fiber_cut", "shifting", "other"]).default("fiber_maintenance"),
     scheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     slotStart: z.string().regex(/^\d{2}:\d{2}$/),
-    slotEnd: z.string().regex(/^\d{2}:\d{2}$/),
+    slotEnd: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    estDurationMin: z.number().int().min(15).max(720).default(60),
     title: z.string().trim().min(1).max(160),
     address: z.string().max(300).optional(),
     phone: z.string().max(30).optional(),
     mapLink: z.string().max(400).optional(),
     fiberMetersTaken: z.number().nonnegative().default(0),
+    fiberMetersReturned: z.number().nonnegative().default(0),
     notes: z.string().max(400).optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
+    const effectiveEnd = b.slotEnd ?? computeSlotEndFromDuration(b.slotStart, b.estDurationMin);
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const overlaps = await tx<{ id: string }[]>`
         SELECT id FROM field_schedules
         WHERE technician_id = ${b.technicianId}
           AND scheduled_date = ${b.scheduledDate}::date
-          AND status IN ('scheduled', 'in_progress', 'rescheduled')
-          AND slot_start < ${b.slotEnd}::time AND slot_end > ${b.slotStart}::time`;
+          AND status IN ('scheduled', 'on_the_way', 'arrived', 'in_progress', 'rescheduled')
+          AND slot_start < ${effectiveEnd}::time AND slot_end > ${b.slotStart}::time`;
       const [ins] = await tx<{ id: string }[]>`
         INSERT INTO field_schedules (
           tenant_id, technician_id, client_id, area_id, ticket_id, job_kind,
-          scheduled_date, slot_start, slot_end, title, address, phone, map_link,
-          fiber_meters_taken, notes, created_by
+          scheduled_date, slot_start, slot_end, est_duration_min, title, address, phone, map_link,
+          fiber_meters_taken, fiber_meters_returned, notes, created_by
         )
         VALUES (
           ${user.tenantId}, ${b.technicianId}, ${b.clientId ?? null}, ${b.areaId ?? null}, ${b.ticketId ?? null}, ${b.jobKind},
-          ${b.scheduledDate}::date, ${b.slotStart}::time, ${b.slotEnd}::time, ${b.title},
+          ${b.scheduledDate}::date, ${b.slotStart}::time, ${effectiveEnd}::time, ${b.estDurationMin}, ${b.title},
           ${b.address ?? null}, ${b.phone ?? null}, ${b.mapLink ?? null},
-          ${b.fiberMetersTaken}, ${b.notes ?? null}, ${user.userId}
+          ${b.fiberMetersTaken}, ${b.fiberMetersReturned}, ${b.notes ?? null}, ${user.userId}
         )
         RETURNING id`;
-      if (b.fiberMetersTaken > 0) {
-        const [fiberItem] = await tx<{ id: string }[]>`
-          SELECT id FROM item_types WHERE tenant_id = ${user.tenantId} AND unit = 'meter'
-          ORDER BY (CASE WHEN lower(name) LIKE '%fiber%' THEN 0 ELSE 1 END), created_at ASC LIMIT 1`;
-        if (fiberItem) {
-          const [balRow] = await tx<{ bal: string }[]>`SELECT COALESCE(SUM(qty), 0)::text AS bal FROM stock_ledger WHERE item_type_id = ${fiberItem.id}`;
-          const avail = Math.max(0, Number(balRow?.bal ?? 0));
-          const toDeduct = Math.min(avail, b.fiberMetersTaken);
-          if (toDeduct > 0) {
-            await tx`
-              INSERT INTO stock_ledger (tenant_id, item_type_id, qty, reason, technician_id, client_id, location_label, ticket_id, note, created_by)
-              VALUES (${user.tenantId}, ${fiberItem.id}, ${-toDeduct}, 'issue', ${b.technicianId}, ${b.clientId ?? null}, ${b.address ?? null}, ${b.ticketId ?? null}, ${`Field job fiber out (${b.title})`}, ${user.userId})`;
-          }
-        }
-      }
+      await applyFieldJobFiberStock(tx, user.tenantId, user.userId, {
+        technicianId: b.technicianId,
+        clientId: b.clientId ?? null,
+        ticketId: b.ticketId ?? null,
+        address: b.address ?? null,
+        title: b.title,
+        takenMeters: b.fiberMetersTaken,
+        returnedMeters: b.fiberMetersReturned,
+      });
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "field_schedule.created",
         entity: "field_schedule",
         entityId: ins!.id,
-        diff: { title: b.title, jobKind: b.jobKind, fiberMetersTaken: b.fiberMetersTaken },
+        diff: { title: b.title, jobKind: b.jobKind, estDurationMin: b.estDurationMin, fiberMetersTaken: b.fiberMetersTaken, fiberMetersReturned: b.fiberMetersReturned },
       });
       return { id: ins!.id, doubleBookedWarning: overlaps.length > 0 };
     });
@@ -588,10 +604,74 @@ dec14Modules.post(
 );
 
 dec14Modules.patch(
+  "/schedules/:id",
+  requirePermission("schedule.manage"),
+  zValidator("json", z.object({
+    technicianId: z.string().uuid().optional(),
+    jobKind: z.enum(["new_connection", "fiber_maintenance", "fiber_cut", "shifting", "other"]).optional(),
+    scheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    slotStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    estDurationMin: z.number().int().min(15).max(720).optional(),
+    title: z.string().trim().min(1).max(160).optional(),
+    address: z.string().max(300).nullable().optional(),
+    phone: z.string().max(30).nullable().optional(),
+    mapLink: z.string().max(400).nullable().optional(),
+    notes: z.string().max(400).nullable().optional(),
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cur] = await tx<{
+        id: string; technician_id: string; scheduled_date: string; slot_start: string; est_duration_min: number;
+      }[]>`
+        SELECT id, technician_id, to_char(scheduled_date, 'YYYY-MM-DD') AS scheduled_date,
+               to_char(slot_start, 'HH24:MI') AS slot_start, COALESCE(est_duration_min, 60) AS est_duration_min
+        FROM field_schedules WHERE id = ${id} FOR UPDATE`;
+      if (!cur) throw new HTTPException(404, { message: "Field job not found" });
+      const nextTech = b.technicianId ?? cur.technician_id;
+      const nextDate = b.scheduledDate ?? cur.scheduled_date;
+      const nextStart = b.slotStart ?? cur.slot_start;
+      const nextDur = b.estDurationMin ?? cur.est_duration_min;
+      const nextEnd = computeSlotEndFromDuration(nextStart, nextDur);
+      const overlaps = await tx<{ id: string }[]>`
+        SELECT id FROM field_schedules
+        WHERE id <> ${id} AND technician_id = ${nextTech} AND scheduled_date = ${nextDate}::date
+          AND status IN ('scheduled', 'on_the_way', 'arrived', 'in_progress', 'rescheduled')
+          AND slot_start < ${nextEnd}::time AND slot_end > ${nextStart}::time`;
+      await tx`
+        UPDATE field_schedules
+        SET technician_id = ${nextTech},
+            job_kind = COALESCE(${b.jobKind ?? null}, job_kind),
+            scheduled_date = ${nextDate}::date,
+            slot_start = ${nextStart}::time,
+            slot_end = ${nextEnd}::time,
+            est_duration_min = ${nextDur},
+            title = COALESCE(${b.title ?? null}, title),
+            address = CASE WHEN ${b.address !== undefined} THEN ${b.address ?? null} ELSE address END,
+            phone = CASE WHEN ${b.phone !== undefined} THEN ${b.phone ?? null} ELSE phone END,
+            map_link = CASE WHEN ${b.mapLink !== undefined} THEN ${b.mapLink ?? null} ELSE map_link END,
+            notes = CASE WHEN ${b.notes !== undefined} THEN ${b.notes ?? null} ELSE notes END
+        WHERE id = ${id}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "field_schedule.edited",
+        entity: "field_schedule",
+        entityId: id,
+        diff: b,
+      });
+      return { ok: true, doubleBookedWarning: overlaps.length > 0 };
+    });
+    return c.json(out);
+  },
+);
+
+dec14Modules.patch(
   "/schedules/:id/status",
   requirePermission("schedule.view"),
   zValidator("json", z.object({
-    status: z.enum(["scheduled", "in_progress", "worker_finished", "completed", "rescheduled", "cancelled"]),
+    status: z.enum(["scheduled", "on_the_way", "arrived", "in_progress", "worker_finished", "completed", "rescheduled", "cancelled"]),
     fiberMetersReturned: z.number().nonnegative().optional(),
     photoName: z.string().max(120).optional(),
     photoDataUrl: z.string().max(1_500_000).optional(),
@@ -599,6 +679,7 @@ dec14Modules.patch(
     scheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     slotStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     slotEnd: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    estDurationMin: z.number().int().min(15).max(720).optional(),
   })),
   async (c) => {
     const user = c.get("user");
@@ -607,6 +688,7 @@ dec14Modules.patch(
     if (b.status === "completed" && user.role === "technician" && !user.permissions.has("settings.manage")) {
       throw new HTTPException(403, { message: "Only Merchant or supervisor can finalize Complete after worker finishes" });
     }
+    const effectiveEnd = b.slotStart ? (b.slotEnd ?? computeSlotEndFromDuration(b.slotStart, b.estDurationMin ?? 60)) : (b.slotEnd ?? null);
     await tenantTx(c.get("deps").sql, user, async (tx) => {
       const [cur] = await tx<{
         id: string;
@@ -625,7 +707,7 @@ dec14Modules.patch(
       if (!cur) throw new HTTPException(404, { message: "Field job not found" });
 
       const prevRet = Number(cur.fiber_meters_returned || 0);
-      const nextRet = b.fiberMetersReturned !== undefined ? Math.min(Number(cur.fiber_meters_taken || 0) || b.fiberMetersReturned, b.fiberMetersReturned) : prevRet;
+      const nextRet = b.fiberMetersReturned !== undefined ? Math.max(0, b.fiberMetersReturned) : prevRet;
       const retDelta = Number((nextRet - prevRet).toFixed(2));
       if (retDelta > 0) {
         const [fiberItem] = await tx<{ id: string }[]>`
@@ -635,6 +717,13 @@ dec14Modules.patch(
           await tx`
             INSERT INTO stock_ledger (tenant_id, item_type_id, qty, reason, technician_id, client_id, location_label, ticket_id, note, created_by)
             VALUES (${user.tenantId}, ${fiberItem.id}, ${retDelta}, 'return', ${cur.technician_id}, ${cur.client_id}, ${cur.address}, ${cur.ticket_id}, ${`Field unused fiber returned (${cur.title})`}, ${user.userId})`;
+        }
+        if (cur.client_id) {
+          await tx`
+            UPDATE clients
+            SET fiber_meters_used = GREATEST(0, COALESCE(fiber_meters_used, 0) - ${Math.round(retDelta)}),
+                version = version + 1
+            WHERE id = ${cur.client_id} AND tenant_id = ${user.tenantId}`;
         }
       }
 
@@ -647,7 +736,10 @@ dec14Modules.patch(
             reschedule_reason = COALESCE(${b.rescheduleReason ?? null}, reschedule_reason),
             scheduled_date = COALESCE(${b.scheduledDate ?? null}::date, scheduled_date),
             slot_start = COALESCE(${b.slotStart ?? null}::time, slot_start),
-            slot_end = COALESCE(${b.slotEnd ?? null}::time, slot_end),
+            slot_end = COALESCE(${effectiveEnd}::time, slot_end),
+            est_duration_min = COALESCE(${b.estDurationMin ?? null}, est_duration_min),
+            on_the_way_at = CASE WHEN ${b.status === "on_the_way"} THEN now() ELSE on_the_way_at END,
+            arrived_at = CASE WHEN ${b.status === "arrived" || b.status === "in_progress"} THEN COALESCE(arrived_at, now()) ELSE arrived_at END,
             worker_finished_at = CASE WHEN ${b.status === "worker_finished"} THEN now() ELSE worker_finished_at END,
             worker_finished_by = CASE WHEN ${b.status === "worker_finished"} THEN ${user.userId} ELSE worker_finished_by END,
             completed_at = CASE WHEN ${b.status === "completed"} THEN now() ELSE completed_at END,
@@ -689,12 +781,15 @@ dec14Modules.get("/assets/categories", requirePermission("assets.view"), async (
   const user = c.get("user");
   const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
     for (const def of [
-      { name: "Network", life: 5 },
-      { name: "Power", life: 4 },
-      { name: "Vehicle", life: 8 },
-      { name: "IT", life: 4 },
-      { name: "Tools", life: 3 },
+      { name: "Router", life: 5 },
+      { name: "Switch", life: 5 },
+      { name: "OLT", life: 7 },
+      { name: "ONU", life: 3 },
+      { name: "PC/Laptop", life: 4 },
       { name: "Furniture", life: 7 },
+      { name: "Tools", life: 3 },
+      { name: "Vehicle", life: 8 },
+      { name: "Other", life: 5 },
     ]) {
       await tx`
         INSERT INTO asset_categories (tenant_id, name, useful_life_years) VALUES (${user.tenantId}, ${def.name}, ${def.life})
@@ -715,10 +810,18 @@ dec14Modules.post(
     const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
       INSERT INTO asset_categories (tenant_id, name, useful_life_years)
       VALUES (${user.tenantId}, ${b.name}, ${b.usefulLifeYears})
+      ON CONFLICT (tenant_id, name) DO UPDATE SET useful_life_years = EXCLUDED.useful_life_years
       RETURNING id, name, useful_life_years::float AS "usefulLifeYears"`);
     return c.json(row, 201);
   },
 );
+
+dec14Modules.delete("/assets/categories/:id", requirePermission("assets.manage"), async (c) => {
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, (tx) => tx`DELETE FROM asset_categories WHERE id = ${id}`);
+  return c.json({ ok: true });
+});
 
 dec14Modules.get("/assets", requirePermission("assets.view"), async (c) => {
   const user = c.get("user");

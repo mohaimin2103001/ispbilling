@@ -710,6 +710,10 @@ billing.post(
 billing.get("/client-reports", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
   const q = c.req.query();
+  const exportFmt = q.export;
+  if (exportFmt && user.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant can download/export reports" });
+  }
   const sq = normalizeSearchQuery(q.q);
   const like = sq.like;
   const norm = sq.q;

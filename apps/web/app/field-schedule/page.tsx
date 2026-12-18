@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } fr
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDisplayDate, formatNum, formatStatusLabel } from "../../lib/format";
+import { formatDateTime, formatDisplayDate, formatNum, formatStatusLabel, formatTime } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
 
 interface ScheduleRow {
@@ -22,14 +22,18 @@ interface ScheduleRow {
   scheduledDate: string;
   slotStart: string;
   slotEnd: string;
+  estDurationMin?: number;
   jobKind: string;
   fiberMetersTaken: number;
   fiberMetersReturned: number;
   photoName: string | null;
   photoDataUrl: string | null;
+  onTheWayAt?: string | null;
+  arrivedAt?: string | null;
   workerFinishedAt: string | null;
   completedAt: string | null;
   rescheduleReason: string | null;
+  isOverdue?: boolean;
   title: string;
   notes: string | null;
   status: string;
@@ -59,13 +63,26 @@ export default function FieldSchedulePage() {
   const [jobKind, setJobKind] = useState<"new_connection" | "fiber_maintenance" | "fiber_cut" | "shifting" | "other">("new_connection");
   const [schedDate, setSchedDate] = useState(today);
   const [slotStart, setSlotStart] = useState("10:00");
-  const [slotEnd, setSlotEnd] = useState("12:00");
+  const [estDurationMin, setEstDurationMin] = useState("60");
   const [title, setTitle] = useState("");
   const [address, setAddress] = useState("");
   const [phone, setPhone] = useState("");
   const [mapLink, setMapLink] = useState("");
   const [fiberTaken, setFiberTaken] = useState("0");
   const [notes, setNotes] = useState("");
+
+  // Edit Field Job Modal
+  const [editTarget, setEditTarget] = useState<ScheduleRow | null>(null);
+  const [editTechId, setEditTechId] = useState("");
+  const [editJobKind, setEditJobKind] = useState<"new_connection" | "fiber_maintenance" | "fiber_cut" | "shifting" | "other">("fiber_maintenance");
+  const [editDate, setEditDate] = useState(today);
+  const [editStart, setEditStart] = useState("10:00");
+  const [editDur, setEditDur] = useState("60");
+  const [editTitle, setEditTitle] = useState("");
+  const [editAddress, setEditAddress] = useState("");
+  const [editPhone, setEditPhone] = useState("");
+  const [editMapLink, setEditMapLink] = useState("");
+  const [editNotes, setEditNotes] = useState("");
 
   // Worker Finish modal (fiberMetersReturned + optional photo)
   const [finishTarget, setFinishTarget] = useState<ScheduleRow | null>(null);
@@ -78,7 +95,7 @@ export default function FieldSchedulePage() {
   const [reschedReason, setReschedReason] = useState("");
   const [reschedDate, setReschedDate] = useState(today);
   const [reschedStart, setReschedStart] = useState("14:00");
-  const [reschedEnd, setReschedEnd] = useState("16:00");
+  const [reschedDur, setReschedDur] = useState("60");
 
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -134,15 +151,20 @@ export default function FieldSchedulePage() {
   async function saveSlot(e: FormEvent) {
     e.preventDefault();
     setErr(null);
+    const effectiveTechId = techId || employees[0]?.id || "";
+    if (!effectiveTechId) {
+      setErr(`${t(lang, "invIssueTargetTech")} is required`);
+      return;
+    }
     try {
       const res = await api<{ doubleBookedWarning?: boolean }>("/v1/merchant/schedules", {
         method: "POST",
         json: {
-          technicianId: techId,
+          technicianId: effectiveTechId,
           jobKind,
           scheduledDate: schedDate,
           slotStart,
-          slotEnd,
+          estDurationMin: Number(estDurationMin) || 60,
           title: title.trim(),
           address: address.trim() || undefined,
           phone: phone.trim() || undefined,
@@ -189,6 +211,62 @@ export default function FieldSchedulePage() {
     }
   }
 
+  async function advanceStep(row: ScheduleRow, nextStatus: "on_the_way" | "arrived") {
+    setErr(null);
+    try {
+      await api(`/v1/merchant/schedules/${row.id}/status`, {
+        method: "PATCH",
+        json: { status: nextStatus },
+      });
+      setNotice(`${row.title}: ${formatStatusLabel(nextStatus, lang)}`);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
+  function openEditModal(row: ScheduleRow) {
+    setEditTarget(row);
+    setEditTechId(row.technicianId);
+    setEditJobKind((["new_connection", "fiber_maintenance", "fiber_cut", "shifting", "other"].includes(row.jobKind) ? row.jobKind : "other") as typeof editJobKind);
+    setEditDate(row.scheduledDate);
+    setEditStart(row.slotStart);
+    setEditDur(String(row.estDurationMin ?? 60));
+    setEditTitle(row.title);
+    setEditAddress(row.address ?? "");
+    setEditPhone(row.phone ?? "");
+    setEditMapLink(row.mapLink ?? "");
+    setEditNotes(row.notes ?? "");
+  }
+
+  async function saveEditSlot(e: FormEvent) {
+    e.preventDefault();
+    if (!editTarget) return;
+    setErr(null);
+    try {
+      const res = await api<{ doubleBookedWarning?: boolean }>(`/v1/merchant/schedules/${editTarget.id}`, {
+        method: "PATCH",
+        json: {
+          technicianId: editTechId,
+          jobKind: editJobKind,
+          scheduledDate: editDate,
+          slotStart: editStart,
+          estDurationMin: Number(editDur) || 60,
+          title: editTitle.trim(),
+          address: editAddress.trim() || null,
+          phone: editPhone.trim() || null,
+          mapLink: editMapLink.trim() || null,
+          notes: editNotes.trim() || null,
+        },
+      });
+      setNotice(res.doubleBookedWarning ? t(lang, "schedDoubleBookWarn") : t(lang, "savedMsg"));
+      setEditTarget(null);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
+
   async function approveComplete(row: ScheduleRow) {
     setErr(null);
     try {
@@ -215,7 +293,7 @@ export default function FieldSchedulePage() {
           rescheduleReason: reschedReason.trim(),
           scheduledDate: reschedDate,
           slotStart: reschedStart,
-          slotEnd: reschedEnd,
+          estDurationMin: Number(reschedDur) || 60,
         },
       });
       setNotice(t(lang, "savedMsg"));
@@ -272,7 +350,12 @@ export default function FieldSchedulePage() {
               <tr key={s.id}>
                 <td>
                   <div>{formatDisplayDate(s.scheduledDate, lang)}</div>
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>{formatNum(`${s.slotStart} - ${s.slotEnd}`, lang)}</div>
+                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                    {t(lang, "goingTimeLabel")}: {formatNum(s.slotStart, lang)} (~{formatNum(s.estDurationMin ?? 60, lang)}m)
+                  </div>
+                  {s.isOverdue && (
+                    <span className="pill red" style={{ marginTop: 4 }}>{t(lang, "overdueBadge")}</span>
+                  )}
                 </td>
                 <td><strong>{s.technicianName}</strong></td>
                 <td>
@@ -298,20 +381,41 @@ export default function FieldSchedulePage() {
                   <span className={`pill ${s.status === "completed" ? "green" : s.status === "cancelled" || s.status === "rescheduled" ? "red" : s.status === "worker_finished" ? "blue" : "amber"}`}>
                     {formatStatusLabel(s.status, lang)}
                   </span>
+                  <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4, display: "grid", gap: 2 }}>
+                    {s.onTheWayAt && <span>🚶 {formatTime(s.onTheWayAt, lang)}</span>}
+                    {s.arrivedAt && <span>📍 {formatTime(s.arrivedAt, lang)}</span>}
+                    {s.workerFinishedAt && <span>✔ {formatTime(s.workerFinishedAt, lang)}</span>}
+                    {s.completedAt && <span>✅ {formatDateTime(s.completedAt, lang)}</span>}
+                  </div>
                 </td>
                 <td>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {(s.status === "scheduled" || s.status === "in_progress" || s.status === "rescheduled") && (
+                    {(s.status === "scheduled" || s.status === "rescheduled") && (
+                      <button type="button" className="sc-btn" onClick={() => void advanceStep(s, "on_the_way")}>
+                        {t(lang, "onTheWayBtn")}
+                      </button>
+                    )}
+                    {(s.status === "scheduled" || s.status === "on_the_way" || s.status === "rescheduled") && (
+                      <button type="button" className="sc-btn" onClick={() => void advanceStep(s, "arrived")}>
+                        {t(lang, "arrivedStartedBtn")}
+                      </button>
+                    )}
+                    {(s.status === "scheduled" || s.status === "on_the_way" || s.status === "arrived" || s.status === "in_progress" || s.status === "rescheduled") && (
                       <>
                         <button type="button" className="sc-btn" onClick={() => { setFinishTarget(s); setFiberReturned("0"); }}>
                           {t(lang, "markWorkerFinishedBtn")}
                         </button>
-                        <button type="button" className="sc-btn" onClick={() => { setReschedTarget(s); setReschedReason(""); setReschedDate(s.scheduledDate); }}>
+                        <button type="button" className="sc-btn" onClick={() => { setReschedTarget(s); setReschedReason(""); setReschedDate(s.scheduledDate); setReschedStart(s.slotStart); setReschedDur(String(s.estDurationMin ?? 60)); }}>
                           {t(lang, "rescheduleNotHomeBtn")}
                         </button>
                       </>
                     )}
-                    {isSupervisor && (s.status === "worker_finished" || s.status === "scheduled" || s.status === "in_progress") && (
+                    {isSupervisor && s.status !== "completed" && s.status !== "cancelled" && (
+                      <button type="button" className="sc-btn" onClick={() => openEditModal(s)}>
+                        {t(lang, "editBtn")}
+                      </button>
+                    )}
+                    {isSupervisor && (s.status === "worker_finished" || s.status === "scheduled" || s.status === "on_the_way" || s.status === "arrived" || s.status === "in_progress") && (
                       <button type="button" className="sc-btn primary" onClick={() => void approveComplete(s)}>
                         {t(lang, "completeJobBtn")}
                       </button>
@@ -339,9 +443,11 @@ export default function FieldSchedulePage() {
               <button type="button" className="sc-btn" onClick={() => setOpenAdd(false)} aria-label={t(lang, "cancel")}>×</button>
             </div>
             <form className="form" onSubmit={saveSlot}>
+              {err && <div className="error">{err}</div>}
               <div className="wiz-grid">
                 <label>{t(lang, "invIssueTargetTech")} *
-                  <select required value={techId} onChange={(e) => setTechId(e.target.value)}>
+                  <select required value={techId || employees[0]?.id || ""} onChange={(e) => setTechId(e.target.value)}>
+                    <option value="">{t(lang, "selectShort")}</option>
                     {employees.map((em) => <option key={em.id} value={em.id}>{em.name}</option>)}
                   </select>
                 </label>
@@ -360,8 +466,16 @@ export default function FieldSchedulePage() {
                 <label>{t(lang, "fiberTakenLabel")}<input type="number" min={0} value={fiberTaken} onChange={(e) => setFiberTaken(e.target.value)} /></label>
               </div>
               <div className="wiz-grid">
-                <label>{t(lang, "startTimeLabel")}<input type="time" required value={slotStart} onChange={(e) => setSlotStart(e.target.value)} /></label>
-                <label>{t(lang, "endTimeLabel")}<input type="time" required value={slotEnd} onChange={(e) => setSlotEnd(e.target.value)} /></label>
+                <label>{t(lang, "goingTimeLabel")}<input type="time" required value={slotStart} onChange={(e) => setSlotStart(e.target.value)} /></label>
+                <label>{t(lang, "estDurationLabel")}
+                  <select value={estDurationMin} onChange={(e) => setEstDurationMin(e.target.value)}>
+                    <option value="30">{formatNum(30, lang)}m</option>
+                    <option value="60">{formatNum(60, lang)}m</option>
+                    <option value="90">{formatNum(90, lang)}m</option>
+                    <option value="120">{formatNum(120, lang)}m</option>
+                    <option value="180">{formatNum(180, lang)}m</option>
+                  </select>
+                </label>
               </div>
               <label>{t(lang, "taskCol")} *<input required value={title} onChange={(e) => setTitle(e.target.value)} /></label>
               <div className="wiz-grid">
@@ -417,11 +531,73 @@ export default function FieldSchedulePage() {
               </label>
               <label>{t(lang, "dateLabel")}<DateInput required value={reschedDate} onChange={setReschedDate} /></label>
               <div className="wiz-grid">
-                <label>{t(lang, "startTimeLabel")}<input type="time" required value={reschedStart} onChange={(e) => setReschedStart(e.target.value)} /></label>
-                <label>{t(lang, "endTimeLabel")}<input type="time" required value={reschedEnd} onChange={(e) => setReschedEnd(e.target.value)} /></label>
+                <label>{t(lang, "goingTimeLabel")}<input type="time" required value={reschedStart} onChange={(e) => setReschedStart(e.target.value)} /></label>
+                <label>{t(lang, "estDurationLabel")}
+                  <select value={reschedDur} onChange={(e) => setReschedDur(e.target.value)}>
+                    <option value="30">{formatNum(30, lang)}m</option>
+                    <option value="60">{formatNum(60, lang)}m</option>
+                    <option value="90">{formatNum(90, lang)}m</option>
+                    <option value="120">{formatNum(120, lang)}m</option>
+                    <option value="180">{formatNum(180, lang)}m</option>
+                  </select>
+                </label>
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setReschedTarget(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Field Job Modal (5.5) */}
+      {editTarget && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(520px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "editBtn")} — {editTarget.title}</h3>
+              <button type="button" className="sc-btn" onClick={() => setEditTarget(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <form className="form" onSubmit={saveEditSlot}>
+              <div className="wiz-grid">
+                <label>{t(lang, "invIssueTargetTech")} *
+                  <select required value={editTechId} onChange={(e) => setEditTechId(e.target.value)}>
+                    {employees.map((em) => <option key={em.id} value={em.id}>{em.name}</option>)}
+                  </select>
+                </label>
+                <label>{t(lang, "jobKindLabel")}
+                  <select value={editJobKind} onChange={(e) => setEditJobKind(e.target.value as typeof editJobKind)}>
+                    <option value="new_connection">{t(lang, "jobKindNewConn")}</option>
+                    <option value="fiber_maintenance">{t(lang, "jobKindFiberMaint")}</option>
+                    <option value="fiber_cut">{t(lang, "jobKindFiberCut")}</option>
+                    <option value="shifting">{t(lang, "jobKindShifting")}</option>
+                    <option value="other">{t(lang, "jobKindOther")}</option>
+                  </select>
+                </label>
+              </div>
+              <div className="wiz-grid">
+                <label>{t(lang, "dateLabel")}<DateInput required value={editDate} onChange={setEditDate} /></label>
+                <label>{t(lang, "goingTimeLabel")}<input type="time" required value={editStart} onChange={(e) => setEditStart(e.target.value)} /></label>
+                <label>{t(lang, "estDurationLabel")}
+                  <select value={editDur} onChange={(e) => setEditDur(e.target.value)}>
+                    <option value="30">{formatNum(30, lang)}m</option>
+                    <option value="60">{formatNum(60, lang)}m</option>
+                    <option value="90">{formatNum(90, lang)}m</option>
+                    <option value="120">{formatNum(120, lang)}m</option>
+                    <option value="180">{formatNum(180, lang)}m</option>
+                  </select>
+                </label>
+              </div>
+              <label>{t(lang, "taskCol")} *<input required value={editTitle} onChange={(e) => setEditTitle(e.target.value)} /></label>
+              <div className="wiz-grid">
+                <label>{t(lang, "addressLabel")}<input value={editAddress} onChange={(e) => setEditAddress(e.target.value)} /></label>
+                <label>{t(lang, "phone")}<input value={editPhone} onChange={(e) => setEditPhone(e.target.value)} /></label>
+              </div>
+              <label>{t(lang, "installMapLinkLabel")}<input value={editMapLink} onChange={(e) => setEditMapLink(e.target.value)} /></label>
+              <label>{t(lang, "noteLabel")}<input value={editNotes} onChange={(e) => setEditNotes(e.target.value)} /></label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setEditTarget(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
               </div>
             </form>

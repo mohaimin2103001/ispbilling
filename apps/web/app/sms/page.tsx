@@ -272,7 +272,10 @@ export default function SmsPage() {
               <div style={{ color: "var(--muted)", fontSize: 13 }}>
                 {info.encoding} · {formatNum(info.chars, lang)} {t(lang, "charsUnit")} · {formatNum(info.segments, lang)} {t(lang, "segmentUnitLabel")} · {t(lang, "costLabel")}: <strong>{formatMoney(cost, lang, { decimals: true })}</strong>
               </div>
-              <button className="sc-btn primary" type="submit">{t(lang, "sendBtn")}</button>
+              {wallet && wallet.balancePaisa <= 0 && (
+                <div style={{ color: "var(--red)", fontSize: 12.5 }}>{t(lang, "smsZeroDisabledHint")}</div>
+              )}
+              <button className="sc-btn primary" type="submit" disabled={(wallet?.balancePaisa ?? 0) <= 0 || !body.trim()}>{t(lang, "sendBtn")}</button>
             </form>
 
             <form className="card form" onSubmit={saveTemplate} style={{ maxWidth: "100%" }}>
@@ -305,8 +308,8 @@ export default function SmsPage() {
                 <div className="notice" style={{ fontSize: 13 }}>{tplPreview}</div>
               )}
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button type="button" className="sc-btn" onClick={previewTemplate}>{t(lang, "smsPreviewBtn")}</button>
-                <button type="submit" className="sc-btn primary">{t(lang, "smsSaveTemplateBtn")}</button>
+                <button type="button" className="sc-btn" disabled={!tplBody.trim()} onClick={previewTemplate}>{t(lang, "smsPreviewBtn")}</button>
+                <button type="submit" className="sc-btn primary" disabled={!tplBody.trim()}>{t(lang, "smsSaveTemplateBtn")}</button>
               </div>
             </form>
           </div>
@@ -460,7 +463,12 @@ export default function SmsPage() {
               <div style={{ color: "var(--muted)", fontSize: 13 }}>
                 {t(lang, "costLabel")}: <strong>{formatMoney(wallet?.voiceRatePaisa ?? voiceCfg.voiceRatePaisa, lang, { decimals: true })}</strong>
               </div>
-              <button type="submit" className="sc-btn primary">{t(lang, "sendBtn")}</button>
+              {(!voiceCfg.voiceEnabled || (wallet?.balancePaisa ?? 0) <= 0) && (
+                <div style={{ color: "var(--red)", fontSize: 12.5 }}>
+                  {(wallet?.balancePaisa ?? 0) <= 0 ? t(lang, "smsZeroDisabledHint") : t(lang, "voicePolicyNote")}
+                </div>
+              )}
+              <button type="submit" className="sc-btn primary" disabled={!voiceCfg.voiceEnabled || (wallet?.balancePaisa ?? 0) <= 0}>{t(lang, "sendBtn")}</button>
             </form>
           </div>
 

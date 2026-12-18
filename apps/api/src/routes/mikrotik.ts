@@ -143,10 +143,62 @@ mikrotik.patch(
   },
 );
 
+mikrotik.get("/routers/:id/delete-preview", requirePermission("mikrotik.manage"), async (c) => {
+  const user = c.get("user");
+  const routerId = c.req.param("id");
+  const preview = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [r] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM routers WHERE id = ${routerId}`;
+    if (!r) throw new HTTPException(404, { message: "router not found" });
+    const [clRow] = await tx<{ cnt: number }[]>`
+      SELECT COUNT(*)::int AS cnt FROM clients WHERE router_id = ${routerId} AND deleted_at IS NULL`;
+    const [pkRow] = await tx<{ cnt: number }[]>`
+      SELECT COUNT(DISTINCT package_id)::int AS cnt FROM router_ppp_profiles
+      WHERE router_id = ${routerId} AND package_id IS NOT NULL`;
+    return {
+      routerId: r.id,
+      routerName: r.name,
+      clientCount: clRow?.cnt ?? 0,
+      packageCount: pkRow?.cnt ?? 0,
+    };
+  });
+  return c.json(preview);
+});
+
 mikrotik.delete("/routers/:id", requirePermission("mikrotik.manage"), async (c) => {
   const user = c.get("user");
   const routerId = c.req.param("id");
+  const mode = c.req.query("mode") ?? "";
   await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [r] = await tx<{ id: string; name: string }[]>`
+      SELECT id, name FROM routers WHERE id = ${routerId}`;
+    if (!r) throw new HTTPException(404, { message: "router not found" });
+
+    const [clRow] = await tx<{ cnt: number }[]>`
+      SELECT COUNT(*)::int AS cnt FROM clients WHERE router_id = ${routerId} AND deleted_at IS NULL`;
+    if ((clRow?.cnt ?? 0) > 0) {
+      throw new HTTPException(409, {
+        message: `Cannot delete MikroTik "${r.name}": ${clRow!.cnt} client(s) are still linked to this router. Reassign or remove them first.`,
+      });
+    }
+
+    const linkedPkgs = await tx<{ package_id: string }[]>`
+      SELECT DISTINCT package_id FROM router_ppp_profiles
+      WHERE router_id = ${routerId} AND package_id IS NOT NULL`;
+    if (linkedPkgs.length > 0 && mode !== "delete_packages" && mode !== "keep_unlinked") {
+      throw new HTTPException(409, {
+        message: `MikroTik "${r.name}" has ${linkedPkgs.length} linked package(s). Choose whether to delete them or keep them marked "No MikroTik".`,
+      });
+    }
+
+    const pkgIds = linkedPkgs.map((p) => p.package_id);
+    await tx`DELETE FROM router_ppp_profiles WHERE router_id = ${routerId}`;
+    if (mode === "delete_packages" && pkgIds.length > 0) {
+      await tx`
+        DELETE FROM packages p
+        WHERE p.id = ANY(${pkgIds}::uuid[])
+          AND NOT EXISTS (SELECT 1 FROM clients cl WHERE cl.package_id = p.id)
+          AND NOT EXISTS (SELECT 1 FROM router_ppp_profiles rp WHERE rp.package_id = p.id)`;
+    }
     await tx`UPDATE clients SET router_id = NULL WHERE router_id = ${routerId}`;
     await tx`DELETE FROM routers WHERE id = ${routerId}`;
     await appendActivity(tx, user.tenantId, {
@@ -154,6 +206,7 @@ mikrotik.delete("/routers/:id", requirePermission("mikrotik.manage"), async (c) 
       action: "router.deleted",
       entity: "router",
       entityId: routerId,
+      diff: { name: r.name, mode: mode || "none", linkedPackageCount: linkedPkgs.length },
     });
   });
   return c.json({ ok: true });

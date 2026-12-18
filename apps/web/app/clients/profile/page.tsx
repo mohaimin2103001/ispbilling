@@ -477,10 +477,16 @@ export default function ClientProfilePage() {
           {/* Tidy Primary Action Bar + Scrollable ⋮ Action Menu (Part 5.2 & Part 12) */}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 16, position: "relative" }}>
             {data.client.clientType !== "vip" && data.client.clientType !== "free" && (
-              <button type="button" className="sc-btn primary" onClick={() => {
-                const pay = Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa)) / 100;
-                setAmt(String(pay)); setErr(null); setActiveModal("recharge");
-              }}>{t(lang, "rechargeBtn")}</button>
+              <button
+                type="button"
+                className="sc-btn primary"
+                disabled={data.client.status === "blocked"}
+                title={data.client.status === "blocked" ? t(lang, "blockedClientNoRechargeTitle") : undefined}
+                onClick={() => {
+                  const pay = Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa)) / 100;
+                  setAmt(String(pay)); setErr(null); setActiveModal("recharge");
+                }}
+              >{t(lang, "rechargeBtn")}</button>
             )}
             <button type="button" className="sc-btn" onClick={() => { setAmt(String(data.money.duePaisa / 100)); setPromiseDate(""); setErr(null); setActiveModal("due"); }}>{t(lang, "duePromiseTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => {
@@ -1201,6 +1207,13 @@ export default function ClientProfilePage() {
                 load(clientId!);
               } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
             }}>
+              <div className="banner" style={{ marginBottom: 10, fontSize: 12.5 }}>
+                <div>{t(lang, "transferCarryNote")}</div>
+                <div style={{ marginTop: 4 }}>
+                  {t(lang, "dueCard")}: <strong>{formatMoney(data.money.duePaisa, lang)}</strong> ·{" "}
+                  {t(lang, "advanceBucketLabel")}: <strong>{formatMoney(data.money.advancePaisa, lang)}</strong>
+                </div>
+              </div>
               <label>{t(lang, "targetResellerLabel")}
                 <select value={targetResellerId} onChange={(e) => setTargetResellerId(e.target.value)}>
                   <option value="">—</option>

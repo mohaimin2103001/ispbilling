@@ -162,6 +162,7 @@ export default function TicketsPage() {
 
   // Topics & SLA manager modal (Merchant-editable)
   const [topicModalOpen, setTopicModalOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
   const [editTopicId, setEditTopicId] = useState<string | null>(null);
   const [newTopicName, setNewTopicName] = useState("");
   const [newTopicTeam, setNewTopicTeam] = useState<string>("support");
@@ -198,6 +199,7 @@ export default function TicketsPage() {
   const [fieldEnd, setFieldEnd] = useState("12:00");
   const [fieldJobKind, setFieldJobKind] = useState<"new_connection" | "fiber_maintenance" | "fiber_cut" | "shifting" | "other">("fiber_cut");
   const [fieldMeters, setFieldMeters] = useState("0");
+  const [fieldReturned, setFieldReturned] = useState("0");
 
   // Create Client from New Connection ticket modal
   const [createClientTk, setCreateClientTk] = useState<Ticket | null>(null);
@@ -250,6 +252,7 @@ export default function TicketsPage() {
     if (cid) {
       setPreClient({ id: cid, code: pppoe ?? "", name: cname ?? cid.slice(0, 8) });
       setSelectedClientId(cid);
+      setCreateOpen(true);
     }
   }, []);
 
@@ -356,11 +359,13 @@ export default function TicketsPage() {
               ...(backupAssigneeId ? { backupAssigneeId } : {}),
               ...(companionIds.length > 0 ? { companionAssigneeIds: companionIds } : {}),
             };
-      const r = await api<{ ticketNo: string; recentTickets: unknown[] }>("/v1/merchant/tickets", {
+      const r = await api<{ ticketNo: string; recentTickets: unknown[]; frequentClientAlert?: number }>("/v1/merchant/tickets", {
         method: "POST",
         json: payload,
       });
-      setMsg(`${r.ticketNo} ${t(lang, "ticketCreatedMsg")}${r.recentTickets.length ? ` · ${t(lang, "recentTicketsMsg")} ${formatNum(r.recentTickets.length, lang)}` : ""}`);
+      const freqNote = r.frequentClientAlert && r.frequentClientAlert > 3 ? ` · ⚠️ ${t(lang, "frequentTicketNotice")} (${formatNum(r.frequentClientAlert, lang)})` : "";
+      setMsg(`${r.ticketNo} ${t(lang, "ticketCreatedMsg")}${r.recentTickets.length ? ` · ${t(lang, "recentTicketsMsg")} ${formatNum(r.recentTickets.length, lang)}` : ""}${freqNote}`);
+      setCreateOpen(false);
       form.reset();
       setBackupAssigneeId("");
       setCompanionIds([]);
@@ -539,6 +544,7 @@ export default function TicketsPage() {
           slotEnd: fieldEnd,
           jobKind: fieldJobKind,
           fiberMetersTaken: Math.max(0, Number(fieldMeters) || 0),
+          fiberMetersReturned: Math.max(0, Number(fieldReturned) || 0),
         },
       });
       setMsg(`${fieldTarget.ticketNo}: ${t(lang, "savedMsg")}`);
@@ -607,28 +613,44 @@ export default function TicketsPage() {
         <div className="stat"><div className="k">{t(lang, "breachedTicketsLabel")}</div><div className="v" style={{ color: "var(--red)" }}>{formatNum(sum.breached, lang)}</div></div>
       </div>
 
-      {/* Create Ticket Form */}
-      <form className="card form" onSubmit={create} style={{ marginBottom: 16, maxWidth: 880 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <h3 style={{ margin: 0 }}>{t(lang, "newTicketTitle")}</h3>
+      {/* Action Bar: + New Ticket (modal) & Topic/SLA Settings */}
+      <div className="toolbar" style={{ marginBottom: 14, justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button type="button" className="sc-btn primary" onClick={() => setCreateOpen(true)}>
+            + {t(lang, "newTicketTitle")}
+          </button>
           <button type="button" className="sc-btn" onClick={() => setTopicModalOpen(true)}>
             {t(lang, "ticketTopicsManageBtn")}
           </button>
         </div>
+      </div>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <button type="button" className={`sc-btn ${ticketType === "client_problem" ? "primary" : ""}`} onClick={() => setTicketType("client_problem")}>
-            {t(lang, "clientProblemType")}
-          </button>
-          <button type="button" className={`sc-btn ${ticketType === "cable_team_work" ? "primary" : ""}`} onClick={() => setTicketType("cable_team_work")}>
-            {t(lang, "cableTeamWorkType")}
-          </button>
-          <select value={ticketSource} onChange={(e) => setTicketSource(e.target.value as "staff" | "phone_call" | "new_connection")} style={{ marginLeft: "auto" }}>
-            <option value="staff">{t(lang, "ticketSourceStaff")}</option>
-            <option value="phone_call">{t(lang, "ticketSourcePhone")}</option>
-            <option value="new_connection">{t(lang, "ticketSourceNewConn")}</option>
-          </select>
-        </div>
+      {/* Create Ticket Modal / Drawer (5.4: never sits open in the middle of page) */}
+      {createOpen && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(780px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+            <form className="form" onSubmit={create}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h3 style={{ margin: 0 }}>{t(lang, "newTicketTitle")}</h3>
+                <button type="button" className="sc-btn" onClick={() => setCreateOpen(false)} aria-label={t(lang, "cancel")}>×</button>
+              </div>
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <button type="button" className={`sc-btn ${ticketType === "client_problem" ? "primary" : ""}`} onClick={() => setTicketType("client_problem")}>
+                  {t(lang, "clientProblemType")}
+                </button>
+                <button type="button" className={`sc-btn ${ticketType === "cable_team_work" ? "primary" : ""}`} onClick={() => setTicketType("cable_team_work")}>
+                  {t(lang, "cableTeamWorkType")}
+                </button>
+                <label style={{ marginLeft: "auto", display: "inline-flex", flexDirection: "row", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+                  <span>{t(lang, "ticketChannelLabel")}:</span>
+                  <select value={ticketSource} onChange={(e) => setTicketSource(e.target.value as "staff" | "phone_call" | "new_connection")}>
+                    <option value="staff">{t(lang, "ticketSourceStaff")}</option>
+                    <option value="phone_call">{t(lang, "ticketSourcePhone")}</option>
+                    <option value="new_connection">{t(lang, "ticketSourceNewConn")}</option>
+                  </select>
+                </label>
+              </div>
 
         <div className="wiz-grid">
           <label>{t(lang, "customerKindLabel")}
@@ -807,8 +829,14 @@ export default function TicketsPage() {
           </label>
         </div>
 
-        <button className="sc-btn primary" type="submit">{t(lang, "createBtn")}</button>
-      </form>
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+          <button type="button" className="sc-btn" onClick={() => setCreateOpen(false)}>{t(lang, "cancel")}</button>
+          <button className="sc-btn primary" type="submit">{t(lang, "createBtn")}</button>
+        </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {error && <div className="error" style={{ marginBottom: 12 }}>{error}</div>}
@@ -932,6 +960,8 @@ export default function TicketsPage() {
                     <button type="button" className="sc-btn" onClick={() => void openDetailDrawer(tk)}>{t(lang, "editBtn")}</button>
                     <button type="button" className="sc-btn" onClick={() => {
                       setFieldTarget(tk);
+                      setFieldMeters("0");
+                      setFieldReturned("0");
                       setFieldJobKind(tk.isFiberCut ? "fiber_cut" : tk.isNewConnection ? "new_connection" : "fiber_maintenance");
                       if (staff.data?.items?.[0]) setFieldTechId(staff.data.items[0].id);
                     }}>
@@ -1065,6 +1095,7 @@ export default function TicketsPage() {
               <div className="wiz-grid">
                 <label>{t(lang, "dateLabel")}<input type="date" required value={fieldDate} onChange={(e) => setFieldDate(e.target.value)} /></label>
                 <label>{t(lang, "fiberTakenLabel")}<input type="number" min={0} value={fieldMeters} onChange={(e) => setFieldMeters(e.target.value)} /></label>
+                <label>{t(lang, "fiberReturnedLabel")}<input type="number" min={0} value={fieldReturned} onChange={(e) => setFieldReturned(e.target.value)} /></label>
               </div>
               <div className="wiz-grid">
                 <label>{t(lang, "startTimeLabel")}<input type="time" required value={fieldStart} onChange={(e) => setFieldStart(e.target.value)} /></label>

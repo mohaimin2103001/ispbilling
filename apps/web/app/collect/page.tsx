@@ -1,5 +1,5 @@
 "use client";
-import { formatDateTime, formatMoney, formatNum } from "../../lib/format";
+import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { DateInput } from "../../components/DateInput";
@@ -77,9 +77,11 @@ export default function TotalCollectionPage() {
 
   // Coupon modal
   const [showCoupons, setShowCoupons] = useState(false);
-  const [coupons, setCoupons] = useState<{ id: string; code: string; discountPaisa: number; active: boolean }[]>([]);
+  const [coupons, setCoupons] = useState<{ id: string; code: string; discountPaisa: number; minBillPaisa: number; expiresAt: string | null; active: boolean }[]>([]);
   const [cpnCode, setCpnCode] = useState("");
   const [cpnDisc, setCpnDisc] = useState("");
+  const [cpnMinBill, setCpnMinBill] = useState("0");
+  const [cpnExpires, setCpnExpires] = useState("");
 
   const canRefEdit = me?.role === "merchant" || me?.permissions.includes("payment.reference_edit");
 
@@ -452,28 +454,72 @@ export default function TotalCollectionPage() {
       )}
       {showCoupons && (
         <div className="modal-backdrop">
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" style={{ width: "min(540px, 96vw)", maxHeight: "88vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
               <h3 style={{ margin: 0 }}>{t(lang, "couponCodeLabel")}</h3>
               <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowCoupons(false)} aria-label={t(lang, "cancel")}>×</button>
             </div>
             <form
-              className="toolbar"
-              style={{ marginTop: 10 }}
+              className="form"
+              style={{ marginTop: 10, marginBottom: 14 }}
               onSubmit={async (e) => {
                 e.preventDefault();
-                await api("/v1/merchant/billing/coupons", { method: "POST", json: { code: cpnCode, discountTaka: Number(cpnDisc) } });
-                setCpnCode(""); setCpnDisc("");
+                await api("/v1/merchant/billing/coupons", {
+                  method: "POST",
+                  json: {
+                    code: cpnCode.trim(),
+                    discountTaka: Number(cpnDisc),
+                    minBillTaka: Math.max(0, Number(cpnMinBill || 0)),
+                    ...(cpnExpires ? { expiresAt: cpnExpires } : {}),
+                  },
+                });
+                setCpnCode(""); setCpnDisc(""); setCpnMinBill("0"); setCpnExpires("");
                 api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {});
               }}
             >
-              <input required placeholder={t(lang, "couponCodePlaceholder")} value={cpnCode} onChange={(e) => setCpnCode(e.target.value)} />
-              <input required type="number" min={1} placeholder="৳" value={cpnDisc} onChange={(e) => setCpnDisc(e.target.value)} />
-              <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              <div className="wiz-grid">
+                <label>{t(lang, "couponCodeFieldLabel")}
+                  <input required placeholder={t(lang, "couponCodePlaceholder")} value={cpnCode} onChange={(e) => setCpnCode(e.target.value)} />
+                </label>
+                <label>{t(lang, "couponDiscountFieldLabel")}
+                  <input required type="number" min={1} placeholder="100" value={cpnDisc} onChange={(e) => setCpnDisc(e.target.value)} />
+                </label>
+              </div>
+              <div className="wiz-grid">
+                <label>{t(lang, "couponMinBillFieldLabel")}
+                  <input type="number" min={0} value={cpnMinBill} onChange={(e) => setCpnMinBill(e.target.value)} />
+                </label>
+                <label>{t(lang, "couponExpiresFieldLabel")}
+                  <DateInput value={cpnExpires} onChange={setCpnExpires} />
+                </label>
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
             </form>
             {coupons.map((c) => (
-              <div key={c.id} style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", borderTop: "1px solid var(--line)" }}>
-                <code>{c.code}</code><strong>{formatMoney(c.discountPaisa, lang)}</strong>
+              <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "8px 0", borderTop: "1px solid var(--line)" }}>
+                <div>
+                  <code>{c.code}</code>{" "}
+                  <strong>{formatMoney(c.discountPaisa, lang)}</strong>
+                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                    {t(lang, "couponMinBillFieldLabel")}: {formatMoney(c.minBillPaisa ?? 0, lang)} · {t(lang, "couponExpiresFieldLabel")}: {formatDisplayDate(c.expiresAt, lang)}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <span className={`pill ${c.active ? "green" : "gray"}`}>{formatStatusLabel(c.active ? "active" : "inactive", lang)}</span>
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    style={{ fontSize: 11.5, padding: "3px 8px" }}
+                    onClick={async () => {
+                      await api(`/v1/merchant/billing/coupons/${c.id}`, { method: "PATCH", json: { active: !c.active } });
+                      api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {});
+                    }}
+                  >
+                    {c.active ? t(lang, "deactivateBtn") : t(lang, "activateBtn")}
+                  </button>
+                </div>
               </div>
             ))}
           </div>

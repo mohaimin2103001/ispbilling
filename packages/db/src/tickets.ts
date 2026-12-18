@@ -181,7 +181,30 @@ export async function createTicket(
     entityId: t!.id,
     diff: { ticketNo, topicId: input.topicId, team: effectiveTeam, priority: prio, customerKind: custKind, isFiberCut: fiberCut, areaLocation: input.areaLocation ?? null },
   });
-  return { id: t!.id, ticketNo, recentTickets: recent };
+
+  // Item 4: Notify Merchant when the same client has >3 tickets in the last 30 days
+  let frequentClientAlert = 0;
+  if (input.clientId && recent.length >= 3) {
+    const total30d = recent.length + 1;
+    frequentClientAlert = total30d;
+    const [cl] = await tx<{ code: string; name: string }[]>`SELECT code, name FROM clients WHERE id = ${input.clientId}`;
+    const merchants = await tx<{ id: string }[]>`SELECT id FROM users WHERE tenant_id = ${tenantId} AND role = 'merchant' AND active = true`;
+    const alertMsg = `Alert: Client ${cl?.name ?? input.clientId} (${cl?.code ?? ""}) has ${total30d} tickets in the last 30 days`;
+    for (const m of merchants) {
+      await tx`
+        INSERT INTO employee_notifications (tenant_id, employee_id, actor_id, kind, amount_paisa, message)
+        VALUES (${tenantId}, ${m.id}, ${actorId}, 'frequent_tickets', 0, ${alertMsg})`;
+    }
+    await appendActivity(tx, tenantId, {
+      actorId,
+      action: "ticket.repeat_client_alert",
+      entity: "client",
+      entityId: input.clientId,
+      diff: { ticketNo, countLast30d: total30d },
+    });
+  }
+
+  return { id: t!.id, ticketNo, recentTickets: recent, frequentClientAlert };
 }
 
 export async function addTicketMessage(tx: Tx, tenantId: string, actorId: string | null, ticketId: string, kind: "reply" | "internal", body: string) {

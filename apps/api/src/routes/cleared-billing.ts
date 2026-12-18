@@ -373,7 +373,7 @@ clearedBilling.get("/due", requirePermission("billing.view"), async (c) => {
 
   const items = rows.map((r) => {
     const d = Number(r["overdueDays"] ?? 0);
-    const bucket = d <= 7 ? "1_7" : d <= 30 ? "8_30" : "30_plus";
+    const bucket = d <= 0 ? "current" : d <= 7 ? "1_7" : d <= 30 ? "8_30" : "30_plus";
     return {
       ...sanitizeForReseller(user, r),
       duePaisa: Number(r["duePaisa"] ?? 0),

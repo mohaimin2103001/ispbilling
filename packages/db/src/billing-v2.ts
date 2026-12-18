@@ -102,6 +102,9 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
     WHERE c.id = ${p.clientId} AND c.tenant_id = ${p.tenantId} AND c.deleted_at IS NULL
     FOR UPDATE`;
   if (!client) throw new Error("client not found");
+  if (client.is_blocked && p.mode !== "due") {
+    throw new Error("Client is Blocked/Locked — Merchant must unblock before recharging");
+  }
 
   const monthlyBillPaisa = Math.max(0, Number(client.price_paisa) - Number(client.discount_paisa) - (p.discountPaisa ?? 0));
   if ((p.discountPaisa ?? 0) > Math.max(0, Number(client.price_paisa) - Number(client.discount_paisa))) {
@@ -893,6 +896,9 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     WHERE c.id = ${p.clientId} AND c.tenant_id = ${p.tenantId} AND c.deleted_at IS NULL
     FOR UPDATE OF c`;
   if (!cl) throw new Error("client not found");
+  if (cl.is_blocked) {
+    throw new Error("Client is Blocked/Locked — Merchant must unblock before recharging");
+  }
 
   const [tConf] = await tx<{ partial_due_cap_paisa: string }[]>`
     SELECT partial_due_cap_paisa FROM tenants WHERE id = ${p.tenantId}`;

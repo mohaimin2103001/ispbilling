@@ -87,7 +87,7 @@ describe("Dashboard & Branch Rules — Acceptance Tests", () => {
     const dueList = await call("GET", "/v1/merchant/clients?status=due", { token });
     expect(dueList.status).toBe(200);
     expect(dueList.json.items.length).toBeGreaterThan(0);
-    expect(dueList.json.items.every((c: any) => Number(c.duePaisa) > 0 && c.status !== "expired")).toBe(true);
+    expect(dueList.json.items.every((c: any) => Number(c.duePaisa) > 0 && c.clientType !== "free" && c.status !== "inactive")).toBe(true);
   });
 
   it("enforces employee branch permissions, manual branch entry, and Global Search without switching branch", async () => {

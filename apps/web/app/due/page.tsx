@@ -121,6 +121,8 @@ function BillingDueInner() {
   const [repCollector, setRepCollector] = useState("");
   const [repClientType, setRepClientType] = useState("");
   const [repData, setRepData] = useState<{ count: number; totalAmountPaisa: number; totalDiscountPaisa: number; items: { id: string; receivedAt: string; clientCode: string; clientName: string; phone?: string | null; pppoeUsername: string | null; method: string; amountPaisa: number; discountPaisa: number; billPaisa: number; duePaisa: number; receivedByName: string; popName: string | null; zoneName: string | null; areaName: string | null }[] } | null>(null);
+  const [repMonth, setRepMonth] = useState("");
+  const [repCols, setRepCols] = useState<string[]>(["date", "client", "pppoe", "phone", "method", "bill", "due", "amount", "discount", "receivedBy"]);
   const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
   const [zones, setZones] = useState<{ id: string; popId: string; name: string }[]>([]);
   const [areas, setAreas] = useState<{ id: string; zoneId: string; name: string }[]>([]);
@@ -313,6 +315,14 @@ function BillingDueInner() {
   const resellerPayPaisa = Math.max(0, Math.round((Number(resellerPayAmt) || 0) * 100));
   const resellerNewDue = payReseller ? Math.max(0, payReseller.duePaisa - resellerPayPaisa) : 0;
 
+  const bucketLabel = (bucket: string) => {
+    if (bucket === "current") return t(lang, "dueTodayLabel");
+    if (bucket === "1_7") return `${formatNum("1", lang)}–${formatNum("7", lang)} ${t(lang, "daysWord")}`;
+    if (bucket === "8_30") return `${formatNum("8", lang)}–${formatNum("30", lang)} ${t(lang, "daysWord")}`;
+    if (bucket === "30_plus") return `${formatNum("30", lang)}+ ${t(lang, "daysWord")}`;
+    return bucket;
+  };
+
   const renderDueTable = (rows: DueRow[], title: string, subtotalPaisa: number) => (
     <div className="card" style={{ marginBottom: 16 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
@@ -346,7 +356,7 @@ function BillingDueInner() {
                 <td>{c.pppoeUsername || "—"}</td>
                 <td>{c.phone || "—"}</td>
                 <td style={{ color: "var(--red)", fontWeight: 700 }}>{formatMoney(c.duePaisa, lang)}</td>
-                <td>{formatNum(c.overdueDays, lang)} <span className="pill amber">{c.ageingBucket}</span></td>
+                <td>{formatNum(c.overdueDays, lang)} <span className="pill amber">{bucketLabel(c.ageingBucket)}</span></td>
                 <td>{formatDisplayDate(c.promiseUntil, lang)}</td>
                 <td>
                   <div style={{ display: "flex", gap: 6, width: 215 }}>
@@ -364,6 +374,8 @@ function BillingDueInner() {
                         type="button"
                         className="sc-btn primary"
                         style={{ flex: 1 }}
+                        disabled={c.status === "blocked"}
+                        title={c.status === "blocked" ? t(lang, "blockedClientNoRechargeTitle") : undefined}
                         onClick={() => setRechargeTarget(c)}
                       >
                         {t(lang, "rechargeBtn")}
@@ -679,6 +691,23 @@ function BillingDueInner() {
         <div className="card">
           <h3>{t(lang, "clientReportFilterTab")}</h3>
           <div className="wiz-grid" style={{ marginTop: 10, marginBottom: 12 }}>
+            <label>{t(lang, "regenerationMonthLabel")}
+              <input
+                type="month"
+                value={repMonth}
+                onChange={(e) => {
+                  const m = e.target.value;
+                  setRepMonth(m);
+                  if (m && /^\d{4}-\d{2}$/.test(m)) {
+                    const y = Number(m.slice(0, 4));
+                    const mo = Number(m.slice(5, 7));
+                    const lastDay = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+                    setRepBillFrom(`${m}-01`);
+                    setRepBillTo(`${m}-${String(lastDay).padStart(2, "0")}`);
+                  }
+                }}
+              />
+            </label>
             <label>{t(lang, "dateCol")} ({t(lang, "fromPrefix")})<DateInput value={repBillFrom} onChange={setRepBillFrom} /></label>
             <label>{t(lang, "expireDate")}<DateInput value={repBillTo} onChange={setRepBillTo} /></label>
             <label>{t(lang, "billingSystemLabel")}
@@ -750,16 +779,76 @@ function BillingDueInner() {
               </select>
             </label>
           </div>
-          <div className="toolbar">
+          <div className="toolbar" style={{ flexWrap: "wrap", gap: 8 }}>
             <input type="number" placeholder="Min Amount (৳)" value={repMinAmt} onChange={(e) => setRepMinAmt(e.target.value)} style={{ maxWidth: 160 }} />
             <input type="number" placeholder="Max Amount (৳)" value={repMaxAmt} onChange={(e) => setRepMaxAmt(e.target.value)} style={{ maxWidth: 160 }} />
             <button type="button" className="sc-btn primary" onClick={loadClientReports}>{t(lang, "save")}</button>
             <button type="button" className="sc-btn" onClick={() => {
-              setRepBillFrom(""); setRepBillTo(""); setRepBillingType(""); setRepBillType(""); setRepMethod("");
+              setRepMonth(""); setRepBillFrom(""); setRepBillTo(""); setRepBillingType(""); setRepBillType(""); setRepMethod("");
               setRepDiscount(""); setRepMinAmt(""); setRepMaxAmt(""); setRepPopId(""); setRepZoneId("");
               setRepAreaId(""); setRepBoxId(""); setRepCollector(""); setRepClientType("");
               setTimeout(loadClientReports, 50);
             }}>{t(lang, "resetFiltersBtn")}</button>
+            {me?.role === "merchant" && repData && repData.items.length > 0 && (() => {
+              const allCols: { key: string; label: string; getVal: (r: NonNullable<typeof repData>["items"][0]) => string }[] = [
+                { key: "date", label: t(lang, "dateCol"), getVal: (r) => formatDisplayDate(r.receivedAt, lang) },
+                { key: "client", label: t(lang, "clientNameCol"), getVal: (r) => `${r.clientName} (${r.clientCode})` },
+                { key: "pppoe", label: "PPPoE", getVal: (r) => r.pppoeUsername || "—" },
+                { key: "phone", label: t(lang, "phone"), getVal: (r) => r.phone || "—" },
+                { key: "method", label: t(lang, "methodCol"), getVal: (r) => r.method },
+                { key: "bill", label: t(lang, "billBucketLabel"), getVal: (r) => String(Math.round(r.billPaisa / 100)) },
+                { key: "due", label: t(lang, "dueCol"), getVal: (r) => String(Math.round(r.duePaisa / 100)) },
+                { key: "amount", label: t(lang, "amountTakaLabel"), getVal: (r) => String(Math.round(r.amountPaisa / 100)) },
+                { key: "discount", label: t(lang, "discountTitle"), getVal: (r) => String(Math.round(r.discountPaisa / 100)) },
+                { key: "zone", label: t(lang, "zoneCol"), getVal: (r) => [r.popName, r.zoneName, r.areaName].filter(Boolean).join(" / ") || "—" },
+                { key: "receivedBy", label: t(lang, "receivedByCol"), getVal: (r) => r.receivedByName },
+              ];
+              const activeCols = allCols.filter((c) => repCols.includes(c.key));
+              const downloadReport = (ext: "csv" | "xls") => {
+                const cols = activeCols.length > 0 ? activeCols : allCols;
+                const esc = (s: string) => `"${String(s).replace(/"/g, '""')}"`;
+                const lines = [cols.map((c) => esc(c.label)).join(","), ...repData.items.map((r) => cols.map((c) => esc(c.getVal(r))).join(","))];
+                const blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: ext === "xls" ? "application/vnd.ms-excel;charset=utf-8;" : "text/csv;charset=utf-8;" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = `client-report-${repMonth || repBillFrom || "all"}.${ext}`;
+                a.click();
+                URL.revokeObjectURL(url);
+              };
+              return (
+                <>
+                  <button type="button" className="sc-btn" onClick={() => downloadReport("csv")}>⬇ {t(lang, "exportCsvBtn")}</button>
+                  <button type="button" className="sc-btn" onClick={() => downloadReport("xls")}>⬇ {t(lang, "exportExcelBtn")}</button>
+                  <button type="button" className="sc-btn" onClick={() => window.print()}>🖨 {t(lang, "exportPdfBtn")}</button>
+                </>
+              );
+            })()}
+          </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", fontSize: 12, marginTop: 10, marginBottom: 10 }}>
+            <strong>{t(lang, "selectColumnsLabel")}:</strong>
+            {[
+              { key: "date", label: t(lang, "dateCol") },
+              { key: "client", label: t(lang, "clientNameCol") },
+              { key: "pppoe", label: "PPPoE" },
+              { key: "phone", label: t(lang, "phone") },
+              { key: "method", label: t(lang, "methodCol") },
+              { key: "bill", label: t(lang, "billBucketLabel") },
+              { key: "due", label: t(lang, "dueCol") },
+              { key: "amount", label: t(lang, "amountTakaLabel") },
+              { key: "discount", label: t(lang, "discountTitle") },
+              { key: "zone", label: t(lang, "zoneCol") },
+              { key: "receivedBy", label: t(lang, "receivedByCol") },
+            ].map((col) => (
+              <label key={col.key} style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={repCols.includes(col.key)}
+                  onChange={() => setRepCols((prev) => prev.includes(col.key) ? prev.filter((k) => k !== col.key) : [...prev, col.key])}
+                />
+                <span>{col.label}</span>
+              </label>
+            ))}
           </div>
           {repData && (
             <>
@@ -768,18 +857,35 @@ function BillingDueInner() {
               </div>
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "clientNameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "methodCol")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "discountTitle")}</th><th>{t(lang, "receivedByCol")}</th></tr></thead>
+                  <thead>
+                    <tr>
+                      {repCols.includes("date") && <th>{t(lang, "dateCol")}</th>}
+                      {repCols.includes("client") && <th>{t(lang, "clientNameCol")}</th>}
+                      {repCols.includes("pppoe") && <th>PPPoE</th>}
+                      {repCols.includes("phone") && <th>{t(lang, "phone")}</th>}
+                      {repCols.includes("method") && <th>{t(lang, "methodCol")}</th>}
+                      {repCols.includes("bill") && <th>{t(lang, "billBucketLabel")}</th>}
+                      {repCols.includes("due") && <th>{t(lang, "dueCol")}</th>}
+                      {repCols.includes("amount") && <th>{t(lang, "amountTakaLabel")}</th>}
+                      {repCols.includes("discount") && <th>{t(lang, "discountTitle")}</th>}
+                      {repCols.includes("zone") && <th>{t(lang, "zoneCol")}</th>}
+                      {repCols.includes("receivedBy") && <th>{t(lang, "receivedByCol")}</th>}
+                    </tr>
+                  </thead>
                   <tbody>
                     {repData.items.map((r) => (
                       <tr key={r.id}>
-                        <td>{formatDisplayDate(r.receivedAt, lang)}</td>
-                        <td>{r.clientName} ({r.clientCode})</td>
-                        <td>{r.pppoeUsername || "—"}</td>
-                        <td>{r.phone || "—"}</td>
-                        <td>{r.method}</td>
-                        <td><strong>{formatMoney(r.amountPaisa, lang)}</strong></td>
-                        <td>{formatMoney(r.discountPaisa, lang)}</td>
-                        <td>{r.receivedByName}</td>
+                        {repCols.includes("date") && <td>{formatDisplayDate(r.receivedAt, lang)}</td>}
+                        {repCols.includes("client") && <td>{r.clientName} ({r.clientCode})</td>}
+                        {repCols.includes("pppoe") && <td>{r.pppoeUsername || "—"}</td>}
+                        {repCols.includes("phone") && <td>{r.phone || "—"}</td>}
+                        {repCols.includes("method") && <td>{r.method}</td>}
+                        {repCols.includes("bill") && <td>{formatMoney(r.billPaisa, lang)}</td>}
+                        {repCols.includes("due") && <td>{formatMoney(r.duePaisa, lang)}</td>}
+                        {repCols.includes("amount") && <td><strong>{formatMoney(r.amountPaisa, lang)}</strong></td>}
+                        {repCols.includes("discount") && <td>{formatMoney(r.discountPaisa, lang)}</td>}
+                        {repCols.includes("zone") && <td>{[r.popName, r.zoneName, r.areaName].filter(Boolean).join(" / ") || "—"}</td>}
+                        {repCols.includes("receivedBy") && <td>{r.receivedByName}</td>}
                       </tr>
                     ))}
                   </tbody>

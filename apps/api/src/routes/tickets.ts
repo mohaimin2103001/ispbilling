@@ -1,5 +1,5 @@
 import { hashPassword } from "@isp/crypto";
-import { addTicketMessage, appendActivity, assignTicket, createTicket, setTicketStatus, syncClientFiberInventory, tenantTx } from "@isp/db";
+import { addTicketMessage, appendActivity, applyFieldJobFiberStock, assignTicket, createTicket, setTicketStatus, syncClientFiberInventory, tenantTx } from "@isp/db";
 import { slaStatus } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -497,13 +497,14 @@ tickets.post(
     slotEnd: z.string().regex(/^\d{2}:\d{2}$/).default("12:00"),
     jobKind: z.enum(["new_connection", "fiber_maintenance", "fiber_cut", "shifting", "other"]).default("fiber_cut"),
     fiberMetersTaken: z.number().nonnegative().default(0),
+    fiberMetersReturned: z.number().nonnegative().default(0),
     notes: z.string().max(300).optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const id = c.req.param("id");
     const b = c.req.valid("json");
-    const scheduleId = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const [tk] = await tx<{
         id: string; ticket_no: string; subject: string; client_id: string | null;
         applicant_address: string | null; applicant_phone: string | null;
@@ -523,28 +524,46 @@ tickets.post(
         clPhone = cl?.phone ?? clPhone;
         clMap = cl?.google_maps_link ?? clMap;
       }
+      const title = `${tk.ticket_no}: ${tk.subject}`;
       const [fs] = await tx<{ id: string }[]>`
         INSERT INTO field_schedules (
           tenant_id, technician_id, client_id, ticket_id, job_kind, scheduled_date,
-          slot_start, slot_end, title, address, phone, map_link, fiber_meters_taken, notes, created_by
+          slot_start, slot_end, title, address, phone, map_link, fiber_meters_taken, fiber_meters_returned, notes, created_by
         )
         VALUES (
           ${user.tenantId}, ${b.technicianId}, ${tk.client_id}, ${id}, ${b.jobKind}, ${b.scheduledDate}::date,
-          ${b.slotStart}::time, ${b.slotEnd}::time, ${`${tk.ticket_no}: ${tk.subject}`},
-          ${clAddr ?? null}, ${clPhone ?? null}, ${clMap ?? null}, ${b.fiberMetersTaken}, ${b.notes ?? null}, ${user.userId}
+          ${b.slotStart}::time, ${b.slotEnd}::time, ${title},
+          ${clAddr ?? null}, ${clPhone ?? null}, ${clMap ?? null}, ${b.fiberMetersTaken}, ${b.fiberMetersReturned}, ${b.notes ?? null}, ${user.userId}
         )
         RETURNING id`;
+      const stock = await applyFieldJobFiberStock(tx, user.tenantId, user.userId, {
+        technicianId: b.technicianId,
+        clientId: tk.client_id,
+        ticketId: id,
+        address: clAddr ?? null,
+        title,
+        takenMeters: b.fiberMetersTaken,
+        returnedMeters: b.fiberMetersReturned,
+      });
       await tx`UPDATE tickets SET handoff_schedule_id = ${fs!.id}, status = CASE WHEN status = 'open' THEN 'in_progress' ELSE status END WHERE id = ${id}`;
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "ticket.assigned_to_field",
         entity: "ticket",
         entityId: id,
-        diff: { scheduleId: fs!.id, technicianId: b.technicianId, jobKind: b.jobKind },
+        diff: {
+          scheduleId: fs!.id,
+          technicianId: b.technicianId,
+          jobKind: b.jobKind,
+          fiberMetersTaken: b.fiberMetersTaken,
+          fiberMetersReturned: b.fiberMetersReturned,
+          stockBefore: stock.stockBefore,
+          stockAfter: stock.stockAfter,
+        },
       });
-      return fs!.id;
+      return { scheduleId: fs!.id, ...stock };
     });
-    return c.json({ ok: true, scheduleId }, 201);
+    return c.json({ ok: true, ...out }, 201);
   },
 );
 

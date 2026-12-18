@@ -7,7 +7,7 @@ import { api } from "../../lib/api";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type DictKey } from "../../lib/i18n";
 
-type SettingsTab = "profile" | "package" | "user_limit" | "invoice" | "payment" | "currency" | "language_country" | "telegram" | "white_label" | "extra";
+type SettingsTab = "profile" | "package" | "user_limit" | "invoice" | "payment" | "currency" | "language_country" | "telegram" | "white_label" | "asset_categories" | "extra";
 
 interface AccountPlanPayload {
   planName: string;
@@ -116,8 +116,11 @@ function SettingsInner() {
   const [promiseDaysCap, setPromiseDaysCap] = useState(5);
   const [ownerPromiseDays, setOwnerPromiseDays] = useState(0);
 
-  // Extra Services
+  // Extra Services + Asset Categories (5.6)
   const [extras, setExtras] = useState<{ code: string; name: string; description: string; pricePaisa: number; billingCycle: string; stackable: boolean; active: boolean; quantity: number }[]>([]);
+  const [assetCats, setAssetCats] = useState<{ id: string; name: string; usefulLifeYears: number }[]>([]);
+  const [newAssetCatName, setNewAssetCatName] = useState("");
+  const [newAssetCatLife, setNewAssetCatLife] = useState("5");
 
   const loadAll = useCallback(() => {
     if (me?.role === "merchant") {
@@ -154,6 +157,7 @@ function SettingsInner() {
           setWlCustomDomain(wl.customDomain ?? "");
           setWlSubdomainSlug(wl.subdomainSlug ?? "");
         }).catch(() => {});
+      api<{ items: typeof assetCats }>("/v1/merchant/assets/categories").then((r) => setAssetCats(r.items ?? [])).catch(() => {});
     }
     api<{ gatewayAccessEnabled: boolean; gateways: GatewayRow[]; sendMoneyNumbers: SendMoneyRow[] }>("/v1/merchant/settings/payment")
       .then((r) => { setGatewayAccess(r.gatewayAccessEnabled); setGateways(r.gateways); setSendNumbers(r.sendMoneyNumbers); })
@@ -198,6 +202,7 @@ function SettingsInner() {
       language_country: "language_country",
       telegram: "telegram",
       white_label: "white_label",
+      asset_categories: "asset_categories",
       extra: "extra",
     };
     const next = mapped[qTab];
@@ -219,6 +224,7 @@ function SettingsInner() {
     { key: "language_country", labelKey: "tabLanguageCountry" },
     { key: "telegram", labelKey: "telegramSettingsTitle", merchantOnly: true },
     { key: "white_label", labelKey: "whiteLabelTitle", merchantOnly: true },
+    { key: "asset_categories", labelKey: "assetCategoriesTab", merchantOnly: true },
     { key: "extra", labelKey: "tabExtra" },
   ];
   const visibleSections = sections.filter((s) => !s.merchantOnly || isMerchant);
@@ -762,6 +768,64 @@ function SettingsInner() {
               </label>
               <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
             </form>
+          )}
+
+          {/* Asset Categories Manager (5.6) */}
+          {tab === "asset_categories" && (
+            <div className="card" style={{ display: "grid", gap: 12 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "assetCategoriesTab")}</h3>
+              <form
+                className="toolbar"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!newAssetCatName.trim()) return;
+                  setErr(null);
+                  try {
+                    await api("/v1/merchant/assets/categories", {
+                      method: "POST",
+                      json: { name: newAssetCatName.trim(), usefulLifeYears: Math.max(0.5, Number(newAssetCatLife) || 5) },
+                    });
+                    setNewAssetCatName("");
+                    setNewAssetCatLife("5");
+                    setMsg(t(lang, "savedMsg"));
+                    loadAll();
+                  } catch (ex) {
+                    setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+                  }
+                }}
+              >
+                <input required placeholder={t(lang, "nameCol")} value={newAssetCatName} onChange={(e) => setNewAssetCatName(e.target.value)} />
+                <input type="number" min={0.5} max={50} step={0.5} value={newAssetCatLife} onChange={(e) => setNewAssetCatLife(e.target.value)} style={{ maxWidth: 110 }} />
+                <button type="submit" className="sc-btn primary">{t(lang, "addBtn")}</button>
+              </form>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>{t(lang, "nameCol")}</th><th>{t(lang, "usefulLifeYearsLabel")}</th><th /></tr></thead>
+                  <tbody>
+                    {assetCats.map((ac) => (
+                      <tr key={ac.id}>
+                        <td><strong>{ac.name}</strong></td>
+                        <td>{formatNum(ac.usefulLifeYears, lang)}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="sc-btn danger"
+                            onClick={async () => {
+                              if (!window.confirm(`${t(lang, "deleteBtn")}: ${ac.name}?`)) return;
+                              await api(`/v1/merchant/assets/categories/${ac.id}`, { method: "DELETE" });
+                              loadAll();
+                            }}
+                          >
+                            {t(lang, "deleteBtn")}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {assetCats.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           )}
 
           {/* 8. Extra Services */}

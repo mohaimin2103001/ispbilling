@@ -59,7 +59,7 @@ export default function CallCenterPage() {
   const [matches, setMatches] = useState<MatchedClient[]>([]);
   const [selectedMatchIdx, setSelectedMatchIdx] = useState(0);
   const [pendingFollowUps, setPendingFollowUps] = useState(0);
-  const [simPhone, setSimPhone] = useState("01711000002");
+  const [simPhone, setSimPhone] = useState("");
   const [simExt, setSimExt] = useState("101");
 
   // Calls & Reports
@@ -248,7 +248,7 @@ export default function CallCenterPage() {
               {t(lang, "ctiScreenPopHint")}
             </p>
             <div className="toolbar">
-              <input value={simPhone} onChange={(e) => setSimPhone(e.target.value)} placeholder={t(lang, "phone")} />
+              <input value={simPhone} onChange={(e) => setSimPhone(e.target.value)} placeholder="017XXXXXXXX" />
               <input value={simExt} onChange={(e) => setSimExt(e.target.value)} placeholder={t(lang, "ctiExtNumberLabel")} style={{ maxWidth: 120 }} />
               <button type="button" className="sc-btn primary" onClick={simulateIncoming}>
                 📞 {t(lang, "ctiSimulateRingBtn")}

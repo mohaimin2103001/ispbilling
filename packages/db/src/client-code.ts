@@ -148,6 +148,22 @@ export async function isClientMacNoMikrotik(
   return Boolean(rp?.is_mac_partner && !rp?.has_own_mikrotik);
 }
 
+async function ensureFiberMeterItem(tx: Tx, tenantId: string): Promise<{ id: string } | null> {
+  let [item] = await tx<{ id: string }[]>`
+    SELECT id FROM item_types
+    WHERE tenant_id = ${tenantId} AND unit = 'meter'
+    ORDER BY (CASE WHEN lower(name) LIKE '%fiber%' THEN 0 ELSE 1 END), created_at ASC
+    LIMIT 1`;
+  if (!item) {
+    [item] = await tx<{ id: string }[]>`
+      INSERT INTO item_types (tenant_id, name, unit, low_stock_at)
+      VALUES (${tenantId}, 'Optical Drop Fiber', 'meter', 50)
+      ON CONFLICT (tenant_id, parent_id, name) DO UPDATE SET unit = 'meter'
+      RETURNING id`;
+  }
+  return item ?? null;
+}
+
 /**
  * Part 8.3 & Part 14: Keeps existing Inventory Drop Fiber meter ledger in sync with client.fiber_meters_used.
  * Adding meters deducts from inventory ('issue'); lowering or resetting to 0 returns unused meters ('return').
@@ -165,19 +181,7 @@ export async function syncClientFiberInventory(
   const diff = Number((newM - oldM).toFixed(3));
   if (diff === 0) return { deltaMeters: 0, itemTypeId: null };
 
-  // Find a fiber meter item type in existing inventory (or create default "Drop Fiber" meter item if tenant has none)
-  let [item] = await tx<{ id: string }[]>`
-    SELECT id FROM item_types
-    WHERE tenant_id = ${tenantId} AND unit = 'meter'
-    ORDER BY (CASE WHEN lower(name) LIKE '%fiber%' THEN 0 ELSE 1 END), created_at ASC
-    LIMIT 1`;
-  if (!item) {
-    [item] = await tx<{ id: string }[]>`
-      INSERT INTO item_types (tenant_id, name, unit, low_stock_at)
-      VALUES (${tenantId}, 'Optical Drop Fiber', 'meter', 50)
-      ON CONFLICT (tenant_id, parent_id, name) DO UPDATE SET unit = 'meter'
-      RETURNING id`;
-  }
+  const item = await ensureFiberMeterItem(tx, tenantId);
   if (!item) return { deltaMeters: 0, itemTypeId: null };
 
   if (diff > 0) {
@@ -210,6 +214,86 @@ export async function syncClientFiberInventory(
     }
   }
   return { deltaMeters: diff, itemTypeId: item.id };
+}
+
+/**
+ * Shared stock ledger + client profile fiber meter update for Field Schedule & Ticket Assign-to-Field (4.4).
+ * Applies returns before issues (e.g., shifting: 70m old returned, 100m new taken) and updates client.fiber_meters_used.
+ */
+export async function applyFieldJobFiberStock(
+  tx: Tx,
+  tenantId: string,
+  actorId: string | null,
+  opts: {
+    technicianId: string;
+    clientId?: string | null;
+    ticketId?: string | null;
+    address?: string | null;
+    title: string;
+    takenMeters?: number;
+    returnedMeters?: number;
+  },
+): Promise<{ returnedApplied: number; takenApplied: number; stockBefore: number; stockAfter: number }> {
+  const taken = Math.max(0, Number(opts.takenMeters || 0));
+  const returned = Math.max(0, Number(opts.returnedMeters || 0));
+  if (taken <= 0 && returned <= 0) {
+    return { returnedApplied: 0, takenApplied: 0, stockBefore: 0, stockAfter: 0 };
+  }
+
+  const item = await ensureFiberMeterItem(tx, tenantId);
+  if (!item) {
+    return { returnedApplied: 0, takenApplied: 0, stockBefore: 0, stockAfter: 0 };
+  }
+
+  const stockBefore = await stockBalance(tx, item.id);
+  let returnedApplied = 0;
+  let takenApplied = 0;
+
+  if (returned > 0) {
+    await moveStock(tx, tenantId, actorId, {
+      itemTypeId: item.id,
+      qty: returned,
+      reason: "return",
+      technicianId: opts.technicianId,
+      clientId: opts.clientId ?? undefined,
+      ticketId: opts.ticketId ?? undefined,
+      locationLabel: opts.address ?? undefined,
+      note: `Field fiber returned (${opts.title})`,
+    });
+    returnedApplied = returned;
+  }
+
+  if (taken > 0) {
+    const avail = Math.max(0, await stockBalance(tx, item.id));
+    const toIssue = Number(Math.min(avail, taken).toFixed(3));
+    if (toIssue > 0) {
+      await moveStock(tx, tenantId, actorId, {
+        itemTypeId: item.id,
+        qty: toIssue,
+        reason: "issue",
+        technicianId: opts.technicianId,
+        clientId: opts.clientId ?? undefined,
+        ticketId: opts.ticketId ?? undefined,
+        locationLabel: opts.address ?? undefined,
+        note: `Field job fiber out (${opts.title})`,
+      });
+      takenApplied = toIssue;
+    }
+  }
+
+  if (opts.clientId) {
+    const [cl] = await tx<{ fiber_meters_used: number | null }[]>`
+      SELECT fiber_meters_used FROM clients WHERE id = ${opts.clientId} AND tenant_id = ${tenantId} FOR UPDATE`;
+    if (cl) {
+      const nextUsed = Math.max(0, Math.round(Number(cl.fiber_meters_used ?? 0) - returned + taken));
+      await tx`
+        UPDATE clients SET fiber_meters_used = ${nextUsed}, version = version + 1
+        WHERE id = ${opts.clientId} AND tenant_id = ${tenantId}`;
+    }
+  }
+
+  const stockAfter = await stockBalance(tx, item.id);
+  return { returnedApplied, takenApplied, stockBefore, stockAfter };
 }
 
 export interface EligiblePackageRow {

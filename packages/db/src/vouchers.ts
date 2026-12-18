@@ -105,7 +105,12 @@ export async function computeClientRankings(tx: Tx, tenantId: string): Promise<C
            EXTRACT(EPOCH FROM (now() - COALESCE(c.connection_date::timestamptz, c.created_at))) / (86400 * 30.0) AS months_active
     FROM clients c
     JOIN packages p ON p.id = c.package_id
-    WHERE c.tenant_id = ${tenantId} AND c.deleted_at IS NULL AND c.client_type <> 'free'`;
+    WHERE c.tenant_id = ${tenantId}
+      AND c.deleted_at IS NULL
+      AND c.client_type <> 'free'
+      AND c.is_blocked = false
+      AND c.is_inactive = false
+      AND c.status NOT IN ('blocked', 'inactive', 'expired', 'left')`;
 
   // Median bandwidth this month per package
   const bwRows = await tx<{ client_id: string; package_id: string; total_bytes: string }[]>`

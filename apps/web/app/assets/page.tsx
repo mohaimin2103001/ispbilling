@@ -62,7 +62,9 @@ export default function AssetsPage() {
   // Form states
   const [tag, setTag] = useState("");
   const [name, setName] = useState("");
-  const [catName, setCatName] = useState("Network");
+  const [catName, setCatName] = useState("Router");
+  const [addingCat, setAddingCat] = useState(false);
+  const [newCatInput, setNewCatInput] = useState("");
   const [brandModel, setBrandModel] = useState("");
   const [serial, setSerial] = useState("");
   const [purchaseDate, setPurchaseDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -85,9 +87,32 @@ export default function AssetsPage() {
 
   useEffect(() => {
     load();
-    api<{ items: typeof cats }>("/v1/merchant/assets/categories").then((r) => setCats(r.items)).catch(() => {});
+    api<{ items: typeof cats }>("/v1/merchant/assets/categories").then((r) => {
+      setCats(r.items);
+      if (r.items.length > 0) {
+        setCatName((prev) => (r.items.some((c) => c.name === prev) ? prev : r.items[0]!.name));
+      }
+    }).catch(() => {});
     api<{ items: typeof emps }>("/v1/merchant/employees").then((r) => setEmps(r.items)).catch(() => {});
   }, [load]);
+
+  async function handleAddInlineCategory() {
+    const trimmed = newCatInput.trim();
+    if (!trimmed) return;
+    setErr(null);
+    try {
+      const created = await api<{ id: string; name: string; usefulLifeYears: number }>("/v1/merchant/assets/categories", {
+        method: "POST",
+        json: { name: trimmed, usefulLifeYears: 5 },
+      });
+      setCats((prev) => (prev.some((c) => c.id === created.id) ? prev : [...prev, created].sort((a, b) => a.name.localeCompare(b.name))));
+      setCatName(created.name);
+      setNewCatInput("");
+      setAddingCat(false);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  }
 
   async function saveAsset(e: FormEvent) {
     e.preventDefault();
@@ -172,8 +197,9 @@ export default function AssetsPage() {
     }
   }
 
-  const totalPurchase = items.reduce((s, x) => s + Number(x.purchasePricePaisa ?? 0), 0);
-  const totalBook = items.reduce((s, x) => s + Number(x.bookValuePaisa ?? 0), 0);
+  const activeItems = items.filter((x) => x.condition !== "disposed");
+  const totalPurchase = activeItems.reduce((s, x) => s + Number(x.purchasePricePaisa ?? 0), 0);
+  const totalBook = activeItems.reduce((s, x) => s + Number(x.bookValuePaisa ?? 0), 0);
 
   const openMoveModal = (a: AssetItem) => {
     setMoveAsset(a);
@@ -203,7 +229,7 @@ export default function AssetsPage() {
       {err && <div className="banner danger" style={{ marginBottom: 12 }}>{err}</div>}
 
       <div className="stats" style={{ marginBottom: 14 }}>
-        <div className="stat"><div className="label">{t(lang, "assetTotalCountLabel")}</div><div className="num">{formatNum(items.length, lang)}</div></div>
+        <div className="stat"><div className="label">{t(lang, "assetTotalCountLabel")}</div><div className="num">{formatNum(activeItems.length, lang)}</div></div>
         <div className="stat"><div className="label">{t(lang, "assetPurchaseValueLabel")}</div><div className="num">{formatMoney(totalPurchase, lang)}</div></div>
         <div className="stat"><div className="label">{t(lang, "bookValueCol")}</div><div className="num">{formatMoney(totalBook, lang)}</div></div>
       </div>
@@ -278,9 +304,31 @@ export default function AssetsPage() {
               </div>
               <div className="wiz-grid">
                 <label>{t(lang, "assetCategoryCol")}
-                  <select value={catName} onChange={(e) => setCatName(e.target.value)}>
+                  <select
+                    value={addingCat ? "__add__" : catName}
+                    onChange={(e) => {
+                      if (e.target.value === "__add__") {
+                        setAddingCat(true);
+                      } else {
+                        setAddingCat(false);
+                        setCatName(e.target.value);
+                      }
+                    }}
+                  >
                     {cats.map((c) => <option key={c.id} value={c.name}>{c.name} ({formatNum(c.usefulLifeYears, lang)}y)</option>)}
+                    <option value="__add__">{t(lang, "addCategoryOption")}</option>
                   </select>
+                  {addingCat && (
+                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                      <input
+                        placeholder={t(lang, "nameCol")}
+                        value={newCatInput}
+                        onChange={(e) => setNewCatInput(e.target.value)}
+                      />
+                      <button type="button" className="sc-btn primary" onClick={() => void handleAddInlineCategory()}>{t(lang, "addBtn")}</button>
+                      <button type="button" className="sc-btn" onClick={() => setAddingCat(false)}>{t(lang, "cancel")}</button>
+                    </div>
+                  )}
                 </label>
                 <label>{t(lang, "assetBrandModelLabel")}<input value={brandModel} onChange={(e) => setBrandModel(e.target.value)} /></label>
               </div>
@@ -321,9 +369,31 @@ export default function AssetsPage() {
               </div>
               <div className="wiz-grid">
                 <label>{t(lang, "assetCategoryCol")}
-                  <select value={catName} onChange={(e) => setCatName(e.target.value)}>
+                  <select
+                    value={addingCat ? "__add__" : catName}
+                    onChange={(e) => {
+                      if (e.target.value === "__add__") {
+                        setAddingCat(true);
+                      } else {
+                        setAddingCat(false);
+                        setCatName(e.target.value);
+                      }
+                    }}
+                  >
                     {cats.map((c) => <option key={c.id} value={c.name}>{c.name}</option>)}
+                    <option value="__add__">{t(lang, "addCategoryOption")}</option>
                   </select>
+                  {addingCat && (
+                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                      <input
+                        placeholder={t(lang, "nameCol")}
+                        value={newCatInput}
+                        onChange={(e) => setNewCatInput(e.target.value)}
+                      />
+                      <button type="button" className="sc-btn primary" onClick={() => void handleAddInlineCategory()}>{t(lang, "addBtn")}</button>
+                      <button type="button" className="sc-btn" onClick={() => setAddingCat(false)}>{t(lang, "cancel")}</button>
+                    </div>
+                  )}
                 </label>
                 <label>{t(lang, "assetConditionCol")}
                   <select value={editCond} onChange={(e) => setEditCond(e.target.value as typeof editCond)}>

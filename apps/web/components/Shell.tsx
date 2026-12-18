@@ -3,7 +3,7 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { createContext, Suspense, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError } from "../lib/api";
-import { formatMoney, formatNum } from "../lib/format";
+import { formatDateTime, formatMoney, formatNum } from "../lib/format";
 import { t, type DictKey, type Lang } from "../lib/i18n";
 import { AiAssistantWidget } from "./AiAssistantWidget";
 import { BrandMark } from "./BrandMark";
@@ -352,7 +352,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         .catch(() => {});
     }
 
-    if (has("accounts.view")) {
+    if (me.role !== "reseller" && me.role !== "sub_reseller" && me.role !== "retailer") {
       api<{ items: typeof panelNotifs }>("/v1/merchant/accounts/notifications")
         .then((n) => setPanelNotifs(n.items ?? []))
         .catch(() => {});
@@ -751,8 +751,24 @@ function ShellInner({ children }: { children: ReactNode }) {
                   {totalNotifs > 0 && <span className="badge-dot">{formatNum(totalNotifs, lang)}</span>}
                 </button>
                 {notifOpen && (
-                  <div className="card" style={{ position: "absolute", top: 44, right: 0, width: 280, zIndex: 70, padding: 12 }}>
-                    <div style={{ fontWeight: 700, marginBottom: 8 }}>{t(lang, "notificationsTitle")}</div>
+                  <div className="card" style={{ position: "absolute", top: 44, right: 0, width: 340, maxHeight: 420, overflowY: "auto", zIndex: 70, padding: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                      <strong>{t(lang, "notificationsTitle")}</strong>
+                      {panelNotifs.some((n) => !n.readAt) && (
+                        <button
+                          type="button"
+                          className="sc-btn"
+                          style={{ minHeight: 24, padding: "2px 8px", fontSize: 11 }}
+                          onClick={async () => {
+                            await api("/v1/merchant/accounts/notifications/read-all", { method: "POST" });
+                            const nowIso = new Date().toISOString();
+                            setPanelNotifs((prev) => prev.map((x) => ({ ...x, readAt: x.readAt ?? nowIso })));
+                          }}
+                        >
+                          {t(lang, "markAllReadBtn")}
+                        </button>
+                      )}
+                    </div>
                     <div style={{ fontSize: 13 }}><Link href="/payments/" onClick={() => setNotifOpen(false)}>{t(lang, "unmatchedPaymentsLabel")}: {formatNum(unmatchedCount, lang)}</Link></div>
                     <div style={{ fontSize: 13, marginTop: 6 }}>
                       <Link href="/alerts/" onClick={() => setNotifOpen(false)}>
@@ -760,8 +776,18 @@ function ShellInner({ children }: { children: ReactNode }) {
                         {criticalAlertsCount > 0 ? ` (${formatNum(criticalAlertsCount, lang)} ${t(lang, "criticalAlertsLabel")})` : ""}
                       </Link>
                     </div>
-                    {panelNotifs.slice(0, 5).map((n) => (
-                      <div key={n.id} style={{ fontSize: 12, marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--line)", opacity: n.readAt ? 0.65 : 1 }}>
+                    {panelNotifs.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--line)" }}>
+                        {t(lang, "noNotificationsMsg")}
+                      </div>
+                    ) : panelNotifs.slice(0, 25).map((n) => (
+                      <div key={n.id} style={{ fontSize: 12, marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--line)", opacity: n.readAt ? 0.72 : 1 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                          <span className={`pill ${n.readAt ? "gray" : "green"}`} style={{ fontSize: 10.5 }}>
+                            {n.readAt ? t(lang, "readBadge") : t(lang, "unreadBadge")}
+                          </span>
+                          <span style={{ fontSize: 11, color: "var(--muted)" }}>{formatDateTime(n.createdAt, lang)}</span>
+                        </div>
                         <div>{n.message}</div>
                         {!n.readAt && (
                           <button

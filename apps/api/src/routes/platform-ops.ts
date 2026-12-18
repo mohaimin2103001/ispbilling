@@ -631,7 +631,14 @@ platformOps.get("/bandwidth/monthly", requirePermission("bandwidth.view"), async
       SELECT DISTINCT to_char(day, 'YYYY-MM') AS m
       FROM bandwidth_daily_aggregates
       ORDER BY m DESC`;
-    const availableMonths = [...new Set([currentMonth, ...monthRows.map((r) => r.m)])].sort().reverse();
+    const recent12Months: string[] = [];
+    const baseYr = Number(currentMonth.slice(0, 4));
+    const baseMo = Number(currentMonth.slice(5, 7));
+    for (let i = 0; i < 12; i++) {
+      const dt = new Date(Date.UTC(baseYr, baseMo - 1 - i, 1));
+      recent12Months.push(`${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}`);
+    }
+    const availableMonths = [...new Set([...recent12Months, ...monthRows.map((r) => r.m)])].sort().reverse();
 
     const days = await tx<{ day: string; uploadBytes: string; downloadBytes: string }[]>`
       SELECT to_char(day, 'YYYY-MM-DD') AS day,

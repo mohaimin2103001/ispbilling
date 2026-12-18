@@ -468,6 +468,40 @@ export default function MikrotikPage() {
     }
   };
 
+  const [delPreview, setDelPreview] = useState<{
+    router: RouterRow;
+    clientCount: number;
+    packageCount: number;
+  } | null>(null);
+  const [deletingRouter, setDeletingRouter] = useState(false);
+
+  const openRouterDelete = async (r: RouterRow) => {
+    setErr(null);
+    try {
+      const p = await api<{ clientCount: number; packageCount: number }>(`/v1/merchant/routers/${r.id}/delete-preview`);
+      setDelPreview({ router: r, clientCount: p.clientCount, packageCount: p.packageCount });
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    }
+  };
+
+  const confirmRouterDelete = async (mode?: "delete_packages" | "keep_unlinked") => {
+    if (!delPreview) return;
+    setDeletingRouter(true);
+    setErr(null);
+    try {
+      const qs = mode ? `?mode=${mode}` : "";
+      await api(`/v1/merchant/routers/${delPreview.router.id}${qs}`, { method: "DELETE" });
+      setMsg(`${delPreview.router.name}: ${t(lang, "deletedMsg")}`);
+      setDelPreview(null);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setDeletingRouter(false);
+    }
+  };
+
   const submitRouterForm = async (e: FormEvent) => {
     e.preventDefault();
     setSavingForm(true);
@@ -618,7 +652,13 @@ export default function MikrotikPage() {
     setErr(null);
     setMsg(null);
     try {
-      const res = await api<{ importedCount: number; restoredCount: number; removedTrashedCount: number }>(
+      const res = await api<{
+        imported?: number;
+        importedCount?: number;
+        importedUsernames?: string[];
+        restoredCount?: number;
+        removedTrashedCount?: number;
+      }>(
         `/v1/merchant/routers/${scRouterId}/select-clients-import`,
         {
           method: "POST",
@@ -628,8 +668,10 @@ export default function MikrotikPage() {
           },
         },
       );
+      const savedCount = res.importedCount ?? res.imported ?? scSelected.size;
+      const namesPreview = (res.importedUsernames ?? []).slice(0, 5).join(", ");
       setMsg(
-        `${t(lang, "saveSelectedClientsBtn")}: ${formatNum(res.importedCount, lang)} ✓`,
+        `${t(lang, "saveSelectedClientsBtn")}: ${formatNum(savedCount, lang)}${namesPreview ? ` (${namesPreview})` : ""} ✓`,
       );
       setScSelected(new Set());
       load();
@@ -958,11 +1000,7 @@ export default function MikrotikPage() {
                           type="button"
                           className="sc-btn"
                           style={{ color: "var(--red)" }}
-                          onClick={async () => {
-                            if (!window.confirm(t(lang, "confirmDeleteRouter"))) return;
-                            await api(`/v1/merchant/routers/${r.id}`, { method: "DELETE" });
-                            load();
-                          }}
+                          onClick={() => void openRouterDelete(r)}
                         >
                           {t(lang, "deleteBtn")}
                         </button>
@@ -1044,6 +1082,9 @@ export default function MikrotikPage() {
 
             {!loadingProfiles && profiles.length > 0 && (
               <>
+                <div className="banner" style={{ fontSize: 12.5, marginBottom: 8 }}>
+                  {t(lang, "pkgSyncDefaultsNotice")}
+                </div>
                 <div className="table-wrap" style={{ marginTop: 10 }}>
                   <table>
                     <thead>
@@ -1882,6 +1923,46 @@ export default function MikrotikPage() {
                 </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* Delete Router Guard / Package Choice Modal (6.2) */}
+      {delPreview && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(500px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "routerDeleteChoiceTitle")}: {delPreview.router.name}</h3>
+              <button type="button" className="sc-btn" onClick={() => setDelPreview(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            {delPreview.clientCount > 0 ? (
+              <div className="error" style={{ marginBottom: 12 }}>
+                {t(lang, "routerDeleteBlockedHint")} ({formatNum(delPreview.clientCount, lang)} {t(lang, "clients")})
+              </div>
+            ) : delPreview.packageCount > 0 ? (
+              <div className="banner" style={{ marginBottom: 12, fontSize: 13 }}>
+                {t(lang, "routerDeleteChoiceHint")} ({formatNum(delPreview.packageCount, lang)} {t(lang, "packages")})
+              </div>
+            ) : (
+              <p style={{ fontSize: 13.5 }}>{t(lang, "confirmDeleteRouter")}</p>
+            )}
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
+              <button type="button" className="sc-btn" onClick={() => setDelPreview(null)}>{t(lang, "cancel")}</button>
+              {delPreview.clientCount === 0 && delPreview.packageCount > 0 && (
+                <>
+                  <button type="button" className="sc-btn" disabled={deletingRouter} onClick={() => void confirmRouterDelete("keep_unlinked")}>
+                    {t(lang, "keepPackagesNoMikrotikBtn")}
+                  </button>
+                  <button type="button" className="sc-btn danger" disabled={deletingRouter} onClick={() => void confirmRouterDelete("delete_packages")}>
+                    {t(lang, "deletePackagesTooBtn")}
+                  </button>
+                </>
+              )}
+              {delPreview.clientCount === 0 && delPreview.packageCount === 0 && (
+                <button type="button" className="sc-btn danger" disabled={deletingRouter} onClick={() => void confirmRouterDelete()}>
+                  {t(lang, "deleteBtn")}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

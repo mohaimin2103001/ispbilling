@@ -37,12 +37,25 @@ trash.delete("/clients/:id", requirePermission("trash.purge"), async (c) => {
 export const activity = new Hono<AppEnv>();
 
 activity.get("/", requirePermission("activity.view"), async (c) => {
-  const limit = Math.min(Number(c.req.query("limit") ?? 100) || 100, 500);
-  const action = c.req.query("action") ?? null;
+  const limit = Math.min(Number(c.req.query("limit") ?? 200) || 200, 500);
+  const action = c.req.query("action") || null;
+  const q = (c.req.query("q") ?? "").trim();
+  const like = q ? `%${q}%` : null;
   const rows = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
-    SELECT seq, actor_id AS "actorId", action, entity, entity_id AS "entityId", diff, created_at AS "createdAt"
-    FROM activity_log WHERE (${action}::text IS NULL OR action = ${action}) ORDER BY seq DESC LIMIT ${limit}`);
-  return c.json({ items: rows });
+    SELECT al.seq, al.actor_id AS "actorId", u.name AS "actorName",
+           al.action, al.entity, al.entity_id AS "entityId", al.diff, al.created_at AS "createdAt"
+    FROM activity_log al
+    LEFT JOIN users u ON u.id = al.actor_id
+    WHERE al.created_at >= now() - interval '45 days'
+      AND (${action}::text IS NULL OR al.action = ${action})
+      AND (${like}::text IS NULL
+           OR al.action ILIKE ${like}
+           OR COALESCE(al.entity, '') ILIKE ${like}
+           OR COALESCE(u.name, '') ILIKE ${like}
+           OR COALESCE(al.diff::text, '') ILIKE ${like})
+    ORDER BY al.seq DESC
+    LIMIT ${limit}`);
+  return c.json({ items: rows, retentionDays: 45 });
 });
 
 /** Recomputes the hash chain; any edited or deleted row is pinpointed. */

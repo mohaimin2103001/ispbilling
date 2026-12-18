@@ -304,4 +304,81 @@ describe("tickets over HTTP", () => {
     expect((await call("POST", `/v1/merchant/tickets/${id}/status`, { token: s.token, body: { status: "closed", comment: "Replaced drop cable" } })).status).toBe(200);
     expect((await call("POST", `/v1/merchant/tickets/${id}/messages`, { token: s.token, body: { body: "late reply" } })).status).toBe(422);
   });
+
+  it("4.4: assign-field deducts taken fiber, returns old fiber on shifting, and updates client fiberMetersUsed", async () => {
+    const s = await setup("tkt-fiber", "owner@tkt-fiber.test");
+    const me = await call("GET", "/v1/auth/me", { token: s.token });
+    const techId = (me.json.id ?? me.json.userId ?? me.json.user?.id) as string;
+
+    const fiberType = await call("POST", "/v1/merchant/inventory/types", {
+      token: s.token,
+      body: { name: "Drop Fiber 1Core", unit: "meter", categoryKind: "fiber", lowStockAt: 50 },
+    });
+    expect(fiberType.status).toBe(201);
+    const pur = await call("POST", "/v1/merchant/inventory/move", {
+      token: s.token,
+      body: { itemTypeId: fiberType.json.id, qty: 500, reason: "purchase", unitCostTaka: 10 },
+    });
+    expect(pur.status).toBe(201);
+
+    const pkg = await call("POST", "/v1/merchant/packages", {
+      token: s.token,
+      body: { name: "p", priceTaka: 800, realSpeedMbps: 10, mikrotikProfile: "p" },
+    });
+    const cl = await call("POST", "/v1/merchant/clients/full", {
+      token: s.token,
+      body: {
+        name: "Shifting Client",
+        phone: "01766666666",
+        pppoeUsername: "shift01",
+        pppoePassword: "abcdef12",
+        packageId: pkg.json.id,
+        billingSystem: "fixed_date",
+        billDay: 10,
+        expireDate: "2027-02-10",
+        fiberMetersUsed: 70,
+      },
+    });
+    expect(cl.status).toBe(201);
+    const stock1 = await call("GET", "/v1/merchant/inventory/stock", { token: s.token });
+    expect(Number(stock1.json.items.find((i: Json) => i.id === fiberType.json.id).balance)).toBe(430);
+
+    const topics = await call("GET", "/v1/merchant/tickets/topics", { token: s.token });
+    const fiber = topics.json.items.find((t: Json) => t.name === "Fiber") ?? topics.json.items[0];
+    const t = await call("POST", "/v1/merchant/tickets", {
+      token: s.token,
+      body: { clientId: cl.json.id, topicId: fiber.id, subject: "House shifting fiber", body: "Shifting line" },
+    });
+    expect(t.status).toBe(201);
+
+    const assign = await call("POST", `/v1/merchant/tickets/${t.json.id}/assign-field`, {
+      token: s.token,
+      body: {
+        technicianId: techId,
+        scheduledDate: "2026-12-20",
+        slotStart: "10:00",
+        slotEnd: "12:00",
+        jobKind: "shifting",
+        fiberMetersTaken: 100,
+        fiberMetersReturned: 70,
+      },
+    });
+    expect(assign.status).toBe(201);
+    expect(assign.json.stockBefore).toBe(430);
+    expect(assign.json.stockAfter).toBe(400); // 430 + 70 returned - 100 taken
+
+    const prof1 = await call("GET", `/v1/merchant/clients/${cl.json.id}/profile`, { token: s.token });
+    expect(Number(prof1.json.client.fiberMetersUsed)).toBe(100);
+
+    // Unused 20m returned on job completion -> stock 400 + 20 = 420, client profile 80m
+    const comp = await call("PATCH", `/v1/merchant/schedules/${assign.json.scheduleId}/status`, {
+      token: s.token,
+      body: { status: "completed", fiberMetersReturned: 90 }, // +20m more returned vs initial 70m
+    });
+    expect(comp.status).toBe(200);
+    const stock2 = await call("GET", "/v1/merchant/inventory/stock", { token: s.token });
+    expect(Number(stock2.json.items.find((i: Json) => i.id === fiberType.json.id).balance)).toBe(420);
+    const prof2 = await call("GET", `/v1/merchant/clients/${cl.json.id}/profile`, { token: s.token });
+    expect(Number(prof2.json.client.fiberMetersUsed)).toBe(80);
+  });
 });

@@ -64,6 +64,7 @@ packages.get("/", requirePermission("packages.view"), async (c) => {
            p.quota_type AS "quotaType", p.quota_mb AS "quotaMb", p.quota_action AS "quotaAction",
            p.fup_speed_mbps AS "fupSpeedMbps", p.time_schedules AS "timeSchedules",
            p.burst_enabled AS "burstEnabled", p.burst_config AS "burstConfig", p.active,
+           (SELECT r.name FROM router_ppp_profiles rp JOIN routers r ON r.id = rp.router_id WHERE rp.package_id = p.id LIMIT 1) AS "routerName",
            (SELECT COUNT(*)::int FROM clients cl
             WHERE cl.package_id = p.id
               AND cl.deleted_at IS NULL

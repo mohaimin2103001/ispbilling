@@ -871,6 +871,7 @@ export async function importSelectedRouterUsersLive(
 
   let imported = 0;
   let skipped = 0;
+  const importedUsernames: string[] = [];
   const skippedRows: { pppoeUsername: string; reason: string }[] = [];
 
   for (const s of secrets) {
@@ -911,6 +912,7 @@ export async function importSelectedRouterUsersLive(
         VALUES (${cl.id}, ${tenantId}, ${pwEnc})
         ON CONFLICT (client_id) DO NOTHING`;
       imported++;
+      importedUsernames.push(uname);
     } else {
       skipped++;
       skippedRows.push({ pppoeUsername: uname, reason: "Already exists in clients" });
@@ -937,7 +939,14 @@ export async function importSelectedRouterUsersLive(
     diff: { imported, skipped, expiresOn: input.expiresOn },
   });
 
-  return { imported, skipped, skippedRows, expiresOn: input.expiresOn };
+  return {
+    imported,
+    importedCount: imported,
+    importedUsernames,
+    skipped,
+    skippedRows,
+    expiresOn: input.expiresOn,
+  };
 }
 
 export async function listRouterBlacklist(tx: Tx, tenantId: string, routerId: string) {

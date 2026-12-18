@@ -16,6 +16,7 @@ interface PkgRow {
   displaySpeedMbps: number;
   bdixSpeedMbps: number | null;
   mikrotikProfile: string;
+  routerName?: string | null;
   quotaType: string;
   totalClients?: number;
 }
@@ -130,7 +131,7 @@ export default function PackagesPage() {
         <Link
           className="sc-btn primary"
           style={{ marginLeft: "auto" }}
-          href={routerFilter ? `/mikrotik/?routerId=${encodeURIComponent(routerFilter)}#package-sync-section` : "/mikrotik/#package-sync-section"}
+          href="/mikrotik/"
         >
           {t(lang, "syncPackagesBtn")}
         </Link>
@@ -170,6 +171,9 @@ export default function PackagesPage() {
             <div>
               <div style={{ fontSize: 24, fontWeight: 800, lineHeight: 1.1 }}>
                 {formatNum(p.displaySpeedMbps, lang)} Mbps
+              </div>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                {t(lang, "realSpeedLabel")}: {formatNum(p.realSpeedMbps, lang)} Mbps · {p.routerName ?? t(lang, "noMikrotikBadge")}
               </div>
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
                 {formatMoney(Number(p.pricePaisa), lang)} {t(lang, "perMonthLabel")} · {formatNum(p.validityDays ?? 30, lang)} {t(lang, "daysValiditySuffix")}
