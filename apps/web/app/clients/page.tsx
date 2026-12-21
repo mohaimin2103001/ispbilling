@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { DateInput } from "../../components/DateInput";
@@ -14,7 +15,7 @@ interface ClientRow {
   code: string;
   name: string;
   phone: string;
-  pppoeUsername: string;
+  pppoeUsername: string | null;
   status: string;
   isOnline?: boolean | null;
   duePaisa: string | number;
@@ -35,6 +36,7 @@ interface ClientRow {
   routerId?: string | null;
   routerName?: string | null;
   isMacUser?: boolean;
+  macAddress?: string | null;
   billDay?: number | null;
   clientType?: "regular" | "free" | "vip";
   billingSystem?: "fixed_date" | "date_to_date";
@@ -134,6 +136,7 @@ function ClientsPageInner() {
   const [boxes, setBoxes] = useState<{ id: string; popId: string; areaId: string | null; name: string }[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkAction, setBulkAction] = useState("");
+  const [bulkMenuOpen, setBulkMenuOpen] = useState(false);
   const [bulkValue, setBulkValue] = useState("");
   const [bulkPreview, setBulkPreview] = useState<BulkPreviewResp | null>(null);
   const [bulkPackages, setBulkPackages] = useState<{ id: string; name: string; pricePaisa?: number }[]>([]);
@@ -150,11 +153,44 @@ function ClientsPageInner() {
   const [rechargeAmt, setRechargeAmt] = useState("");
   const [rechargeMethod, setRechargeMethod] = useState<"cash" | "bkash" | "nagad">("cash");
   const [editClient, setEditClient] = useState<ClientRow | null>(null);
+  const [editTab, setEditTab] = useState<1 | 2 | 3>(1);
+  const [editLoading, setEditLoading] = useState(false);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editErr, setEditErr] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editPhone, setEditPhone] = useState("");
+  const [editAltPhone, setEditAltPhone] = useState("");
+  const [editEmail, setEditEmail] = useState("");
+  const [editConnType, setEditConnType] = useState<"pppoe" | "mac">("pppoe");
+  const [editMacAddress, setEditMacAddress] = useState("");
+  const [editRouterId, setEditRouterId] = useState("");
+  const [editBranchId, setEditBranchId] = useState("");
+  const [editPackageId, setEditPackageId] = useState("");
+  const [editPppoeUser, setEditPppoeUser] = useState("");
+  const [editPppoePass, setEditPppoePass] = useState("");
+  const [showEditPass, setShowEditPass] = useState(false);
   const [editPopId, setEditPopId] = useState("");
   const [editZoneId, setEditZoneId] = useState("");
   const [editAreaId, setEditAreaId] = useState("");
+  const [editSubArea, setEditSubArea] = useState("");
+  const [editAddress, setEditAddress] = useState("");
+  const [editNid, setEditNid] = useState("");
+  const [editNidLast4, setEditNidLast4] = useState<string | null>(null);
+  const [editMapsLink, setEditMapsLink] = useState("");
+  const [editLat, setEditLat] = useState("");
+  const [editLng, setEditLng] = useState("");
+  const [editPhotoDataUrl, setEditPhotoDataUrl] = useState<string | undefined>(undefined);
+  const [editNidDocBase64, setEditNidDocBase64] = useState<string | undefined>(undefined);
+  const [editBillDay, setEditBillDay] = useState("5");
+  const [editDiscountTaka, setEditDiscountTaka] = useState("0");
+  const [editClientType, setEditClientType] = useState<"regular" | "vip" | "free">("regular");
+  const [editOnuVendor, setEditOnuVendor] = useState("");
+  const [editOnuMac, setEditOnuMac] = useState("");
+  const [editHomeRouterVendor, setEditHomeRouterVendor] = useState("");
+  const [editHomeRouterIp, setEditHomeRouterIp] = useState("");
+  const [editFiberMeters, setEditFiberMeters] = useState("");
+  const [editNotes, setEditNotes] = useState("");
+  const [editRouterPackages, setEditRouterPackages] = useState<{ id: string; name: string; pricePaisa: number }[] | null>(null);
 
   // Less Info modal on Clients page
   const [lessOpen, setLessOpen] = useState(false);
@@ -170,6 +206,9 @@ function ClientsPageInner() {
   const [lessExpire, setLessExpire] = useState("");
   const [lessCustomIdEnabled, setLessCustomIdEnabled] = useState(false);
   const [lessCustomId, setLessCustomId] = useState("");
+  const [lessBranchId, setLessBranchId] = useState("");
+  const [wizBranchId, setWizBranchId] = useState("");
+  const [branches, setBranches] = useState<{ id: string; name: string }[]>([]);
 
   // 3-Step Add Wizard state
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -281,6 +320,18 @@ function ClientsPageInner() {
     if (!isRes && hasP("olt.view")) {
       api<{ items: typeof olts }>("/v1/merchant/olts").then((r) => setOlts(r.items ?? [])).catch(() => {});
     }
+    if (!isRes) {
+      api<{ currentBranchId: string | null; items: { id: string; name: string }[] }>("/v1/merchant/branches/accessible")
+        .then((b) => {
+          setBranches(b.items ?? []);
+          const defB = b.currentBranchId || b.items?.[0]?.id || "";
+          if (defB) {
+            setWizBranchId((prev) => prev || defB);
+            setLessBranchId((prev) => prev || defB);
+          }
+        })
+        .catch(() => {});
+    }
 
     if (hasP("mikrotik.view") || hasP("clients.view")) {
       // Live poll only when user has mikrotik permission
@@ -373,6 +424,7 @@ function ClientsPageInner() {
 
   const openLessModal = () => {
     setLessErr(null);
+    setLessBranchId(me?.branchId || branches[0]?.id || "");
     setLessOpen(true);
     if (packages.length === 0) {
       api<{ items: typeof packages }>("/v1/merchant/packages")
@@ -410,6 +462,7 @@ function ClientsPageInner() {
           packageId: lessPkg,
           expireDate: lessExpire,
           ...(lessCustomIdEnabled && lessCustomId.trim() ? { customClientId: lessCustomId.trim() } : {}),
+          ...(lessBranchId ? { branchId: lessBranchId } : {}),
         },
       });
       setLessOpen(false);
@@ -470,6 +523,14 @@ function ClientsPageInner() {
       setWizErr(t(lang, "mikrotikRequiredErr"));
       return;
     }
+    if (connectionType === "mac") {
+      if (!/^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(macAddress.trim())) {
+        setWizErr("MAC Address must be in AA:BB:CC:DD:EE:FF format");
+        return;
+      }
+      setStep(2);
+      return;
+    }
     try {
       const check = await api<{ exists: boolean; existingClient?: { name: string; code: string } }>(
         `/v1/merchant/clients/check-username?username=${encodeURIComponent(pppoeUsername.trim())}`,
@@ -497,15 +558,16 @@ function ClientsPageInner() {
       const res = await api<{ id: string; livePushed?: boolean }>("/v1/merchant/clients/full", {
         method: "POST",
         json: {
-          pppoeUsername: pppoeUsername.trim(),
-          pppoePassword,
+          pppoeUsername: connectionType === "pppoe" ? pppoeUsername.trim() : null,
+          pppoePassword: connectionType === "pppoe" ? pppoePassword : null,
           name: fullName.trim(),
           phone: phone.trim(),
           packageId,
           expireDate,
           connectionType,
-          macAddress: macAddress || null,
+          macAddress: connectionType === "mac" ? macAddress.trim() : null,
           routerId: routerId || null,
+          ...(wizBranchId ? { branchId: wizBranchId } : {}),
           ...(customIdEnabled && customClientId.trim() ? { customClientId: customClientId.trim() } : {}),
           popId: popId || null,
           zoneId: zoneId || null,
@@ -540,16 +602,16 @@ function ClientsPageInner() {
     }
   };
 
+  const macAddrOk = /^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(macAddress.trim());
   const step1Valid =
-    pppoeUsername.trim().length >= 2 &&
-    pppoePassword.length >= 4 &&
+    (connectionType === "pppoe"
+      ? (pppoeUsername.trim().length >= 2 && pppoePassword.length >= 4 && !checkingUser && !dupOwner)
+      : macAddrOk) &&
     fullName.trim().length >= 1 &&
     phone.trim().length >= 10 &&
     Boolean(packageId) &&
     Boolean(expireDate) &&
-    (connectionType === "mac" || routers.length === 0 || Boolean(routerId)) &&
-    !checkingUser &&
-    !dupOwner;
+    (connectionType === "mac" || routers.length === 0 || Boolean(routerId));
 
   const isMerchant = me?.role === "merchant";
   const isResellerUser = me?.role === "reseller" || me?.role === "sub_reseller" || me?.role === "retailer";
@@ -589,9 +651,12 @@ function ClientsPageInner() {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const runBulkPreview = async () => {
-    if (!bulkAction || selectedIds.length === 0) return;
-    if (bulkAction === "export_csv") {
+  const runBulkPreview = async (actionOverride?: string) => {
+    const act = actionOverride ?? bulkAction;
+    if (!act || selectedIds.length === 0) return;
+    if (actionOverride) setBulkAction(actionOverride);
+    setBulkMenuOpen(false);
+    if (act === "export_csv") {
       const chosen = rows.filter((r) => selectedIds.includes(r.id));
       const header = "Code,Name,PPPoE,Phone,Zone,Package,Bill,Advance,Due,Expire,DayLeft,Status";
       const lines = chosen.map((r) =>
@@ -625,13 +690,13 @@ function ClientsPageInner() {
       const [prev, pkgResp] = await Promise.all([
         api<BulkPreviewResp>("/v1/merchant/clients/bulk/preview", {
           method: "POST",
-          json: { action: bulkAction, clientIds: selectedIds },
+          json: { action: act, clientIds: selectedIds },
         }),
-        bulkAction === "package_change"
+        act === "package_change"
           ? api<{ items: typeof bulkPackages }>(`/v1/merchant/packages?clientIds=${encodeURIComponent(selectedIds.join(","))}`)
           : Promise.resolve({ items: [] as typeof bulkPackages }),
       ]);
-      if (bulkAction === "package_change") {
+      if (act === "package_change") {
         setBulkPackages(pkgResp.items ?? []);
       }
       setBulkPreview(prev);
@@ -701,6 +766,162 @@ function ClientsPageInner() {
   };
 
   const canEditZone = me?.role === "merchant" || (me?.permissions ?? []).includes("clients.edit.zone");
+  const canEditNid = me?.role === "merchant" || (me?.permissions ?? []).includes("clients.edit.nid");
+
+  useEffect(() => {
+    if (!editClient) return;
+    if (!editRouterId) {
+      setEditRouterPackages(null);
+      return;
+    }
+    api<{ items: { id: string; name: string; pricePaisa: number }[] }>(`/v1/merchant/packages?routerId=${encodeURIComponent(editRouterId)}`)
+      .then((r) => setEditRouterPackages(r.items ?? []))
+      .catch(() => setEditRouterPackages(null));
+  }, [editClient, editRouterId]);
+
+  const openEditModal = (c: ClientRow) => {
+    setEditClient(c);
+    setEditTab(1);
+    setEditErr(null);
+    setEditLoading(true);
+    setEditName(c.name);
+    setEditPhone(c.phone);
+    setEditAltPhone("");
+    setEditEmail("");
+    setEditConnType(c.isMacUser ? "mac" : "pppoe");
+    setEditMacAddress(c.macAddress ?? "");
+    setEditRouterId(c.routerId ?? "");
+    setEditBranchId(me?.branchId || branches[0]?.id || "");
+    setEditPackageId(c.packageId ?? "");
+    setEditPppoeUser(c.pppoeUsername ?? "");
+    setEditPppoePass("");
+    setShowEditPass(false);
+    setEditPopId(c.popId ?? "");
+    setEditZoneId(c.zoneId ?? "");
+    setEditAreaId(c.areaId ?? "");
+    setEditSubArea("");
+    setEditAddress("");
+    setEditNid("");
+    setEditNidLast4(null);
+    setEditMapsLink("");
+    setEditLat("");
+    setEditLng("");
+    setEditPhotoDataUrl(undefined);
+    setEditNidDocBase64(undefined);
+    setEditBillDay("5");
+    setEditDiscountTaka("0");
+    setEditClientType(c.clientType === "vip" ? "vip" : c.clientType === "free" ? "free" : "regular");
+    setEditOnuVendor("");
+    setEditOnuMac("");
+    setEditHomeRouterVendor("");
+    setEditHomeRouterIp("");
+    setEditFiberMeters("");
+    setEditNotes("");
+
+    api<{ client: Record<string, unknown> }>(`/v1/merchant/clients/${c.id}/profile`)
+      .then((res) => {
+        const cl = res.client ?? {};
+        setEditName(String(cl.name ?? c.name));
+        setEditPhone(String(cl.phone ?? c.phone));
+        setEditAltPhone(String(cl.altPhone ?? ""));
+        setEditEmail(String(cl.email ?? ""));
+        setEditConnType(cl.isMacUser ? "mac" : "pppoe");
+        setEditMacAddress(String(cl.macAddress ?? c.macAddress ?? ""));
+        setEditRouterId(String(cl.routerId ?? ""));
+        setEditBranchId(String(cl.branchId ?? me?.branchId ?? branches[0]?.id ?? ""));
+        setEditPackageId(String(cl.packageId ?? c.packageId ?? ""));
+        setEditPppoeUser(String(cl.pppoeUsername ?? c.pppoeUsername ?? ""));
+        setEditPopId(String(cl.popId ?? ""));
+        setEditZoneId(String(cl.zoneId ?? ""));
+        setEditAreaId(String(cl.areaId ?? ""));
+        setEditSubArea(String(cl.subArea ?? ""));
+        setEditAddress(String(cl.address ?? ""));
+        setEditNidLast4(cl.nidLast4 ? String(cl.nidLast4) : null);
+        setEditMapsLink(String(cl.googleMapsLink ?? ""));
+        setEditLat(cl.latitude != null ? String(cl.latitude) : "");
+        setEditLng(cl.longitude != null ? String(cl.longitude) : "");
+        setEditBillDay(cl.billDay != null ? String(cl.billDay) : "5");
+        setEditDiscountTaka(cl.discountPaisa != null ? String(Math.round(Number(cl.discountPaisa) / 100)) : "0");
+        setEditClientType(cl.clientType === "vip" ? "vip" : cl.clientType === "free" ? "free" : "regular");
+        setEditOnuVendor(String(cl.onuVendor ?? ""));
+        setEditOnuMac(String(cl.onuMac ?? ""));
+        setEditHomeRouterVendor(String(cl.homeRouterVendor ?? ""));
+        setEditHomeRouterIp(String(cl.homeRouterRemoteIp ?? ""));
+        setEditFiberMeters(cl.fiberMetersUsed != null ? String(cl.fiberMetersUsed) : "");
+        setEditNotes(String(cl.notes ?? ""));
+      })
+      .catch(() => {})
+      .finally(() => setEditLoading(false));
+  };
+
+  const saveEditModal = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editClient) return;
+    setEditErr(null);
+    if (!editName.trim()) { setEditErr(`${t(lang, "fullName")} *`); setEditTab(1); return; }
+    if (!isValidBdPhoneInput(editPhone)) { setEditErr(t(lang, "invalidPhoneErr")); setEditTab(1); return; }
+    if (editAltPhone.trim() && !isValidBdPhoneInput(editAltPhone)) { setEditErr(`${t(lang, "altPhoneLabel")}: ${t(lang, "invalidPhoneErr")}`); setEditTab(2); return; }
+    if (editConnType === "pppoe" && !editPppoeUser.trim()) { setEditErr(`${t(lang, "pppoeUsername")} *`); setEditTab(1); return; }
+    if (editConnType === "pppoe" && editPppoePass && editPppoePass.length < 6) { setEditErr(`${t(lang, "pppoePassword")}: min 6 chars`); setEditTab(1); return; }
+    if (editConnType === "mac" && !/^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(editMacAddress.trim())) { setEditErr("MAC Address must be in AA:BB:CC:DD:EE:FF format"); setEditTab(1); return; }
+    if (editConnType === "pppoe" && routers.length > 0 && !editRouterId) { setEditErr(`${t(lang, "mikrotikRouter")} *`); setEditTab(1); return; }
+    if (!editPackageId) { setEditErr(`${t(lang, "packageLabel")} *`); setEditTab(1); return; }
+
+    const parsedBillDay = Math.min(31, Math.max(1, Number(editBillDay) || 5));
+    const parsedDiscount = Math.max(0, Number(editDiscountTaka) || 0);
+    const parsedLat = editLat.trim() ? Number(editLat) : null;
+    const parsedLng = editLng.trim() ? Number(editLng) : null;
+    const parsedFiber = editFiberMeters.trim() ? Math.max(0, Number(editFiberMeters)) : null;
+
+    setEditSaving(true);
+    try {
+      await api(`/v1/merchant/clients/${editClient.id}`, {
+        method: "PATCH",
+        json: {
+          name: editName.trim(),
+          phone: editPhone.trim(),
+          altPhone: editAltPhone.trim() || null,
+          email: editEmail.trim() || null,
+          isMacUser: editConnType === "mac",
+          routerId: editRouterId || null,
+          ...(editBranchId ? { branchId: editBranchId } : {}),
+          packageId: editPackageId,
+          pppoeUsername: editConnType === "pppoe" ? editPppoeUser.trim() : null,
+          macAddress: editConnType === "mac" ? editMacAddress.trim() : null,
+          ...(editConnType === "pppoe" && editPppoePass ? { pppoePassword: editPppoePass } : {}),
+          ...(canEditZone ? {
+            popId: editPopId || null,
+            zoneId: editZoneId || null,
+            areaId: editAreaId || null,
+          } : {}),
+          subArea: editSubArea.trim() || null,
+          address: editAddress.trim() || null,
+          ...(canEditNid && editNid.trim() ? { nidNumber: editNid.trim() } : {}),
+          googleMapsLink: editMapsLink.trim() || null,
+          latitude: Number.isFinite(parsedLat) ? parsedLat : null,
+          longitude: Number.isFinite(parsedLng) ? parsedLng : null,
+          ...(editPhotoDataUrl !== undefined ? { photoDataUrl: editPhotoDataUrl } : {}),
+          ...(editNidDocBase64 !== undefined ? { nidDocBase64: editNidDocBase64 } : {}),
+          billDay: parsedBillDay,
+          permanentDiscountTaka: parsedDiscount,
+          clientType: editClientType,
+          onuVendor: editOnuVendor.trim() || null,
+          onuMac: editOnuMac.trim() || null,
+          homeRouterVendor: editHomeRouterVendor.trim() || null,
+          homeRouterRemoteIp: editHomeRouterIp.trim() || null,
+          fiberMetersUsed: Number.isFinite(parsedFiber) ? parsedFiber : null,
+          notes: editNotes.trim() || null,
+        },
+      });
+      setActionNotice(`${editName.trim()}: ✓`);
+      setEditClient(null);
+      reloadClients();
+    } catch (ex) {
+      setEditErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setEditSaving(false);
+    }
+  };
 
   const statusTabs: { key: string; label: string; count: number }[] = [
     { key: "", label: t(lang, "allClientsTab"), count: counts.all },
@@ -758,6 +979,64 @@ function ClientsPageInner() {
           <button type="button" className="sc-btn primary" onClick={openWizard}>
             {t(lang, "addClientPlusBtn")}
           </button>
+        )}
+        {selectedIds.length > 0 && (
+          <div style={{ position: "relative" }}>
+            <button
+              type="button"
+              className="sc-btn"
+              title={`${formatNum(selectedIds.length, lang)} ${t(lang, "selectedCountLabel")}`}
+              onClick={() => setBulkMenuOpen((v) => !v)}
+              style={{
+                borderRadius: 999,
+                minWidth: 42,
+                height: 38,
+                padding: "0 14px",
+                background: "#d97706",
+                color: "#fff",
+                borderColor: "#d97706",
+                fontWeight: 700,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                boxShadow: "0 0 0 3px rgba(217, 119, 6, 0.22)",
+              }}
+            >
+              <span>⚡</span>
+              <span>{formatNum(selectedIds.length, lang)}</span>
+            </button>
+            {bulkMenuOpen && (
+              <div
+                className="card"
+                style={{
+                  position: "absolute",
+                  right: 0,
+                  top: "calc(100% + 6px)",
+                  zIndex: 60,
+                  minWidth: 220,
+                  padding: 6,
+                  display: "grid",
+                  gap: 4,
+                  boxShadow: "0 10px 28px rgba(0,0,0,0.18)",
+                }}
+              >
+                <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--muted)", padding: "4px 8px", borderBottom: "1px solid var(--line)" }}>
+                  {formatNum(selectedIds.length, lang)} {t(lang, "selectedCountLabel")}
+                </div>
+                {BULK_ACTIONS.map((a) => (
+                  <button
+                    key={a.key}
+                    type="button"
+                    className="sc-btn"
+                    style={{ justifyContent: "flex-start", border: 0, background: "transparent", textAlign: "left" }}
+                    onClick={() => runBulkPreview(a.key)}
+                  >
+                    {a.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         )}
       </div>
 
@@ -857,20 +1136,6 @@ function ClientsPageInner() {
         </div>
       </div>
 
-      {selectedIds.length > 0 && (
-        <div className="banner" style={{ marginBottom: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-          <strong>{formatNum(selectedIds.length, lang)} {t(lang, "selectedCountLabel")}</strong>
-          <select value={bulkAction} onChange={(e) => setBulkAction(e.target.value)}>
-            <option value="">{t(lang, "chooseActionOpt")}</option>
-            {BULK_ACTIONS.map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}
-          </select>
-          <button type="button" className="sc-btn primary" disabled={!bulkAction} onClick={runBulkPreview}>
-            {t(lang, "bulkPreviewBtn")}
-          </button>
-          <button type="button" className="sc-btn" onClick={() => setSelectedIds([])}>{t(lang, "cancel")}</button>
-        </div>
-      )}
-
       {actionNotice && <div className="notice" style={{ marginBottom: 12 }}>{actionNotice}</div>}
       {err && <div className="notice">{err}</div>}
       {!err && (
@@ -898,39 +1163,46 @@ function ClientsPageInner() {
                   const isPaid = dueNum <= 0 && c.status === "active" && c.clientType !== "free";
                   const dayColor = (c.dayLeft ?? 0) <= 0 ? "var(--red)" : (c.dayLeft ?? 0) < 10 ? "var(--amber, #d97706)" : "var(--green-600)";
                   return (
-                    <tr key={c.id} style={{ cursor: "pointer" }} onClick={() => router.push(`/clients/profile/?id=${c.id}`)}>
-                      <td onClick={(e) => e.stopPropagation()}>
+                    <tr key={c.id}>
+                      <td>
                         <input type="checkbox" checked={selectedIds.includes(c.id)} onChange={() => toggleRow(c.id)} />
                       </td>
                       <td>
                         <div style={{ fontSize: 12, fontWeight: 700, color: "var(--red)" }}>{c.code}</div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <ClientStatusDot online={c.isOnline} lang={lang} />
-                          <strong>{c.name}</strong>
-                        </div>
+                        <div><strong>{c.name}</strong></div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>{c.phone}</div>
                       </td>
-                      <td onClick={(e) => e.stopPropagation()}>
+                      <td>
                         {c.popName && <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 2 }}>{c.popName}</div>}
-                        <div style={{ color: "var(--green-600)", fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }} onClick={() => router.push(`/clients/profile/?id=${c.id}`)}>
-                          {c.pppoeUsername}
-                        </div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--muted)" }}>
-                          <code>{revealedMap[c.id] ?? "••••••"}</code>
-                          <button
-                            type="button"
-                            title={t(lang, "revealPassBtn")}
-                            style={{ background: "none", border: 0, cursor: "pointer", padding: 0, fontSize: 13 }}
-                            onClick={() => revealInlinePassword(c.id)}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <ClientStatusDot online={c.isOnline} lang={lang} />
+                          <Link
+                            href={`/clients/profile/?id=${c.id}`}
+                            style={{ color: "var(--green-600)", fontWeight: 700, textDecoration: "none" }}
                           >
-                            👁
-                          </button>
+                            {c.isMacUser ? (c.macAddress || c.code) : (c.pppoeUsername || c.code)}
+                          </Link>
                         </div>
-                        <div style={{ marginTop: 3 }}>
-                          {!c.routerId && !c.isMacUser ? (
-                            <span className="pill amber" style={{ fontSize: 10.5 }}>{t(lang, "noMikrotikBadge")}</span>
-                          ) : c.isMacUser && !c.routerId ? (
+                        {c.isMacUser ? (
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
                             <span className="pill blue" style={{ fontSize: 10.5 }}>MAC</span>
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--muted)" }}>
+                            <code>{revealedMap[c.id] ?? "••••••"}</code>
+                            <button
+                              type="button"
+                              title={t(lang, "revealPassBtn")}
+                              style={{ background: "none", border: 0, cursor: "pointer", padding: 0, fontSize: 13 }}
+                              onClick={() => revealInlinePassword(c.id)}
+                            >
+                              👁
+                            </button>
+                          </div>
+                        )}
+                        <div style={{ marginTop: 3 }}>
+                          {!c.routerId ? (
+                            <span className="pill amber" style={{ fontSize: 10.5 }}>{t(lang, "noMikrotikBadge")}</span>
                           ) : c.routerName ? (
                             <span style={{ fontSize: 11, color: "var(--muted)" }}>{c.routerName}</span>
                           ) : null}
@@ -979,7 +1251,7 @@ function ClientsPageInner() {
                       </td>
                       <td onClick={(e) => e.stopPropagation()} style={{ position: "relative" }}>
                         <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
-                          {c.clientType !== "vip" && c.clientType !== "free" && (
+                          {c.clientType !== "free" && (
                             <button
                               type="button"
                               className="sc-btn"
@@ -991,21 +1263,14 @@ function ClientsPageInner() {
                               }}
                             >💳</button>
                           )}
-                          <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => {
-                            setEditClient(c);
-                            setEditName(c.name);
-                            setEditPhone(c.phone);
-                            setEditPopId(c.popId ?? "");
-                            setEditZoneId(c.zoneId ?? "");
-                            setEditAreaId(c.areaId ?? "");
-                          }}>✎</button>
+                          <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => openEditModal(c)}>✎</button>
                           <button type="button" className="sc-btn" title={c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")} onClick={() =>
                             runRowPost(`/v1/merchant/clients/${c.id}/${c.status === "blocked" ? "unlock" : "lock"}`, c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn"))
                           }>{c.status === "blocked" ? "🔓" : "🔒"}</button>
                           <button type="button" className="sc-btn" title={c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")} onClick={() =>
                             runRowPost(`/v1/merchant/clients/${c.id}/${c.status === "inactive" ? "reactivate" : "inactive"}`, c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn"))
                           }>{c.status === "inactive" ? "▶" : "⏸"}</button>
-                          <button type="button" className="sc-btn" title={t(lang, "ticketBtn")} onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername)}`)}>🎫</button>
+                          <button type="button" className="sc-btn" title={t(lang, "ticketBtn")} onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername ?? c.macAddress ?? c.code)}`)}>🎫</button>
                           <button
                             type="button"
                             className="sc-btn"
@@ -1030,7 +1295,7 @@ function ClientsPageInner() {
                             style={{ display: "grid", gap: 4, padding: 10 }}
                           >
                             <div style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)", marginTop: 2 }}>{t(lang, "groupMoney")}</div>
-                            {c.clientType !== "vip" && c.clientType !== "free" && (
+                            {c.clientType !== "free" && (
                               <button
                                 type="button"
                                 className="sc-btn"
@@ -1058,12 +1323,7 @@ function ClientsPageInner() {
                             <button type="button" className="sc-btn" onClick={() => router.push(`/clients/profile/?id=${c.id}`)}>{t(lang, "viewProfileBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => {
                               setOpenMenuId(null);
-                              setEditClient(c);
-                              setEditName(c.name);
-                              setEditPhone(c.phone);
-                              setEditPopId(c.popId ?? "");
-                              setEditZoneId(c.zoneId ?? "");
-                              setEditAreaId(c.areaId ?? "");
+                              openEditModal(c);
                             }}>{t(lang, "editBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("password"))}>{t(lang, "pppoePassBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("cycle"))}>{t(lang, "billCycleBtn")}</button>
@@ -1074,7 +1334,7 @@ function ClientsPageInner() {
                             }}>{t(lang, "trashBtn")}</button>
 
                             <div style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)", marginTop: 6 }}>{t(lang, "groupOther")}</div>
-                            <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername)}`)}>{t(lang, "ticketBtn")}</button>
+                            <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername ?? c.macAddress ?? c.code)}`)}>{t(lang, "ticketBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("sms"))}>{t(lang, "sendSmsTitle")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("ip"))}>{t(lang, "ipLogBtn")}</button>
                             <button type="button" className="sc-btn" onClick={() => router.push(profUrl("activity"))}>{t(lang, "activityLogBtn")}</button>
@@ -1203,9 +1463,17 @@ function ClientsPageInner() {
         <RechargeModal
           client={{
             id: rechargeClient.id,
+            code: rechargeClient.code,
             name: rechargeClient.name,
+            phone: rechargeClient.phone,
+            packageName: rechargeClient.packageName ?? undefined,
             pppoeUsername: rechargeClient.pppoeUsername,
+            isMacUser: rechargeClient.isMacUser,
+            macAddress: rechargeClient.macAddress,
             isOnline: rechargeClient.isOnline,
+            status: rechargeClient.status,
+            billDay: rechargeClient.billDay ?? undefined,
+            billingSystem: rechargeClient.billingSystem,
             monthlyBillPaisa: Number(rechargeClient.billPaisa ?? 0),
             duePaisa: Number(rechargeClient.duePaisa ?? 0),
             advancePaisa: Number(rechargeClient.advancePaisa ?? 0),
@@ -1215,8 +1483,12 @@ function ClientsPageInner() {
           receivedByName={me?.name ?? "Staff"}
           partialDueCapPaisa={me?.partialDueCapPaisa ?? 20000}
           onClose={() => setRechargeClient(null)}
-          onSuccess={() => {
-            setActionNotice(`${rechargeClient.name}: ${t(lang, "rechargeBtn")} ✓`);
+          onSuccess={(res) => {
+            setActionNotice(
+              res
+                ? `${rechargeClient.name}: ${formatMoney(res.totalCollectedPaisa, lang)} · ${res.billingMonth} · ${res.method} · ${res.receivedByName ?? (me?.name ?? "")} · ${t(lang, "expireDate")}: ${formatDisplayDate(res.newExpiresOn, lang)}`
+                : `${rechargeClient.name}: ${t(lang, "rechargeBtn")} ✓`,
+            );
             reloadClients();
           }}
         />
@@ -1224,55 +1496,281 @@ function ClientsPageInner() {
 
       {editClient && (
         <div className="modal-backdrop">
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "editClientTitle")}: {editClient.code}</h3>
+          <div
+            className="modal-card"
+            style={{ width: "min(760px, 96vw)", maxHeight: "90vh", overflowY: "auto" }}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.target as HTMLElement)?.tagName === "INPUT") {
+                e.preventDefault();
+              }
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingBottom: 10, borderBottom: "1px solid var(--line)", marginBottom: 12 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>{t(lang, "editClientTitle")}: {editClient.code}</h3>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                  {editClient.pppoeUsername} {editLoading ? `· ${t(lang, "loadingLabel")}` : ""}
+                </div>
+              </div>
               <button type="button" className="sc-btn" onClick={() => setEditClient(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
-            <form className="form" onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                await api(`/v1/merchant/clients/${editClient.id}`, {
-                  method: "PATCH",
-                  json: {
-                    name: editName,
-                    phone: editPhone,
-                    ...(canEditZone ? {
-                      popId: editPopId || null,
-                      zoneId: editZoneId || null,
-                      areaId: editAreaId || null,
-                    } : {}),
-                  },
-                });
-                setActionNotice(`${editName}: ✓`);
-                setEditClient(null);
-                reloadClients();
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-            }}>
-              <label>{t(lang, "fullName")}<input required value={editName} onChange={(e) => setEditName(e.target.value)} /></label>
-              <label>{t(lang, "phone")}<input required value={editPhone} onChange={(e) => setEditPhone(e.target.value)} /></label>
-              <label>{t(lang, "popLabel")}
-                <select value={editPopId} disabled={!canEditZone} onChange={(e) => { setEditPopId(e.target.value); setEditZoneId(""); setEditAreaId(""); }}>
-                  <option value="">—</option>
-                  {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                </select>
-              </label>
-              <label>{t(lang, "zoneLabel")}
-                <select value={editZoneId} disabled={!canEditZone || !editPopId} onChange={(e) => { setEditZoneId(e.target.value); setEditAreaId(""); }}>
-                  <option value="">—</option>
-                  {editModalZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-                </select>
-              </label>
-              <label>{t(lang, "areaLabel")}
-                <select value={editAreaId} disabled={!canEditZone || !editZoneId} onChange={(e) => setEditAreaId(e.target.value)}>
-                  <option value="">—</option>
-                  {editModalAreas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                </select>
-              </label>
-              {!canEditZone && <div style={{ fontSize: 12, color: "var(--muted)" }}>{t(lang, "noPermDisabledMsg")}</div>}
-              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                <button type="button" className="sc-btn" onClick={() => setEditClient(null)}>{t(lang, "cancel")}</button>
-                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+
+            {/* 3-Tab Switcher matching Add Client Wizard */}
+            <div className="wiz-steps" style={{ marginTop: 0 }}>
+              {([
+                { n: 1 as const, label: t(lang, "editTabAccount") },
+                { n: 2 as const, label: t(lang, "editTabDetails") },
+                { n: 3 as const, label: t(lang, "editTabBilling") },
+              ]).map((tb) => (
+                <button
+                  key={tb.n}
+                  type="button"
+                  className={`wiz-step-tab ${editTab === tb.n ? "on" : ""}`}
+                  style={{ border: 0, cursor: "pointer" }}
+                  onClick={() => setEditTab(tb.n)}
+                >
+                  {tb.label}
+                </button>
+              ))}
+            </div>
+
+            {editErr && <div className="error" style={{ marginBottom: 12 }}>{editErr}</div>}
+
+            <form onSubmit={saveEditModal} style={{ display: "grid", gap: 14 }}>
+              {editTab === 1 && (
+                <div className="wiz-grid">
+                  <label className="wiz-field">
+                    <span>{t(lang, "fullName")} <span className="wiz-star">*</span></span>
+                    <input required value={editName} onChange={(e) => setEditName(e.target.value)} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "phone")} <span className="wiz-star">*</span></span>
+                    <input required value={editPhone} onChange={(e) => setEditPhone(e.target.value)} placeholder="01XXXXXXXXX" />
+                  </label>
+                  <div className="wiz-field">
+                    <span>{t(lang, "connType")}</span>
+                    <div className="wiz-radio-row">
+                      <label>
+                        <input type="radio" name="edit_conntype" checked={editConnType === "pppoe"} onChange={() => setEditConnType("pppoe")} />
+                        PPPoE
+                      </label>
+                      <label>
+                        <input type="radio" name="edit_conntype" checked={editConnType === "mac"} onChange={() => { setEditConnType("mac"); setEditRouterId(""); }} />
+                        MAC
+                      </label>
+                    </div>
+                  </div>
+                  {editConnType === "pppoe" ? (
+                    <>
+                      <label className="wiz-field">
+                        <span>{t(lang, "mikrotikRouter")} <span className="wiz-star">*</span></span>
+                        <select value={editRouterId} onChange={(e) => setEditRouterId(e.target.value)}>
+                          <option value="">{t(lang, "selectShort")}</option>
+                          {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                        </select>
+                      </label>
+                      <label className="wiz-field">
+                        <span>{t(lang, "pppoeUsername")} <span className="wiz-star">*</span></span>
+                        <input required value={editPppoeUser} autoComplete="off" onChange={(e) => setEditPppoeUser(e.target.value)} />
+                      </label>
+                      <label className="wiz-field">
+                        <span>{t(lang, "pppoePassword")}</span>
+                        <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                          <input
+                            type={showEditPass ? "text" : "password"}
+                            value={editPppoePass}
+                            autoComplete="new-password"
+                            placeholder={t(lang, "optionalKeepPassPlaceholder")}
+                            onChange={(e) => setEditPppoePass(e.target.value)}
+                            style={{ width: "100%", paddingRight: 36 }}
+                          />
+                          <button
+                            type="button"
+                            aria-label={showEditPass ? "Hide" : "Show"}
+                            onClick={() => setShowEditPass((v) => !v)}
+                            style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}
+                          >
+                            {showEditPass ? "🙈" : "👁"}
+                          </button>
+                        </div>
+                      </label>
+                    </>
+                  ) : (
+                    <label className="wiz-field">
+                      <span>{t(lang, "macAddress")} <span className="wiz-star">*</span></span>
+                      <input required value={editMacAddress} placeholder="AA:BB:CC:DD:EE:FF" onChange={(e) => setEditMacAddress(e.target.value)} />
+                    </label>
+                  )}
+                  <label className="wiz-field full">
+                    <span>{t(lang, "packageLabel")} <span className="wiz-star">*</span></span>
+                    <select required value={editPackageId} onChange={(e) => setEditPackageId(e.target.value)}>
+                      <option value="">—</option>
+                      {(editRouterPackages && editRouterPackages.length > 0 ? editRouterPackages : packages).map((p) => (
+                        <option key={p.id} value={p.id}>{p.name} — {formatMoney(p.pricePaisa, lang)}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
+
+              {editTab === 2 && (
+                <div className="wiz-grid">
+                  {branches.length > 0 && (
+                    <label className="wiz-field full">
+                      <span>{t(lang, "branchLabel")} <span className="wiz-star">*</span></span>
+                      <select required value={editBranchId} onChange={(e) => setEditBranchId(e.target.value)}>
+                        {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                      </select>
+                    </label>
+                  )}
+                  <label className="wiz-field">
+                    <span>{t(lang, "popLabel")}</span>
+                    <select value={editPopId} disabled={!canEditZone} onChange={(e) => { setEditPopId(e.target.value); setEditZoneId(""); setEditAreaId(""); }}>
+                      <option value="">—</option>
+                      {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "zoneLabel")}</span>
+                    <select value={editZoneId} disabled={!canEditZone || !editPopId} onChange={(e) => { setEditZoneId(e.target.value); setEditAreaId(""); }}>
+                      <option value="">—</option>
+                      {editModalZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                    </select>
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "areaLabel")}</span>
+                    <select value={editAreaId} disabled={!canEditZone || !editZoneId} onChange={(e) => setEditAreaId(e.target.value)}>
+                      <option value="">—</option>
+                      {editModalAreas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    </select>
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "subAreaLabel")}</span>
+                    <input value={editSubArea} onChange={(e) => setEditSubArea(e.target.value)} />
+                  </label>
+                  <label className="wiz-field full">
+                    <span>{t(lang, "addressLabel")}</span>
+                    <input value={editAddress} onChange={(e) => setEditAddress(e.target.value)} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "altPhoneLabel")}</span>
+                    <input value={editAltPhone} onChange={(e) => setEditAltPhone(e.target.value)} placeholder="01XXXXXXXXX" />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "emailLabel")}</span>
+                    <input type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "nidNumberLabel")}</span>
+                    <input
+                      disabled={!canEditNid}
+                      value={editNid}
+                      placeholder={editNidLast4 ? `••••${editNidLast4}` : ""}
+                      onChange={(e) => setEditNid(e.target.value)}
+                    />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "mapsLinkLabel")}</span>
+                    <input value={editMapsLink} onChange={(e) => setEditMapsLink(e.target.value)} placeholder="https://www.google.com/maps?q=24.37,88.60" />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "latitudeLabel")}</span>
+                    <input type="number" step="0.000001" value={editLat} onChange={(e) => setEditLat(e.target.value)} placeholder="e.g. 24.3745" />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "longitudeLabel")}</span>
+                    <input type="number" step="0.000001" value={editLng} onChange={(e) => setEditLng(e.target.value)} placeholder="e.g. 88.6042" />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "photoUploadLabel")}</span>
+                    <input type="file" accept="image/*" onChange={(e) => {
+                      const f = e.target.files?.[0]; if (!f) return;
+                      const r = new FileReader(); r.onload = () => setEditPhotoDataUrl(String(r.result ?? "")); r.readAsDataURL(f);
+                    }} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "nidDocLabel")}</span>
+                    <input type="file" accept="image/*,.pdf" onChange={(e) => {
+                      const f = e.target.files?.[0]; if (!f) return;
+                      const r = new FileReader(); r.onload = () => setEditNidDocBase64(String(r.result ?? "")); r.readAsDataURL(f);
+                    }} />
+                  </label>
+                  {!canEditZone && <div className="wiz-field full" style={{ fontSize: 12, color: "var(--muted)" }}>{t(lang, "noPermDisabledMsg")}</div>}
+                </div>
+              )}
+
+              {editTab === 3 && (
+                <div className="wiz-grid">
+                  <label className="wiz-field">
+                    <span>{t(lang, "billDayLabel")}</span>
+                    <input type="number" min={1} max={31} value={editBillDay} onChange={(e) => setEditBillDay(e.target.value)} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "permDiscountLabel")}</span>
+                    <input type="number" min={0} value={editDiscountTaka} onChange={(e) => setEditDiscountTaka(e.target.value)} />
+                  </label>
+                  <div className="wiz-field full">
+                    <span>{t(lang, "clientTypeLabel")}</span>
+                    <div className="wiz-radio-row">
+                      <label>
+                        <input type="radio" name="edit_ctype" checked={editClientType === "regular"} onChange={() => setEditClientType("regular")} />
+                        {t(lang, "regularTypeLabel")}
+                      </label>
+                      <label>
+                        <input type="radio" name="edit_ctype" checked={editClientType === "vip"} onChange={() => setEditClientType("vip")} />
+                        VIP
+                      </label>
+                      <label>
+                        <input type="radio" name="edit_ctype" checked={editClientType === "free"} onChange={() => setEditClientType("free")} />
+                        Free
+                      </label>
+                    </div>
+                  </div>
+                  <label className="wiz-field">
+                    <span>{t(lang, "onuVendorLabel")}</span>
+                    <input value={editOnuVendor} onChange={(e) => setEditOnuVendor(e.target.value)} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "onuMacLabel")}</span>
+                    <input value={editOnuMac} onChange={(e) => setEditOnuMac(e.target.value)} placeholder="AA:BB:CC:DD:EE:FF" />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "homeRouterVendorLabel")}</span>
+                    <input value={editHomeRouterVendor} onChange={(e) => setEditHomeRouterVendor(e.target.value)} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "homeRouterRemoteIpLabel")}</span>
+                    <input value={editHomeRouterIp} onChange={(e) => setEditHomeRouterIp(e.target.value)} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "fiberMetersLabel")}</span>
+                    <input type="number" min={0} value={editFiberMeters} onChange={(e) => setEditFiberMeters(e.target.value)} />
+                  </label>
+                  <label className="wiz-field full">
+                    <span>{t(lang, "notesLabel")}</span>
+                    <textarea rows={3} value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
+                  </label>
+                </div>
+              )}
+
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {editTab > 1 && (
+                    <button type="button" className="sc-btn" onClick={() => setEditTab((editTab - 1) as 1 | 2)}>
+                      ← {t(lang, "backBtn")}
+                    </button>
+                  )}
+                  {editTab < 3 && (
+                    <button type="button" className="sc-btn" onClick={() => setEditTab((editTab + 1) as 2 | 3)}>
+                      {t(lang, "nextBtn")} →
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button type="button" className="sc-btn" onClick={() => setEditClient(null)}>{t(lang, "cancel")}</button>
+                  <button type="submit" className="sc-btn primary" disabled={editSaving}>{editSaving ? t(lang, "saving") : t(lang, "save")}</button>
+                </div>
               </div>
             </form>
           </div>
@@ -1429,6 +1927,14 @@ function ClientsPageInner() {
                 </select>
               </label>
               <label>{t(lang, "expireDate")} ★<DateInput required value={lessExpire} onChange={setLessExpire} /></label>
+              {branches.length > 0 && (
+                <label>
+                  {t(lang, "branchLabel")} ★
+                  <select required value={lessBranchId} onChange={(e) => setLessBranchId(e.target.value)}>
+                    {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                  </select>
+                </label>
+              )}
               <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 6 }}>
                 <button type="button" className="sc-btn" onClick={() => setLessOpen(false)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary" disabled={lessSaving}>{lessSaving ? t(lang, "saving") : t(lang, "save")}</button>
@@ -1481,22 +1987,51 @@ function ClientsPageInner() {
 
             {step === 1 && (
               <div className="wiz-grid" style={{ paddingTop: 6 }}>
-                <label className="wiz-field">
-                  <span>{t(lang, "pppoeUsername")} <span className="wiz-star">*</span></span>
-                  <input value={pppoeUsername} autoComplete="off" onChange={(e) => setPppoeUsername(e.target.value)} />
-                  {dupOwner && (
-                    <span style={{ color: "var(--red)", fontSize: 12, fontWeight: 500 }}>
-                      {t(lang, "dupUsernameErr")} <b>{dupOwner}</b>
-                    </span>
-                  )}
-                </label>
-                <label className="wiz-field">
-                  <span>{t(lang, "pppoePassword")} <span className="wiz-star">*</span></span>
-                  <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-                    <input type={showWizPass ? "text" : "password"} value={pppoePassword} autoComplete="new-password" onChange={(e) => setPppoePassword(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
-                    <button type="button" aria-label={showWizPass ? "Hide" : "Show"} onClick={() => setShowWizPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showWizPass ? "🙈" : "👁"}</button>
+                <div className="wiz-field">
+                  <span>{t(lang, "connType")}</span>
+                  <div className="wiz-radio-row">
+                    <label>
+                      <input type="radio" name="wiz_conntype" checked={connectionType === "pppoe"} onChange={() => setConnectionType("pppoe")} />
+                      PPPoE
+                    </label>
+                    <label>
+                      <input type="radio" name="wiz_conntype" checked={connectionType === "mac"} onChange={() => { setConnectionType("mac"); setRouterId(""); }} />
+                      MAC
+                    </label>
                   </div>
-                </label>
+                </div>
+                {connectionType === "pppoe" ? (
+                  <>
+                    <label className="wiz-field">
+                      <span>{t(lang, "mikrotikRouter")} <span className="wiz-star">*</span></span>
+                      <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
+                        <option value="">{t(lang, "selectShort")}</option>
+                        {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                      </select>
+                    </label>
+                    <label className="wiz-field">
+                      <span>{t(lang, "pppoeUsername")} <span className="wiz-star">*</span></span>
+                      <input value={pppoeUsername} autoComplete="off" onChange={(e) => setPppoeUsername(e.target.value)} />
+                      {dupOwner && (
+                        <span style={{ color: "var(--red)", fontSize: 12, fontWeight: 500 }}>
+                          {t(lang, "dupUsernameErr")} <b>{dupOwner}</b>
+                        </span>
+                      )}
+                    </label>
+                    <label className="wiz-field">
+                      <span>{t(lang, "pppoePassword")} <span className="wiz-star">*</span></span>
+                      <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                        <input type={showWizPass ? "text" : "password"} value={pppoePassword} autoComplete="new-password" onChange={(e) => setPppoePassword(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
+                        <button type="button" aria-label={showWizPass ? "Hide" : "Show"} onClick={() => setShowWizPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showWizPass ? "🙈" : "👁"}</button>
+                      </div>
+                    </label>
+                  </>
+                ) : (
+                  <label className="wiz-field">
+                    <span>{t(lang, "macAddress")} <span className="wiz-star">*</span></span>
+                    <input value={macAddress} placeholder="AA:BB:CC:DD:EE:FF" onChange={(e) => setMacAddress(e.target.value)} />
+                  </label>
+                )}
                 <label className="wiz-field">
                   <span>{t(lang, "fullName")} <span className="wiz-star">*</span></span>
                   <input value={fullName} onChange={(e) => setFullName(e.target.value)} />
@@ -1516,25 +2051,11 @@ function ClientsPageInner() {
                   <span>{t(lang, "expireDate")} <span className="wiz-star">*</span></span>
                   <DateInput value={expireDate} onChange={setExpireDate} />
                 </label>
-                <div className="wiz-field">
-                  <span>{t(lang, "connType")}</span>
-                  <div className="wiz-radio-row">
-                    <label>
-                      <input type="radio" name="wiz_conntype" checked={connectionType === "pppoe"} onChange={() => setConnectionType("pppoe")} />
-                      PPPoE
-                    </label>
-                    <label>
-                      <input type="radio" name="wiz_conntype" checked={connectionType === "mac"} onChange={() => { setConnectionType("mac"); setRouterId(""); setMacAddress(""); }} />
-                      MAC
-                    </label>
-                  </div>
-                </div>
-                {connectionType === "pppoe" && (
+                {branches.length > 0 && (
                   <label className="wiz-field">
-                    <span>{t(lang, "mikrotikRouter")} <span className="wiz-star">*</span></span>
-                    <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>
-                      <option value="">{t(lang, "selectShort")}</option>
-                      {routers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                    <span>{t(lang, "branchLabel")} <span className="wiz-star">*</span></span>
+                    <select required value={wizBranchId} onChange={(e) => setWizBranchId(e.target.value)}>
+                      {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
                     </select>
                   </label>
                 )}

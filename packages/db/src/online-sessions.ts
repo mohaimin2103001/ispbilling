@@ -232,21 +232,27 @@ export async function pollRouterActiveSessions(
 
   let actives: Record<string, string>[];
   let pppLogs: Record<string, string>[] = [];
+  let dhcpLeases: Record<string, string>[] = [];
   const clients = await tx<{
     id: string;
     name: string;
-    pppoe_username: string;
+    pppoe_username: string | null;
     status: string;
     is_blocked: boolean;
     is_inactive: boolean;
     mac_address: string | null;
     mac_bound: boolean;
     mac_bind_mode: string;
+    is_mac_user: boolean;
+    router_id: string | null;
   }[]>`
-    SELECT id, name, pppoe_username, status, is_blocked, is_inactive, mac_address, mac_bound, mac_bind_mode
+    SELECT id, name, pppoe_username, status, is_blocked, is_inactive, mac_address, mac_bound, mac_bind_mode,
+           COALESCE(is_mac_user, false) AS is_mac_user, router_id
     FROM clients
     WHERE tenant_id = ${tenantId} AND deleted_at IS NULL`;
-  const clientByName = new Map(clients.map((c) => [c.pppoe_username.toLowerCase(), c]));
+  const clientByName = new Map(
+    clients.filter((c) => Boolean(c.pppoe_username)).map((c) => [c.pppoe_username!.toLowerCase(), c]),
+  );
 
   let cpuLoad: number | null = null;
   let memUsedBytes: number | null = null;
@@ -273,6 +279,12 @@ export async function pollRouterActiveSessions(
         logs = await api.command(["/log/print", "?topics=ppp,info"]);
       } catch {
         logs = [];
+      }
+      let leases: Record<string, string>[] = [];
+      try {
+        leases = await api.command(["/ip/dhcp-server/lease/print"]);
+      } catch {
+        leases = [];
       }
       // Best-effort §6.3 CPU/RAM & §6.4 WAN ping telemetry
       try {
@@ -312,10 +324,11 @@ export async function pollRouterActiveSessions(
           }
         }
       } catch { /* ignore if ping restricted */ }
-      return { list: list.filter((a) => !kickIds.includes(a[".id"] ?? "")), logs };
+      return { list: list.filter((a) => !kickIds.includes(a[".id"] ?? "")), logs, leases };
     });
     actives = res.list;
     pppLogs = res.logs;
+    dhcpLeases = res.leases;
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const classified = classifyRouterErrorReason(e instanceof RouterOsError ? e.reasonKey : "unreachable", msg);
@@ -526,6 +539,27 @@ export async function pollRouterActiveSessions(
     }
     await closeOpenSession(tx, tenantId, row, reason, now);
     closed++;
+  }
+
+  // Update MAC client online status from live DHCP Server leases on this router
+  const boundMacs = new Set<string>();
+  for (const l of dhcpLeases) {
+    const st = (l["status"] ?? "").toLowerCase();
+    const disabled = (l["disabled"] ?? "false").toLowerCase() === "true";
+    if (st === "bound" && !disabled) {
+      const m = normalizeMac(l["mac-address"]);
+      if (m) boundMacs.add(m);
+    }
+  }
+  for (const mc of clients) {
+    if (!mc.is_mac_user || mc.router_id !== routerId) continue;
+    const norm = normalizeMac(mc.mac_address);
+    const online = Boolean(norm && boundMacs.has(norm));
+    await tx`
+      UPDATE clients
+      SET is_online = ${online},
+          last_seen_at = CASE WHEN ${online} THEN ${now} ELSE last_seen_at END
+      WHERE id = ${mc.id}`;
   }
 
   const [counts] = await tx<{ total: string; online: string }[]>`

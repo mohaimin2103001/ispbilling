@@ -355,10 +355,35 @@ export default function ClientProfilePage() {
     } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
   };
 
+  const [backUrl, setBackUrl] = useState("/clients/");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const fromParam = new URLSearchParams(window.location.search).get("from");
+    if (fromParam && fromParam.startsWith("/") && !fromParam.startsWith("//") && !fromParam.startsWith("/clients/profile")) {
+      sessionStorage.setItem("isp_profile_return_to", fromParam);
+      setBackUrl(fromParam);
+      return;
+    }
+    const saved = sessionStorage.getItem("isp_profile_return_to");
+    if (saved && saved.startsWith("/") && !saved.startsWith("//") && !saved.startsWith("/clients/profile")) {
+      setBackUrl(saved);
+    } else {
+      setBackUrl("/clients/");
+    }
+  }, []);
+
+  const backLabel =
+    backUrl === "/"
+      ? `← ${t(lang, "dashboard")}`
+      : backUrl.startsWith("/clients")
+        ? t(lang, "backToClients")
+        : `← ${lang === "bn" ? "ফিরে যান" : "Back"}`;
+
   return (
     <Shell>
       <div className="dash-bar">
-        <Link className="sc-btn" href="/clients/">{t(lang, "backToClients")}</Link>
+        <Link className="sc-btn" href={backUrl}>{backLabel}</Link>
         {data?.navigation?.prevId && (
           <button type="button" className="sc-btn" onClick={() => router.push(`/clients/profile/?id=${data.navigation.prevId}`)}>←</button>
         )}
@@ -476,7 +501,7 @@ export default function ClientProfilePage() {
 
           {/* Tidy Primary Action Bar + Scrollable ⋮ Action Menu (Part 5.2 & Part 12) */}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 16, position: "relative" }}>
-            {data.client.clientType !== "vip" && data.client.clientType !== "free" && (
+            {data.client.clientType !== "free" && (
               <button
                 type="button"
                 className="sc-btn primary"
@@ -1004,9 +1029,16 @@ export default function ClientProfilePage() {
         <RechargeModal
           client={{
             id: clientId,
+            code: data.client.code ? String(data.client.code) : undefined,
             name: String(data.client.name),
-            pppoeUsername: String(data.client.pppoeUsername),
+            phone: data.client.phone ? String(data.client.phone) : undefined,
+            packageName: data.client.packageName ? String(data.client.packageName) : undefined,
+            pppoeUsername: data.client.pppoeUsername ? String(data.client.pppoeUsername) : null,
+            isMacUser: Boolean(data.client.isMacUser),
+            macAddress: data.client.macAddress ? String(data.client.macAddress) : null,
             isOnline: Boolean(data.client.isOnline),
+            status: data.client.status ? String(data.client.status) : undefined,
+            billDay: data.client.billDay ? Number(data.client.billDay) : undefined,
             monthlyBillPaisa: Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa ?? 0)),
             duePaisa: data.money.duePaisa,
             advancePaisa: data.money.advancePaisa,
@@ -1017,8 +1049,12 @@ export default function ClientProfilePage() {
           receivedByName={me?.name ?? "Staff"}
           partialDueCapPaisa={Number((me as { partialDueCapPaisa?: number } | null)?.partialDueCapPaisa ?? 20000)}
           onClose={() => setActiveModal(null)}
-          onSuccess={() => {
-            setNotice(`${t(lang, "rechargeBtn")} ✓`);
+          onSuccess={(res) => {
+            setNotice(
+              res
+                ? `${formatMoney(res.totalCollectedPaisa, lang)} · ${res.billingMonth} · ${res.method} · ${res.receivedByName ?? (me?.name ?? "")} · ${t(lang, "expireDate")}: ${formatDisplayDate(res.newExpiresOn, lang)}`
+                : `${t(lang, "rechargeBtn")} ✓`,
+            );
             load(clientId);
           }}
         />

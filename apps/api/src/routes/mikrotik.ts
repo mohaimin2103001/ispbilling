@@ -12,6 +12,7 @@ import {
   normalizeRouterEndpoint,
   pushClientSecretLive,
   removeClientSecretLive,
+  resolveDefaultBranchId,
   RouterOsError,
   selectivePackageSyncLive,
   syncRouterUsersLive,
@@ -100,6 +101,8 @@ mikrotik.patch(
     autoHeal: z.boolean().optional(),
     useTls: z.boolean().optional(),
     natPublicIp: z.string().trim().min(7).max(45).nullable().optional(),
+    popId: z.string().uuid().nullable().optional(),
+    branchId: z.string().uuid().optional(),
     status: z.enum(["connected", "failed", "unknown"]).optional(),
     boardModel: z.string().max(120).nullable().optional(),
     routerosVersion: z.string().max(80).nullable().optional(),
@@ -117,9 +120,16 @@ mikrotik.patch(
         const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
         pwEnc = encrypt(b.password, dek);
       }
+      let nextBranchId: string | null = null;
+      if (b.branchId) {
+        nextBranchId = await resolveDefaultBranchId(tx, user.tenantId, { explicitBranchId: b.branchId }).catch(() => {
+          throw new HTTPException(400, { message: "Invalid branch" });
+        });
+      }
       await tx`
         UPDATE routers SET
           name = COALESCE(${b.name ?? null}, name),
+          branch_id = COALESCE(${nextBranchId}::uuid, branch_id),
           host = COALESCE(${ep ? ep.host : null}, host),
           api_port = COALESCE(${ep && !b.apiPort ? ep.port : (b.apiPort ?? null)}, api_port),
           username = COALESCE(${b.username ?? null}, username),
@@ -275,8 +285,9 @@ mikrotik.post(
   zValidator("json", z.object({
     profiles: z.array(z.object({
       profileName: z.string().trim().min(1).max(80),
+      aliasName: z.string().trim().max(80).optional(),
       priceTaka: z.number().nonnegative().default(500),
-      realSpeedMbps: z.number().int().positive().default(10),
+      realSpeedMbps: z.number().int().positive().optional(),
       displaySpeedMbps: z.number().int().positive().optional(),
     })).min(1),
   })),
@@ -292,8 +303,9 @@ mikrotik.post(
         user.userId,
         profiles.map((p) => ({
           profileName: p.profileName,
+          ...(p.aliasName !== undefined ? { aliasName: p.aliasName } : {}),
           pricePaisa: takaToPaisa(p.priceTaka),
-          realSpeedMbps: p.realSpeedMbps,
+          ...(p.realSpeedMbps !== undefined ? { realSpeedMbps: p.realSpeedMbps } : {}),
           ...(p.displaySpeedMbps !== undefined ? { displaySpeedMbps: p.displaySpeedMbps } : {}),
         })),
       ),
@@ -456,7 +468,7 @@ mikrotik.get("/unknown-clients", requirePermission("mikrotik.view"), async (c) =
       isMacUser: boolean;
       status: string;
     }[]>`
-      SELECT c.id, c.code, c.name, c.phone, c.pppoe_username::text AS "pppoeUsername",
+      SELECT c.id, c.code, c.name, c.phone, COALESCE(c.pppoe_username::text, c.mac_address, c.code) AS "pppoeUsername",
              c.package_id AS "packageId", pk.name AS "packageName", pk.mikrotik_profile AS "mikrotikProfile",
              c.pop_id AS "popId", pop.name AS "popName",
              c.zone_id AS "zoneId", z.name AS "zoneName",
@@ -476,7 +488,6 @@ mikrotik.get("/unknown-clients", requirePermission("mikrotik.view"), async (c) =
       WHERE c.tenant_id = ${user.tenantId}
         AND c.deleted_at IS NULL
         AND c.router_id IS NULL
-        AND NOT COALESCE(c.is_mac_user, false)
       ORDER BY c.created_at DESC`;
 
     const packagesPresentMap = new Map<string, { id: string; name: string; count: number }>();
@@ -498,7 +509,7 @@ mikrotik.get("/unknown-clients", requirePermission("mikrotik.view"), async (c) =
         const needle = q.toLowerCase();
         if (
           !r.code.toLowerCase().includes(needle) &&
-          !r.pppoeUsername.toLowerCase().includes(needle) &&
+          !(r.pppoeUsername ?? "").toLowerCase().includes(needle) &&
           !r.name.toLowerCase().includes(needle)
         ) {
           return false;

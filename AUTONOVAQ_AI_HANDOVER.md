@@ -179,3 +179,19 @@
 3. Verify MikroTik `.success` green banner + `Latency: X ms` (via live router test or mocked RouterOS socket in test) + capture Light/Dark `/clients/` screenshots.
 4. Run `pnpm --filter @isp/authz build; pnpm --filter @isp/domain build; pnpm --filter @isp/db build; pnpm typecheck; pnpm test` and fix any failure without weakening assertions.
 5. Run a final whole-panel EN + বাংলা + Light + Dark Playwright sweep (`0` errors), update `README.md` if needed, `git add -A`, commit cleanly, and `git push origin main`.
+
+
+---
+
+## 6. Recent Completed Updates (Recharge Fix, MAC Clients & Mandatory Branch)
+
+- **Mandatory Branch (`0031_mandatory_branch.sql`):** Backfilled empty-branch clients & MikroTik routers to default branch (`Rajshahi Main Branch`), enforced branch on Add/Edit/Sync, and synced Global Search with client list across branches.
+- **Recharge Fix (`0032_recharge_and_mac.sql`, `billing-v2.ts`, `billing.ts`, `RechargeModal.tsx`):**
+  - Full client identification header (`code`, `name`, `PPPoE/MAC`, `phone`, `package`) + 5-card money/expiry strip (`Monthly Bill`, `Current Due`, `Advance`, `Current Expiry`, `New Expiry`).
+  - Checkbox-driven allocation (`Monthly Bill`, `Collect Due` with editable `Due Amount` & live `New Due` preview, `Advance Payment`), automatic Payment Date (today), and amount-driven expiry extension (overpay extends full months + puts remainder in Advance; subsequent payments auto-draw from Advance when `Paid + Advance >= Bill`; `< Bill` does not extend expiry).
+  - Already-paid protection warning, manual discount + mandatory reason, mandatory TrxID & Sender Number for non-cash, `Send SMS` (disabled at `৳0`), `Print Receipt`, 2-step confirmation summary, and detailed success notice.
+- **MAC Client Lifecycle (`0032_recharge_and_mac.sql`, `clients-v2.ts`, `mikrotik.ts`, `mikrotik-service.ts`, `online-sessions.ts`, `clients/page.tsx`):**
+  - `pppoe_username` nullable for MAC clients; unique partial index on `(tenant_id, router_id, lower(mac_address))`.
+  - MAC clients default to `No MikroTik` (`Unknown`) on Add/Edit so they appear in `/mikrotik/` -> `Unknown Client` and can be Bulk Pushed (`/ip/dhcp-server/lease` + `/queue/simple`) to a MikroTik router later.
+  - Lock/Unlock/Inactive/Expire toggles disable/enable the DHCP lease & Simple Queue on the assigned MikroTik; `pollRouterActiveSessions` updates MAC online status from `/ip/dhcp-server/lease/print`.
+- **Clients Table Compact Bulk Actions (`clients/page.tsx`):** Replaced the full-width bulk banner with a highlighted circular action button next to `+ Add Client` so row selection never shifts the table layout.

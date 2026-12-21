@@ -60,6 +60,17 @@ export function AppShellRoot({ children }: { children: ReactNode }) {
   const [theme, setTheme] = useState<"dark" | "light">("light");
 
   useEffect(() => {
+    if (typeof window === "undefined" || !pathname) return;
+    if (
+      !pathname.startsWith("/clients/profile") &&
+      !pathname.startsWith("/login") &&
+      !pathname.startsWith("/portal-expire")
+    ) {
+      sessionStorage.setItem("isp_profile_return_to", window.location.pathname + window.location.search);
+    }
+  }, [pathname]);
+
+  useEffect(() => {
     const savedLang = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
     if (savedLang === "bn" || savedLang === "en") setLang(savedLang);
     const savedTheme = typeof window !== "undefined" ? localStorage.getItem("isp_theme") : null;
@@ -195,7 +206,7 @@ const NAV_GROUPS: NavGroup[] = [
     key: "resellerNav",
     children: [{ key: "allResellerNav", href: "/resellers/" }],
   },
-  { id: "employees", icon: "🪪", key: "employeeNav", href: "/employees/" },
+  { id: "employees", icon: "👤", key: "employeeNav", href: "/employees/" },
   { id: "accounts", icon: "🏦", key: "accountsNav", href: "/accounts/" },
   { id: "assets", icon: "🧰", key: "assetsNav", href: "/assets/" },
   { id: "call_center", icon: "📞", key: "callCenterNav", href: "/call-center/" },

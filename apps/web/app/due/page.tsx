@@ -369,7 +369,7 @@ function BillingDueInner() {
                     >
                       {t(lang, "collectDueBtn")}
                     </button>
-                    {c.clientType !== "vip" && c.clientType !== "free" && (
+                    {c.clientType !== "free" && (
                       <button
                         type="button"
                         className="sc-btn primary"
@@ -1095,9 +1095,13 @@ function BillingDueInner() {
         <RechargeModal
           client={{
             id: rechargeTarget.id,
+            code: rechargeTarget.code,
             name: rechargeTarget.name,
+            phone: rechargeTarget.phone,
+            packageName: rechargeTarget.packageName,
             pppoeUsername: rechargeTarget.pppoeUsername,
             isOnline: rechargeTarget.isOnline,
+            status: rechargeTarget.status,
             monthlyBillPaisa: rechargeTarget.monthlyBillPaisa ?? 0,
             duePaisa: rechargeTarget.duePaisa,
             advancePaisa: rechargeTarget.advancePaisa ?? 0,
@@ -1107,8 +1111,12 @@ function BillingDueInner() {
           receivedByName={me?.name ?? "Staff"}
           partialDueCapPaisa={me?.partialDueCapPaisa ?? 20000}
           onClose={() => setRechargeTarget(null)}
-          onSuccess={() => {
-            setMsg(`${rechargeTarget.name}: ${t(lang, "rechargeBtn")} ✓`);
+          onSuccess={(res) => {
+            setMsg(
+              res
+                ? `${rechargeTarget.name}: ${formatMoney(res.totalCollectedPaisa, lang)} · ${res.billingMonth} · ${res.method} · ${res.receivedByName ?? (me?.name ?? "")} · ${t(lang, "expireDate")}: ${formatDisplayDate(res.newExpiresOn, lang)}`
+                : `${rechargeTarget.name}: ${t(lang, "rechargeBtn")} ✓`,
+            );
             loadAll();
           }}
         />

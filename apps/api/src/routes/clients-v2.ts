@@ -8,6 +8,7 @@ import {
   enqueue,
   getEligiblePackagesForClient,
   pushClientSecretLive,
+  resolveDefaultBranchId,
   resolveHierarchyPath,
   resolveOwnerPromiseDays,
   syncClientFiberInventory,
@@ -90,15 +91,17 @@ clientsV2.post(
   requirePermission("clients.create"),
   zValidator("json", z.object({
     // Step 1 (6 required ★ + optional connectionType / routerId)
-    pppoeUsername: z.string().trim().min(2).max(64),
-    pppoePassword: z.string().min(4).max(128),
+    pppoeUsername: z.string().trim().max(64).nullable().optional(),
+    pppoePassword: z.string().max(128).nullable().optional(),
     name: z.string().trim().min(1).max(120),
     phone: z.string().trim().min(10).max(20),
     packageId: z.string().uuid(),
     expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     connectionType: z.enum(["pppoe", "mac"]).default("pppoe"),
     macAddress: z.string().max(32).nullable().optional(),
+    staticIp: z.string().max(45).nullable().optional(),
     routerId: z.string().uuid().nullable().optional(),
+    branchId: z.string().uuid().optional(),
     customClientId: z.string().trim().max(40).nullable().optional(),
     // Step 2 (all optional)
     popId: z.string().uuid().nullable().optional(),
@@ -137,6 +140,21 @@ clientsV2.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const normPhone = assertValidBdPhone(b.phone);
+    const isMac = b.connectionType === "mac";
+    const normMac = b.macAddress ? normalizeMac(b.macAddress) : null;
+    if (isMac) {
+      if (!normMac) {
+        throw new HTTPException(400, { message: "Valid MAC address is required (e.g. AA:BB:CC:DD:EE:FF)" });
+      }
+    } else {
+      if (!b.pppoeUsername || b.pppoeUsername.trim().length < 2) {
+        throw new HTTPException(400, { message: "PPPoE username is required" });
+      }
+      if (!b.pppoePassword || b.pppoePassword.length < 4) {
+        throw new HTTPException(400, { message: "PPPoE password (min 4 characters) is required" });
+      }
+    }
+    const cleanPppoeUser = isMac ? null : b.pppoeUsername!.trim();
     const branchId = getBranchScope(user);
     const billDay = b.billDay ?? Number(b.expireDate.slice(8, 10));
 
@@ -176,10 +194,22 @@ clientsV2.post(
       if (limRow && Number(limRow.cnt) >= Number(limRow.max_clients)) {
         throw new HTTPException(403, { message: `Merchant-wide client limit reached (${limRow.max_clients})` });
       }
-      const [dup] = await tx<{ id: string; code: string; name: string }[]>`
-        SELECT id, code, name FROM clients WHERE pppoe_username = ${b.pppoeUsername} LIMIT 1`;
-      if (dup) {
-        throw new HTTPException(409, { message: `pppoeUsername already belongs to ${dup.name} (${dup.code})` });
+      if (cleanPppoeUser) {
+        const [dup] = await tx<{ id: string; code: string; name: string }[]>`
+          SELECT id, code, name FROM clients WHERE lower(pppoe_username::text) = lower(${cleanPppoeUser}) AND deleted_at IS NULL LIMIT 1`;
+        if (dup) {
+          throw new HTTPException(409, { message: `pppoeUsername already belongs to ${dup.name} (${dup.code})` });
+        }
+      }
+      if (isMac && normMac && b.routerId) {
+        const [dupMac] = await tx<{ id: string; code: string; name: string }[]>`
+          SELECT id, code, name FROM clients
+          WHERE tenant_id = ${user.tenantId} AND router_id = ${b.routerId}
+            AND lower(mac_address) = lower(${normMac}) AND is_mac_user = true AND deleted_at IS NULL
+          LIMIT 1`;
+        if (dupMac) {
+          throw new HTTPException(409, { message: `MAC address already assigned on this MikroTik to ${dupMac.name} (${dupMac.code})` });
+        }
       }
 
       const [pkg] = await tx<{ id: string; mikrotik_profile: string }[]>`
@@ -187,7 +217,7 @@ clientsV2.post(
       if (!pkg) throw new HTTPException(400, { message: "package not found" });
 
       const code = await allocateClientCode(tx, user.tenantId, {
-        pppoeUsername: b.pppoeUsername,
+        pppoeUsername: cleanPppoeUser ?? normMac ?? "MAC",
         explicitCode: b.customClientId ?? null,
         resellerId,
         subResellerId,
@@ -208,6 +238,14 @@ clientsV2.post(
       }).catch((e: Error) => {
         throw new HTTPException(400, { message: e.message });
       });
+      const finalBranchId = await resolveDefaultBranchId(tx, user.tenantId, {
+        explicitBranchId: b.branchId ?? null,
+        popBranchId: resolved.branchId,
+        routerId: b.routerId ?? null,
+        userBranchId: branchId,
+      }).catch(() => {
+        throw new HTTPException(400, { message: "Invalid branch" });
+      });
 
       const initialStatus =
         b.clientType === "vip" || b.clientType === "free"
@@ -226,13 +264,13 @@ clientsV2.post(
           home_router_vendor, home_router_remote_ip, fiber_meters_used, notes, approval_status
         )
         VALUES (
-          ${user.tenantId}, ${resolved.branchId ?? branchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null},
+          ${user.tenantId}, ${finalBranchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null},
           ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${b.subArea ?? null},
           ${code}, ${b.name}, ${normPhone}, ${b.altPhone ?? null}, ${b.email ?? null}, ${b.address ?? null},
           ${b.division ?? null}, ${b.district ?? null}, ${b.thana ?? null},
-          ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
+          ${cleanPppoeUser}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
           ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'full',
-          ${b.connectionType === "mac"}, ${b.macAddress ?? null}, ${takaToPaisa(b.permanentDiscountTaka)},
+          ${isMac}, ${normMac}, ${takaToPaisa(b.permanentDiscountTaka)},
           ${b.connectionDate ?? null}::date, ${takaToPaisa(b.connectionFeeTaka)},
           ${lat}, ${lng}, ${b.googleMapsLink ?? null},
           ${nidEnc}, ${nidLast4}, ${b.photoDataUrl ?? null}, ${nidDocEnc},
@@ -242,10 +280,15 @@ clientsV2.post(
         )
         RETURNING id`;
 
-      const enc = encrypt(b.pppoePassword, dek);
-      await tx`
-        INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
-        VALUES (${cl!.id}, ${user.tenantId}, ${enc})`;
+      if (!isMac && b.pppoePassword) {
+        const enc = encrypt(b.pppoePassword, dek);
+        await tx`
+          INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+          VALUES (${cl!.id}, ${user.tenantId}, ${enc})`;
+      }
+      if (b.staticIp) {
+        await tx`UPDATE clients SET static_ip = ${b.staticIp}::inet WHERE id = ${cl!.id}`;
+      }
 
       if (b.fiberMetersUsed && b.fiberMetersUsed > 0) {
         await syncClientFiberInventory(tx, user.tenantId, user.userId, cl!.id, 0, b.fiberMetersUsed);
@@ -298,13 +341,16 @@ clientsV2.post(
   "/less-info",
   requirePermission("clients.create"),
   zValidator("json", z.object({
-    pppoeUsername: z.string().trim().min(2).max(64),
-    pppoePassword: z.string().min(4).max(128),
+    pppoeUsername: z.string().trim().max(64).nullable().optional(),
+    pppoePassword: z.string().max(128).nullable().optional(),
     name: z.string().trim().min(1).max(120),
     phone: z.string().trim().min(10).max(20),
     packageId: z.string().uuid(),
     expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    connectionType: z.enum(["pppoe", "mac"]).default("pppoe"),
+    macAddress: z.string().trim().max(32).nullable().optional(),
     routerId: z.string().uuid().nullable().optional(),
+    branchId: z.string().uuid().optional(),
     customClientId: z.string().trim().max(40).nullable().optional(),
     staticIp: z.string().optional(),
     clientType: z.enum(["regular", "free", "vip"]).default("regular"),
@@ -315,6 +361,21 @@ clientsV2.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     const normPhone = assertValidBdPhone(b.phone);
+    const isMac = b.connectionType === "mac";
+    const normMac = b.macAddress ? normalizeMac(b.macAddress) : null;
+    if (isMac) {
+      if (!normMac) {
+        throw new HTTPException(400, { message: "Valid MAC address is required (e.g. AA:BB:CC:DD:EE:FF)" });
+      }
+    } else {
+      if (!b.pppoeUsername || b.pppoeUsername.trim().length < 2) {
+        throw new HTTPException(400, { message: "PPPoE username is required" });
+      }
+      if (!b.pppoePassword || b.pppoePassword.length < 4) {
+        throw new HTTPException(400, { message: "PPPoE password (min 4 characters) is required" });
+      }
+    }
+    const cleanPppoeUser = isMac ? null : b.pppoeUsername!.trim();
     const branchId = getBranchScope(user);
     const billDay = Number(b.expireDate.slice(8, 10));
 
@@ -341,14 +402,26 @@ clientsV2.post(
       const [pkg] = await tx<{ id: string; price_paisa: string; mikrotik_profile: string }[]>`
         SELECT id, price_paisa, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
       if (!pkg) throw new HTTPException(400, { message: "package not found" });
-      const [dupPppoe] = await tx<{ id: string; name: string; code: string }[]>`
-        SELECT id, name, code FROM clients WHERE lower(pppoe_username::text) = lower(${b.pppoeUsername}) AND deleted_at IS NULL LIMIT 1`;
-      if (dupPppoe) {
-        throw new HTTPException(409, { message: `pppoeUsername already belongs to ${dupPppoe.name} (${dupPppoe.code})` });
+      if (cleanPppoeUser) {
+        const [dupPppoe] = await tx<{ id: string; name: string; code: string }[]>`
+          SELECT id, name, code FROM clients WHERE lower(pppoe_username::text) = lower(${cleanPppoeUser}) AND deleted_at IS NULL LIMIT 1`;
+        if (dupPppoe) {
+          throw new HTTPException(409, { message: `pppoeUsername already belongs to ${dupPppoe.name} (${dupPppoe.code})` });
+        }
+      }
+      if (isMac && normMac && b.routerId) {
+        const [dupMac] = await tx<{ id: string; name: string; code: string }[]>`
+          SELECT id, name, code FROM clients
+          WHERE router_id = ${b.routerId}
+            AND lower(mac_address) = lower(${normMac}) AND is_mac_user = true AND deleted_at IS NULL
+          LIMIT 1`;
+        if (dupMac) {
+          throw new HTTPException(409, { message: `MAC address ${normMac} already belongs to ${dupMac.name} (${dupMac.code}) on this router` });
+        }
       }
 
       const code = await allocateClientCode(tx, user.tenantId, {
-        pppoeUsername: b.pppoeUsername,
+        pppoeUsername: cleanPppoeUser ?? normMac ?? b.name,
         explicitCode: b.customClientId ?? null,
         resellerId,
         subResellerId,
@@ -356,6 +429,14 @@ clientsV2.post(
         throw new HTTPException(409, { message: err.message });
       });
       const promiseDays = await resolveOwnerPromiseDays(tx, user.tenantId, resellerId, subResellerId);
+
+      const finalBranchId = await resolveDefaultBranchId(tx, user.tenantId, {
+        explicitBranchId: b.branchId ?? null,
+        routerId: b.routerId ?? null,
+        userBranchId: branchId,
+      }).catch(() => {
+        throw new HTTPException(400, { message: "Invalid branch" });
+      });
 
       const initialStatus =
         b.clientType === "vip" || b.clientType === "free"
@@ -366,20 +447,25 @@ clientsV2.post(
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
           tenant_id, branch_id, reseller_id, sub_reseller_id, router_id, static_ip, code, name, phone, pppoe_username,
-          package_id, bill_day, expires_on, grace_days, status, client_type, billing_system, creation_mode, approval_status
+          is_mac_user, mac_address, package_id, bill_day, expires_on, grace_days, status, client_type, billing_system, creation_mode, approval_status
         )
         VALUES (
-          ${user.tenantId}, ${branchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null}, ${b.staticIp ?? null}::inet,
-          ${code}, ${b.name}, ${normPhone}, ${b.pppoeUsername}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
+          ${user.tenantId}, ${finalBranchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null}, ${b.staticIp ?? null}::inet,
+          ${code}, ${b.name}, ${normPhone}, ${cleanPppoeUser}, ${isMac}, ${normMac}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
           ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'less_info', ${approvalStatus}
         )
         RETURNING id`;
 
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
-      const enc = encrypt(b.pppoePassword, dek);
-      await tx`
-        INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
-        VALUES (${cl!.id}, ${user.tenantId}, ${enc})`;
+      if (!isMac && b.pppoePassword) {
+        const enc = encrypt(b.pppoePassword, dek);
+        await tx`
+          INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+          VALUES (${cl!.id}, ${user.tenantId}, ${enc})`;
+      }
+      if (b.staticIp) {
+        await tx`UPDATE clients SET static_ip = ${b.staticIp}::inet WHERE id = ${cl!.id}`;
+      }
 
       if (b.proRataFirstBill && b.clientType !== "free") {
         await createProRataFirstInvoice(tx, user.tenantId, cl!.id, Number(pkg.price_paisa), dhakaToday(), billDay);
@@ -1047,6 +1133,7 @@ clientsV2.post(
     const resellerId = isResellerRole(user.role) ? user.userId : null;
 
     const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const resolvedBranchId = await resolveDefaultBranchId(tx, user.tenantId, { userBranchId: branchId });
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       let imported = 0;
       let skipped = 0;
@@ -1061,7 +1148,7 @@ clientsV2.post(
             package_id, bill_day, client_type
           )
           VALUES (
-            ${user.tenantId}, ${branchId}, ${resellerId}, ${code}, ${item.name}, ${item.phone},
+            ${user.tenantId}, ${resolvedBranchId}, ${resellerId}, ${code}, ${item.name}, ${item.phone},
             ${item.pppoeUsername}, ${item.packageId}, ${item.billDay}, ${item.clientType}
           )
           ON CONFLICT (tenant_id, pppoe_username) DO NOTHING
@@ -1657,7 +1744,10 @@ clientsV2.patch(
   zValidator("json", z.object({
     name: z.string().trim().min(1).max(120).optional(),
     phone: z.string().trim().min(6).max(30).optional(),
+    altPhone: z.string().trim().max(30).nullable().optional(),
+    email: z.string().trim().max(120).nullable().optional(),
     address: z.string().max(300).nullable().optional(),
+    subArea: z.string().max(120).nullable().optional(),
     division: z.string().max(80).nullable().optional(),
     district: z.string().max(80).nullable().optional(),
     thana: z.string().max(80).nullable().optional(),
@@ -1667,13 +1757,26 @@ clientsV2.patch(
     popId: z.string().uuid().nullable().optional(),
     zoneId: z.string().uuid().nullable().optional(),
     areaId: z.string().uuid().nullable().optional(),
+    branchId: z.string().uuid().optional(),
     splitterBoxId: z.string().uuid().nullable().optional(),
+    routerId: z.string().uuid().nullable().optional(),
+    packageId: z.string().uuid().optional(),
+    isMacUser: z.boolean().optional(),
+    macAddress: z.string().max(32).nullable().optional(),
+    staticIp: z.string().max(45).nullable().optional(),
+    pppoeUsername: z.string().trim().min(3).max(64).regex(/^[A-Za-z0-9._-]+$/).nullable().optional(),
+    pppoePassword: z.string().min(6).max(64).optional(),
+    billDay: z.number().int().min(1).max(31).optional(),
+    permanentDiscountTaka: z.number().min(0).max(1_000_000).optional(),
+    clientType: z.enum(["regular", "vip", "free"]).optional(),
     onuVendor: z.string().max(64).nullable().optional(),
     onuMac: z.string().max(32).nullable().optional(),
     homeRouterVendor: z.string().max(80).nullable().optional(),
     homeRouterRemoteIp: z.string().max(64).nullable().optional(),
     fiberMetersUsed: z.number().min(0).max(100000).nullable().optional(),
     nidNumber: z.string().max(40).nullable().optional(),
+    photoDataUrl: z.string().max(2_000_000).nullable().optional(),
+    nidDocBase64: z.string().max(3_000_000).nullable().optional(),
     notes: z.string().max(500).nullable().optional(),
   })),
   async (c) => {
@@ -1681,6 +1784,7 @@ clientsV2.patch(
     const id = c.req.param("id");
     const b = c.req.valid("json");
     const normPhone = b.phone !== undefined ? assertValidBdPhone(b.phone) : null;
+    const normAltPhone = b.altPhone !== undefined && b.altPhone ? assertValidBdPhone(b.altPhone) : null;
     const hierarchyTouched = b.popId !== undefined || b.zoneId !== undefined || b.areaId !== undefined;
     if (hierarchyTouched && user.role !== "merchant" && !user.permissions.has("clients.edit.zone")) {
       throw new HTTPException(403, { message: "Missing Zone edit permission (clients.edit.zone)" });
@@ -1696,9 +1800,19 @@ clientsV2.patch(
         zone_id: string | null;
         area_id: string | null;
         nid_last4: string | null;
+        package_id: string;
       }[]>`
-        SELECT fiber_meters_used, pop_id, zone_id, area_id, nid_last4 FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+        SELECT fiber_meters_used, pop_id, zone_id, area_id, nid_last4, package_id FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
       if (!prev) throw new HTTPException(404, { message: "client not found" });
+
+      const effectivePkgId = b.packageId ?? prev.package_id;
+      if (b.permanentDiscountTaka !== undefined) {
+        const [pkgRow] = await tx<{ price_paisa: string }[]>`SELECT price_paisa::text AS price_paisa FROM packages WHERE id = ${effectivePkgId}`;
+        const discPaisa = takaToPaisa(b.permanentDiscountTaka);
+        if (pkgRow && discPaisa > Number(pkgRow.price_paisa)) {
+          throw new HTTPException(400, { message: "Permanent discount cannot exceed monthly package price" });
+        }
+      }
 
       let resolved: { branchId: string | null; popId: string | null; zoneId: string | null; areaId: string | null } | null = null;
       if (hierarchyTouched) {
@@ -1710,21 +1824,46 @@ clientsV2.patch(
           throw new HTTPException(400, { message: e.message });
         });
       }
-      const dek = b.nidNumber ? await tenantDek(tx, user.tenantId, c.get("deps").kek) : null;
+      const explicitBranchId = b.branchId
+        ? await resolveDefaultBranchId(tx, user.tenantId, { explicitBranchId: b.branchId }).catch(() => {
+            throw new HTTPException(400, { message: "Invalid branch" });
+          })
+        : null;
+      const needDek = Boolean(b.nidNumber || b.pppoePassword || b.nidDocBase64);
+      const dek = needDek ? await tenantDek(tx, user.tenantId, c.get("deps").kek) : null;
       const nidEnc = b.nidNumber && dek ? encrypt(b.nidNumber, dek) : null;
       const nidLast4 = b.nidNumber ? b.nidNumber.slice(-4) : null;
+      const nidDocEnc = b.nidDocBase64 && dek ? encrypt(b.nidDocBase64, dek) : null;
+      const discPaisaVal = b.permanentDiscountTaka !== undefined ? takaToPaisa(b.permanentDiscountTaka) : null;
+
+      const normMacEdit = b.macAddress !== undefined ? (b.macAddress ? normalizeMac(b.macAddress) : null) : undefined;
+      if (b.macAddress && !normMacEdit) {
+        throw new HTTPException(400, { message: "Invalid MAC address format (e.g. AA:BB:CC:DD:EE:FF)" });
+      }
       await tx`
         UPDATE clients
         SET name = COALESCE(${b.name ?? null}, name),
             phone = COALESCE(${normPhone}, phone),
-            address = COALESCE(${b.address ?? null}, address),
+            alt_phone = CASE WHEN ${b.altPhone !== undefined} THEN ${normAltPhone} ELSE alt_phone END,
+            email = CASE WHEN ${b.email !== undefined} THEN ${b.email ? b.email : null} ELSE email END,
+            address = CASE WHEN ${b.address !== undefined} THEN ${b.address ?? null} ELSE address END,
+            sub_area = CASE WHEN ${b.subArea !== undefined} THEN ${b.subArea ?? null} ELSE sub_area END,
             division = CASE WHEN ${b.division !== undefined} THEN ${b.division ?? null} ELSE division END,
             district = CASE WHEN ${b.district !== undefined} THEN ${b.district ?? null} ELSE district END,
             thana = CASE WHEN ${b.thana !== undefined} THEN ${b.thana ?? null} ELSE thana END,
-            latitude = COALESCE(${b.latitude ?? null}, latitude),
-            longitude = COALESCE(${b.longitude ?? null}, longitude),
+            latitude = CASE WHEN ${b.latitude !== undefined} THEN ${b.latitude ?? null} ELSE latitude END,
+            longitude = CASE WHEN ${b.longitude !== undefined} THEN ${b.longitude ?? null} ELSE longitude END,
             google_maps_link = CASE WHEN ${b.googleMapsLink !== undefined} THEN ${b.googleMapsLink ?? null} ELSE google_maps_link END,
             splitter_box_id = CASE WHEN ${b.splitterBoxId !== undefined} THEN ${b.splitterBoxId ?? null}::uuid ELSE splitter_box_id END,
+            router_id = CASE WHEN ${b.routerId !== undefined} THEN ${b.routerId ?? null}::uuid ELSE router_id END,
+            package_id = COALESCE(${b.packageId ?? null}::uuid, package_id),
+            is_mac_user = COALESCE(${b.isMacUser ?? null}::boolean, is_mac_user),
+            mac_address = CASE WHEN ${normMacEdit !== undefined} THEN ${normMacEdit ?? null} ELSE mac_address END,
+            static_ip = CASE WHEN ${b.staticIp !== undefined} THEN ${b.staticIp ? b.staticIp : null}::inet ELSE static_ip END,
+            pppoe_username = CASE WHEN ${b.isMacUser === true} THEN NULL WHEN ${b.pppoeUsername !== undefined} THEN ${b.pppoeUsername ?? null} ELSE pppoe_username END,
+            bill_day = COALESCE(${b.billDay ?? null}::int, bill_day),
+            discount_paisa = COALESCE(${discPaisaVal}::bigint, discount_paisa),
+            client_type = COALESCE(${b.clientType ?? null}, client_type),
             onu_vendor = CASE WHEN ${b.onuVendor !== undefined} THEN ${b.onuVendor ?? null} ELSE onu_vendor END,
             onu_mac = CASE WHEN ${b.onuMac !== undefined} THEN ${b.onuMac ?? null} ELSE onu_mac END,
             home_router_vendor = CASE WHEN ${b.homeRouterVendor !== undefined} THEN ${b.homeRouterVendor ?? null} ELSE home_router_vendor END,
@@ -1732,13 +1871,23 @@ clientsV2.patch(
             fiber_meters_used = CASE WHEN ${b.fiberMetersUsed !== undefined} THEN ${b.fiberMetersUsed != null ? Math.round(b.fiberMetersUsed) : null} ELSE fiber_meters_used END,
             nid_enc = CASE WHEN ${b.nidNumber !== undefined} THEN ${nidEnc} ELSE nid_enc END,
             nid_last4 = CASE WHEN ${b.nidNumber !== undefined} THEN ${nidLast4} ELSE nid_last4 END,
+            photo_data_url = CASE WHEN ${b.photoDataUrl !== undefined} THEN ${b.photoDataUrl ?? null} ELSE photo_data_url END,
+            nid_doc_enc = CASE WHEN ${b.nidDocBase64 !== undefined} THEN ${nidDocEnc} ELSE nid_doc_enc END,
             notes = CASE WHEN ${b.notes !== undefined} THEN ${b.notes ?? null} ELSE notes END,
-            branch_id = CASE WHEN ${hierarchyTouched}::boolean THEN COALESCE(${resolved?.branchId ?? null}::uuid, branch_id) ELSE branch_id END,
+            branch_id = COALESCE(${explicitBranchId}::uuid, CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.branchId ?? null}::uuid ELSE NULL END, branch_id),
             pop_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.popId ?? null}::uuid ELSE pop_id END,
             zone_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.zoneId ?? null}::uuid ELSE zone_id END,
             area_id = CASE WHEN ${hierarchyTouched}::boolean THEN ${resolved?.areaId ?? null}::uuid ELSE area_id END,
             version = version + 1
         WHERE id = ${id} AND deleted_at IS NULL`;
+
+      if (b.pppoePassword && dek) {
+        const pwEnc = encrypt(b.pppoePassword, dek);
+        await tx`
+          INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+          VALUES (${id}, ${user.tenantId}, ${pwEnc})
+          ON CONFLICT (client_id) DO UPDATE SET pppoe_password_enc = EXCLUDED.pppoe_password_enc`;
+      }
 
       // Part 8.3 & 14: Setting profile fiber meter drives Inventory deduction & 0 restores full meters
       if (b.fiberMetersUsed !== undefined) {
@@ -1752,13 +1901,24 @@ clientsV2.patch(
         );
       }
 
+      const safeDiff: Record<string, unknown> = { ...b };
+      if (safeDiff.pppoePassword) safeDiff.pppoePassword = "[REDACTED]";
+      if (safeDiff.nidNumber) safeDiff.nidNumber = "[REDACTED]";
+      if (safeDiff.photoDataUrl) safeDiff.photoDataUrl = "[UPDATED]";
+      if (safeDiff.nidDocBase64) safeDiff.nidDocBase64 = "[UPDATED]";
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "client.edited",
         entity: "client",
         entityId: id,
-        diff: b,
+        diff: safeDiff,
       });
+    }).catch((e: unknown) => {
+      if (e instanceof HTTPException) throw e;
+      if (e && typeof e === "object" && "code" in e && e.code === "23505") {
+        throw new HTTPException(409, { message: "PPPoE username already exists" });
+      }
+      throw e;
     });
     return c.json({ ok: true });
   },
@@ -2111,6 +2271,7 @@ clientsV2.post(
             });
             const promiseDays = await resolveOwnerPromiseDays(tx, user.tenantId, effResellerId, effSubId);
             const resolvedPop = popMap.get(popIdCell);
+            const rowBranchId = resolvedPop?.branch_id ?? branchScope ?? await resolveDefaultBranchId(tx, user.tenantId, {});
             const latNum = latCell && !Number.isNaN(Number(latCell)) ? Number(latCell) : null;
             const lngNum = lngCell && !Number.isNaN(Number(lngCell)) ? Number(lngCell) : null;
             const isMac = connTypeCell.toLowerCase() === "mac";
@@ -2129,7 +2290,7 @@ clientsV2.post(
                 nid_enc, nid_last4, approval_status, imported_by
               )
               VALUES (
-                ${user.tenantId}, ${resolvedPop?.branch_id ?? branchScope}, ${popIdCell},
+                ${user.tenantId}, ${rowBranchId}, ${popIdCell},
                 ${zoneIdCell || null}, ${areaIdCell || null}, ${resolvedBoxId},
                 ${effResellerId ?? (resellerScope && user.role === "reseller" ? resellerScope : null)},
                 ${effSubId ?? (resellerScope && user.role === "sub_reseller" ? resellerScope : null)}, NULL,

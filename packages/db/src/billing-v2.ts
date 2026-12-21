@@ -848,6 +848,7 @@ export interface RechargeClientInput {
   clientId: string;
   collectorId: string;
   billingMonth: string;
+  monthsCount?: number;
   paymentMethodUi: "cash" | "bkash_personal" | "nagad_personal" | "gateway" | "pay_system";
   paidAmountPaisa: number;
   advanceExtraPaisa?: number;
@@ -856,11 +857,30 @@ export interface RechargeClientInput {
   voucherCode?: string | null;
   voucherDoor?: "client_app" | "portal" | "website" | "office";
   manualDiscountPaisa?: number;
+  manualDiscountReason?: string | null;
   trxId?: string | null;
+  senderNumber?: string | null;
   receivingNumber?: string | null;
+  note?: string | null;
+  promiseDate?: DateStr | null;
+  sendSms?: boolean;
+  requireReferences?: boolean;
   paymentDate: DateStr;
   idempotencyKey: string;
   isTest?: boolean;
+}
+
+function lastDayOfMonth(ym: string): string {
+  const [y, m] = ym.split("-").map(Number);
+  if (!y || !m) return `${ym}-28`;
+  const d = new Date(Date.UTC(y, m, 0));
+  return d.toISOString().slice(0, 10);
+}
+
+function makeReceiptNo(paymentDate: string, paymentId: string): string {
+  const ymd = paymentDate.replace(/-/g, "").slice(0, 8);
+  const tail = paymentId.replace(/-/g, "").slice(0, 6).toUpperCase();
+  return `RCP-${ymd}-${tail}`;
 }
 
 export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
@@ -938,12 +958,26 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     appliedVoucherId = vRes.voucherId;
   }
 
+  const monthsCount = Math.max(1, Math.min(12, Math.trunc(p.monthsCount ?? 1)));
+  if (p.requireReferences && p.paymentMethodUi !== "cash") {
+    if (!p.trxId || !p.trxId.trim()) {
+      throw new Error("Transaction ID is required for this payment method");
+    }
+    if (!p.senderNumber || !p.senderNumber.trim()) {
+      throw new Error("Sender number is required for this payment method");
+    }
+  }
+  if ((p.manualDiscountPaisa ?? 0) > 0 && !(p.manualDiscountReason ?? "").trim()) {
+    throw new Error("Manual discount reason is required");
+  }
+
   // Point 20 & §6.1: Coupon/Discount once, then VAT = (Bill - Discount) * vat_percent when VAT enabled (> 0)
-  if ((p.manualDiscountPaisa ?? 0) > monthlyBill) {
+  const totalBillForMonths = monthlyBill * monthsCount;
+  if ((p.manualDiscountPaisa ?? 0) > totalBillForMonths) {
     throw new RangeError("Discount cannot exceed the bill");
   }
   const discountPaisa = couponDiscount > 0 ? couponDiscount : (p.manualDiscountPaisa ?? 0);
-  const subtotalAfterDiscount = Math.max(0, monthlyBill - discountPaisa);
+  const subtotalAfterDiscount = Math.max(0, totalBillForMonths - discountPaisa);
   const [mpVat] = await tx<{ vat_enabled: boolean; vat_percent: string }[]>`
     SELECT COALESCE(vat_enabled, false) AS vat_enabled, COALESCE(vat_percent, 0)::text AS vat_percent
     FROM merchant_profiles WHERE tenant_id = ${p.tenantId} LIMIT 1`;
@@ -958,6 +992,17 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
       AND billing_month = ${p.billingMonth}
       AND COALESCE(is_reversed, false) = false
     LIMIT 1`;
+  const monthEnd = lastDayOfMonth(p.billingMonth);
+  const coveredByExpiry =
+    Number(cl.due_paisa) === 0 &&
+    cl.status === "active" &&
+    cl.expires_on !== null &&
+    cl.expires_on > monthEnd;
+  const totalIncomingWithAdv =
+    p.paidAmountPaisa + Math.max(0, p.advanceExtraPaisa ?? 0) + Number(cl.advance_paisa);
+  const isAlreadyPaidMonth =
+    Boolean(prevSameMonth) ||
+    (coveredByExpiry && totalIncomingWithAdv <= payablePaisa);
 
   const dbMethod: PaymentMethodV2 =
     p.paymentMethodUi === "bkash_personal"
@@ -981,8 +1026,8 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
   const recvRole = u?.role ?? null;
   const recvPanel = u && (u.role === "reseller" || u.role === "sub_reseller" || u.role === "retailer") ? "reseller" : "merchant";
 
-  // Rule 6: Second recharge in the same billing month ALWAYS goes to Advance (never re-extends expires_on)
-  if (prevSameMonth) {
+  // Rule 6: Recharging an already-paid month (with monthsCount === 1) ALWAYS goes to Advance (never re-extends expires_on)
+  if (isAlreadyPaidMonth && monthsCount === 1) {
     const payDuePaisa = Math.max(0, Math.min(Number(cl.due_paisa), p.payDuePaisa ?? 0));
     const advExtra = Math.max(0, p.advanceExtraPaisa ?? 0);
     const addedToAdvance = Math.max(0, p.paidAmountPaisa) + advExtra;
@@ -995,17 +1040,22 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
 
     const [pay] = await tx<{ id: string }[]>`
       INSERT INTO payments (
-        tenant_id, client_id, amount_paisa, vat_percent, vat_paisa, method, channel, receiving_number, trx_id,
+        tenant_id, client_id, amount_paisa, vat_percent, vat_paisa, method, channel,
+        receiving_number, sender_number, trx_id,
         collector_id, received_by_name, received_by_role, received_by_panel, discount_paisa,
+        manual_discount_reason, note, payment_date, months_count,
         coupon_code, billing_month, is_test, received_at
       )
       VALUES (
         ${p.tenantId}, ${p.clientId}, ${totalCashCollected}, 0, 0, ${dbMethod}, ${dbChannel},
-        ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId},
+        ${p.receivingNumber ?? null}, ${p.senderNumber?.trim() || null}, ${p.trxId?.trim() || null}, ${p.collectorId},
         ${recvName}, ${recvRole}, ${recvPanel}, 0,
+        ${null}, ${p.note?.trim() || null}, ${p.paymentDate}::date, 1,
         NULL, ${p.billingMonth}, ${p.isTest ?? false}, now()
       )
       RETURNING id`;
+    const receiptNo = makeReceiptNo(p.paymentDate, pay!.id);
+    await tx`UPDATE payments SET receipt_no = ${receiptNo} WHERE id = ${pay!.id}`;
 
     await tx`
       UPDATE clients
@@ -1021,7 +1071,9 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
       entityId: p.clientId,
       diff: {
         paymentId: pay!.id,
+        receiptNo,
         billingMonth: p.billingMonth,
+        paymentDate: p.paymentDate,
         addedToAdvancePaisa: addedToAdvance,
         finalAdvancePaisa: finalAdvance,
         payDuePaisa,
@@ -1031,7 +1083,12 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
 
     const result = {
       paymentId: pay!.id,
+      receiptNo,
       billingMonth: p.billingMonth,
+      monthsCount: 1,
+      paymentDate: p.paymentDate,
+      method: p.paymentMethodUi,
+      receivedByName: recvName,
       monthlyBillPaisa: monthlyBill,
       discountPaisa: 0,
       subtotalAfterDiscountPaisa: monthlyBill,
@@ -1049,6 +1106,7 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
       newExpiresOn: cl.expires_on,
       reactivated: false,
       secondRechargeToAdvance: true,
+      alreadyPaidToAdvance: true,
       advanceCoverage: calculateAdvanceCoverage(finalAdvance, monthlyBill),
     };
     await tx`
@@ -1058,25 +1116,45 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     return result;
   }
 
-  const partialDueAdded = Math.max(0, payablePaisa - p.paidAmountPaisa);
-  if (partialDueAdded > partialDueCap) {
-    throw new Error(`Partial due (৳${Math.round(partialDueAdded / 100)}) exceeds tenant cap (৳${Math.round(partialDueCap / 100)})`);
-  }
+  const existingAdv = Number(cl.advance_paisa);
+  const dueOnlyPayment = p.paidAmountPaisa === 0 && (p.payDuePaisa ?? 0) > 0 && (p.advanceExtraPaisa ?? 0) === 0;
 
-  const overpaymentPaisa = Math.max(0, p.paidAmountPaisa - payablePaisa);
+  let partialDueAdded = 0;
+  let advUsedForBill = 0;
+  let overpaymentPaisa = 0;
+  let advanceInput = 0;
+  let advanceMonths = 0;
+  let finalAdvance = existingAdv;
+  let totalMonthsExtended = 0;
+  let newExpiresOn = cl.expires_on;
+
   const payDuePaisa = Math.max(0, Math.min(Number(cl.due_paisa), p.payDuePaisa ?? 0));
-  const advanceInput = overpaymentPaisa + Math.max(0, p.advanceExtraPaisa ?? 0);
-  const totalAdvPool = Number(cl.advance_paisa) + advanceInput;
-  const advanceMonths = monthlyBill > 0 ? Math.floor(totalAdvPool / monthlyBill) : 0;
-  const finalAdvance = monthlyBill > 0 ? totalAdvPool % monthlyBill : totalAdvPool;
-  const totalMonthsExtended = 1 + advanceMonths;
-  const newExpiresOn =
-    cl.billing_system === "date_to_date"
-      ? computeDateToDateRenewal(p.paymentDate, cl.expires_on, totalMonthsExtended)
-      : computeFixedDateRenewal(cl.bill_day, p.paymentDate, cl.expires_on, totalMonthsExtended);
+
+  if (!dueOnlyPayment) {
+    advUsedForBill = p.paidAmountPaisa < payablePaisa ? Math.min(existingAdv, payablePaisa - p.paidAmountPaisa) : 0;
+    const coveredForMonths = p.paidAmountPaisa + advUsedForBill;
+    partialDueAdded = monthsCount === 1 ? Math.max(0, payablePaisa - coveredForMonths) : 0;
+    if (partialDueAdded > partialDueCap) {
+      throw new Error(`Partial due (৳${Math.round(partialDueAdded / 100)}) exceeds tenant cap (৳${Math.round(partialDueCap / 100)})`);
+    }
+    if (monthsCount > 1 && coveredForMonths < payablePaisa) {
+      throw new Error(`Multi-month recharge (${monthsCount} months) requires full payment of ৳${Math.round(payablePaisa / 100)}`);
+    }
+
+    overpaymentPaisa = Math.max(0, p.paidAmountPaisa - payablePaisa);
+    advanceInput = overpaymentPaisa + Math.max(0, p.advanceExtraPaisa ?? 0);
+    const totalAdvPool = Math.max(0, existingAdv - advUsedForBill) + advanceInput;
+    advanceMonths = monthlyBill > 0 ? Math.floor(totalAdvPool / monthlyBill) : 0;
+    finalAdvance = monthlyBill > 0 ? totalAdvPool % monthlyBill : totalAdvPool;
+    totalMonthsExtended = monthsCount + advanceMonths;
+    newExpiresOn =
+      cl.billing_system === "date_to_date"
+        ? computeDateToDateRenewal(p.paymentDate, cl.expires_on, totalMonthsExtended)
+        : computeFixedDateRenewal(cl.bill_day, p.paymentDate, cl.expires_on, totalMonthsExtended);
+  }
   const newDue = Math.max(0, Number(cl.due_paisa) - payDuePaisa) + partialDueAdded;
 
-  const reactivated = cl.status === "expired" && !cl.is_blocked;
+  const reactivated = !dueOnlyPayment && cl.status === "expired" && !cl.is_blocked;
   const newStatus = reactivated ? "active" : cl.status === "due" && newDue === 0 ? "active" : cl.status;
   const nextCyclePromiseDays = await resolveOwnerPromiseDays(tx, p.tenantId, cl.reseller_id, cl.sub_reseller_id);
   const macNoRouter = await isClientMacNoMikrotik(tx, p.tenantId, cl);
@@ -1085,22 +1163,27 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
 
   const [pay] = await tx<{ id: string }[]>`
     INSERT INTO payments (
-      tenant_id, client_id, amount_paisa, vat_percent, vat_paisa, method, channel, receiving_number, trx_id,
+      tenant_id, client_id, amount_paisa, vat_percent, vat_paisa, method, channel,
+      receiving_number, sender_number, trx_id,
       collector_id, received_by_name, received_by_role, received_by_panel, discount_paisa,
+      manual_discount_reason, note, payment_date, months_count,
       coupon_code, billing_month, is_test, received_at
     )
     VALUES (
       ${p.tenantId}, ${p.clientId}, ${totalCashCollected}, ${vatPercent}, ${vatPaisa}, ${dbMethod}, ${dbChannel},
-      ${p.receivingNumber ?? null}, ${p.trxId ?? null}, ${p.collectorId},
+      ${p.receivingNumber ?? null}, ${p.senderNumber?.trim() || null}, ${p.trxId?.trim() || null}, ${p.collectorId},
       ${recvName}, ${recvRole}, ${recvPanel}, ${discountPaisa},
+      ${p.manualDiscountReason?.trim() || null}, ${p.note?.trim() || null}, ${p.paymentDate}::date, ${monthsCount},
       ${appliedCoupon}, ${p.billingMonth}, ${p.isTest ?? false}, now()
     )
     RETURNING id`;
+  const receiptNo = makeReceiptNo(p.paymentDate, pay!.id);
+  await tx`UPDATE payments SET receipt_no = ${receiptNo} WHERE id = ${pay!.id}`;
 
   if (vatPaisa > 0) {
     await tx`
       INSERT INTO vat_ledger (tenant_id, client_id, payment_id, bill_paisa, discount_paisa, vat_percent, vat_paisa, billing_month)
-      VALUES (${p.tenantId}, ${p.clientId}, ${pay!.id}, ${monthlyBill}, ${discountPaisa}, ${vatPercent}, ${vatPaisa}, ${p.billingMonth})`;
+      VALUES (${p.tenantId}, ${p.clientId}, ${pay!.id}, ${totalBillForMonths}, ${discountPaisa}, ${vatPercent}, ${vatPaisa}, ${p.billingMonth})`;
   }
 
   await tx`
@@ -1109,6 +1192,7 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
         advance_paisa = ${finalAdvance},
         expires_on = ${newExpiresOn},
         grace_days = ${nextCyclePromiseDays},
+        promise_until = COALESCE(${p.promiseDate ?? null}::date, promise_until),
         status = ${newStatus},
         version = version + 1
     WHERE id = ${p.clientId}`;
@@ -1116,7 +1200,7 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
   if (discountPaisa > 0) {
     await tx`
       INSERT INTO client_discounts (tenant_id, client_id, discount_type, amount_paisa, given_by, reason)
-      VALUES (${p.tenantId}, ${p.clientId}, 'this_month', ${discountPaisa}, ${p.collectorId}, ${appliedCoupon ? `coupon:${appliedCoupon}` : 'recharge_discount'})`;
+      VALUES (${p.tenantId}, ${p.clientId}, 'this_month', ${discountPaisa}, ${p.collectorId}, ${appliedCoupon ? `coupon:${appliedCoupon}` : (p.manualDiscountReason?.trim() || 'recharge_discount')})`;
   }
 
   if (appliedVoucherId) {
@@ -1126,7 +1210,13 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
 
   if (reactivated && !macNoRouter) {
     await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId, reason: "recharge_reactivated" });
-    await enqueue(tx, p.tenantId, "notify.sms", { template: "payment_received", clientId: p.clientId, paymentId: pay!.id });
+  }
+  if (p.sendSms !== false) {
+    const [smsW] = await tx<{ balance_paisa: string }[]>`
+      SELECT balance_paisa FROM sms_wallets WHERE tenant_id = ${p.tenantId} LIMIT 1`;
+    if (Number(smsW?.balance_paisa ?? 0) > 0) {
+      await enqueue(tx, p.tenantId, "notify.sms", { template: "payment_received", clientId: p.clientId, paymentId: pay!.id });
+    }
   }
 
   await appendActivity(tx, p.tenantId, {
@@ -1136,10 +1226,14 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     entityId: p.clientId,
     diff: {
       paymentId: pay!.id,
+      receiptNo,
       billingMonth: p.billingMonth,
+      monthsCount,
+      paymentDate: p.paymentDate,
       payablePaisa,
       paidAmountPaisa: p.paidAmountPaisa,
       discountPaisa,
+      manualDiscountReason: p.manualDiscountReason?.trim() || null,
       couponCode: appliedCoupon,
       partialDueAdded,
       payDuePaisa,
@@ -1153,7 +1247,12 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
 
   const result = {
     paymentId: pay!.id,
+    receiptNo,
     billingMonth: p.billingMonth,
+    monthsCount,
+    paymentDate: p.paymentDate,
+    method: p.paymentMethodUi,
+    receivedByName: recvName,
     monthlyBillPaisa: monthlyBill,
     discountPaisa,
     subtotalAfterDiscountPaisa: subtotalAfterDiscount,
@@ -1170,6 +1269,7 @@ export async function rechargeClientV2(tx: Tx, p: RechargeClientInput) {
     newExpiresOn,
     reactivated,
     secondRechargeToAdvance: false,
+    alreadyPaidToAdvance: false,
     overpaymentPaisa,
     advanceCoverage: calculateAdvanceCoverage(finalAdvance, monthlyBill),
   };

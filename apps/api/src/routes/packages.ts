@@ -64,13 +64,15 @@ packages.get("/", requirePermission("packages.view"), async (c) => {
            p.quota_type AS "quotaType", p.quota_mb AS "quotaMb", p.quota_action AS "quotaAction",
            p.fup_speed_mbps AS "fupSpeedMbps", p.time_schedules AS "timeSchedules",
            p.burst_enabled AS "burstEnabled", p.burst_config AS "burstConfig", p.active,
+           (SELECT r.id FROM router_ppp_profiles rp JOIN routers r ON r.id = rp.router_id WHERE rp.package_id = p.id LIMIT 1) AS "routerId",
            (SELECT r.name FROM router_ppp_profiles rp JOIN routers r ON r.id = rp.router_id WHERE rp.package_id = p.id LIMIT 1) AS "routerName",
            (SELECT COUNT(*)::int FROM clients cl
             WHERE cl.package_id = p.id
               AND cl.deleted_at IS NULL
               AND (${routerId}::uuid IS NULL OR cl.router_id = ${routerId}::uuid)) AS "totalClients"
     FROM packages p
-    WHERE (${routerId}::uuid IS NULL
+    WHERE p.active = true
+      AND (${routerId}::uuid IS NULL
            OR EXISTS (SELECT 1 FROM router_ppp_profiles rp WHERE rp.package_id = p.id AND rp.router_id = ${routerId}::uuid AND rp.selected_for_sync = true)
            OR EXISTS (SELECT 1 FROM clients cl WHERE cl.package_id = p.id AND cl.router_id = ${routerId}::uuid AND cl.deleted_at IS NULL))
     ORDER BY p.price_paisa`);
@@ -152,10 +154,25 @@ packages.delete("/:id", requirePermission("packages.manage"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const [used] = await tx<{ c: string }[]>`SELECT COUNT(*) AS c FROM clients WHERE package_id = ${id} AND deleted_at IS NULL`;
-    if (Number(used?.c ?? 0) > 0) throw new HTTPException(409, { message: "package in use by active clients" });
+    const [pkg] = await tx<{ id: string; name: string }[]>`
+      SELECT id, name FROM packages WHERE id = ${id} AND active = true`;
+    if (!pkg) throw new HTTPException(404, { message: "package not found" });
+    const [used] = await tx<{ cnt: number }[]>`
+      SELECT COUNT(*)::int AS cnt FROM clients WHERE package_id = ${id} AND deleted_at IS NULL`;
+    if ((used?.cnt ?? 0) > 0) {
+      throw new HTTPException(409, {
+        message: `Cannot delete package "${pkg.name}": ${used!.cnt} user(s) are assigned to this package.`,
+      });
+    }
+    await tx`DELETE FROM router_ppp_profiles WHERE package_id = ${id}`;
     await tx`UPDATE packages SET active = false WHERE id = ${id}`;
-    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "package.deactivated", entity: "package", entityId: id });
+    await appendActivity(tx, user.tenantId, {
+      actorId: user.userId,
+      action: "package.deactivated",
+      entity: "package",
+      entityId: id,
+      diff: { name: pkg.name },
+    });
   });
   return c.json({ ok: true });
 });

@@ -6,6 +6,7 @@ import {
   resolveRouterConnectivityAlert,
 } from "./alerts.js";
 import { allocateClientCode, resolveOwnerPromiseDays } from "./client-code.js";
+import { resolveDefaultBranchId } from "./hierarchy.js";
 import { resolveSessionSnapshot } from "./ip-logs.js";
 import { appendActivity } from "./ledger.js";
 import { closeOpenSession, type OpenSessionRow } from "./online-sessions.js";
@@ -131,6 +132,16 @@ export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerI
   }
 }
 
+function parseRateLimitMbps(rateLimit: string | null | undefined): number | null {
+  if (!rateLimit) return null;
+  const parts = rateLimit.split("/").map((p) => p.trim()).filter(Boolean);
+  const target = parts.length >= 2 ? parts[1]! : parts[0]!;
+  const m = target.match(/(\d+(?:\.\d+)?)\s*[Mm]/);
+  if (m) return Math.max(1, Math.round(Number(m[1])));
+  const fallback = rateLimit.match(/(\d+)\s*[Mm]/);
+  return fallback ? Math.max(1, Number(fallback[1])) : null;
+}
+
 /**
  * 2. Fetch PPP profiles (read-only) + Mismatch Report against software packages.
  */
@@ -149,6 +160,13 @@ export async function fetchRouterProfilesLive(tx: Tx, tenantId: string, routerId
         remote_address = EXCLUDED.remote_address, synced_at = now()`;
   }
 
+  const linkedRows = await tx<{ profile_name: string; pkg_name: string; price_paisa: string }[]>`
+    SELECT rp.profile_name, pk.name AS pkg_name, pk.price_paisa::text AS price_paisa
+    FROM router_ppp_profiles rp
+    JOIN packages pk ON pk.id = rp.package_id
+    WHERE rp.router_id = ${routerId} AND rp.package_id IS NOT NULL`;
+  const linkedMap = new Map(linkedRows.map((r) => [r.profile_name, { aliasName: r.pkg_name, priceTaka: Math.round(Number(r.price_paisa) / 100) }]));
+
   const swPackages = await tx<{ id: string; name: string; mikrotik_profile: string }[]>`
     SELECT id, name, mikrotik_profile FROM packages WHERE tenant_id = ${tenantId} AND active = true`;
 
@@ -160,12 +178,18 @@ export async function fetchRouterProfilesLive(tx: Tx, tenantId: string, routerId
   const missingInSoftware = [...routerSet].filter((name) => !swSet.has(name));
 
   return {
-    profiles: routerProfiles.map((p) => ({
-      name: p["name"] ?? "",
-      rateLimit: p["rate-limit"] ?? null,
-      localAddress: p["local-address"] ?? null,
-      remoteAddress: p["remote-address"] ?? null,
-    })),
+    profiles: routerProfiles.map((p) => {
+      const pName = p["name"] ?? "";
+      const linked = linkedMap.get(pName);
+      return {
+        name: pName,
+        rateLimit: p["rate-limit"] ?? null,
+        localAddress: p["local-address"] ?? null,
+        remoteAddress: p["remote-address"] ?? null,
+        aliasName: linked?.aliasName ?? null,
+        priceTaka: linked?.priceTaka ?? null,
+      };
+    }),
     mismatchReport: {
       matched: matched.map((p) => ({ packageId: p.id, packageName: p.name, profileName: p.mikrotik_profile })),
       missingOnRouter: missingOnRouter.map((p) => ({ packageId: p.id, packageName: p.name, profileName: p.mikrotik_profile })),
@@ -182,24 +206,56 @@ export async function selectivePackageSyncLive(
   tenantId: string,
   routerId: string,
   actorId: string | null,
-  selected: { profileName: string; pricePaisa: number; realSpeedMbps: number; displaySpeedMbps?: number }[],
+  selected: { profileName: string; aliasName?: string; pricePaisa: number; realSpeedMbps?: number; displaySpeedMbps?: number }[],
 ) {
-  const imported: { profileName: string; packageId: string }[] = [];
+  const imported: { profileName: string; aliasName: string; packageId: string }[] = [];
   for (const s of selected) {
-    const [pkg] = await tx<{ id: string }[]>`
-      INSERT INTO packages (tenant_id, name, price_paisa, real_speed_mbps, display_speed_mbps, mikrotik_profile)
-      VALUES (${tenantId}, ${s.profileName}, ${s.pricePaisa}, ${s.realSpeedMbps}, ${s.displaySpeedMbps ?? s.realSpeedMbps}, ${s.profileName})
-      ON CONFLICT (tenant_id, name) DO UPDATE SET
-        mikrotik_profile = EXCLUDED.mikrotik_profile,
-        price_paisa = EXCLUDED.price_paisa,
-        real_speed_mbps = EXCLUDED.real_speed_mbps,
-        display_speed_mbps = EXCLUDED.display_speed_mbps
-      RETURNING id`;
+    const alias = (s.aliasName ?? "").trim() || s.profileName;
+    const [existingLink] = await tx<{ package_id: string | null; rate_limit: string | null }[]>`
+      SELECT package_id, rate_limit FROM router_ppp_profiles
+      WHERE router_id = ${routerId} AND profile_name = ${s.profileName}`;
+    const parsedSpeed = s.realSpeedMbps ?? parseRateLimitMbps(existingLink?.rate_limit);
+
+    let packageId: string;
+    if (existingLink?.package_id) {
+      if (parsedSpeed !== null) {
+        await tx`
+          UPDATE packages SET
+            name = ${alias},
+            mikrotik_profile = ${s.profileName},
+            price_paisa = ${s.pricePaisa},
+            real_speed_mbps = ${parsedSpeed},
+            display_speed_mbps = ${s.displaySpeedMbps ?? parsedSpeed}
+          WHERE id = ${existingLink.package_id} AND tenant_id = ${tenantId}`;
+      } else {
+        await tx`
+          UPDATE packages SET
+            name = ${alias},
+            mikrotik_profile = ${s.profileName},
+            price_paisa = ${s.pricePaisa}
+          WHERE id = ${existingLink.package_id} AND tenant_id = ${tenantId}`;
+      }
+      packageId = existingLink.package_id;
+    } else {
+      const insertSpeed = parsedSpeed ?? 10;
+      const [pkg] = await tx<{ id: string }[]>`
+        INSERT INTO packages (tenant_id, name, price_paisa, real_speed_mbps, display_speed_mbps, mikrotik_profile)
+        VALUES (${tenantId}, ${alias}, ${s.pricePaisa}, ${insertSpeed}, ${s.displaySpeedMbps ?? insertSpeed}, ${s.profileName})
+        ON CONFLICT (tenant_id, name) DO UPDATE SET
+          active = true,
+          mikrotik_profile = EXCLUDED.mikrotik_profile,
+          price_paisa = EXCLUDED.price_paisa,
+          real_speed_mbps = CASE WHEN ${parsedSpeed !== null}::boolean THEN EXCLUDED.real_speed_mbps ELSE packages.real_speed_mbps END,
+          display_speed_mbps = CASE WHEN ${parsedSpeed !== null}::boolean THEN EXCLUDED.display_speed_mbps ELSE packages.display_speed_mbps END
+        RETURNING id`;
+      packageId = pkg!.id;
+    }
+
     await tx`
       INSERT INTO router_ppp_profiles (tenant_id, router_id, profile_name, selected_for_sync, package_id)
-      VALUES (${tenantId}, ${routerId}, ${s.profileName}, true, ${pkg!.id})
-      ON CONFLICT (router_id, profile_name) DO UPDATE SET selected_for_sync = true, package_id = ${pkg!.id}`;
-    imported.push({ profileName: s.profileName, packageId: pkg!.id });
+      VALUES (${tenantId}, ${routerId}, ${s.profileName}, true, ${packageId})
+      ON CONFLICT (router_id, profile_name) DO UPDATE SET selected_for_sync = true, package_id = ${packageId}`;
+    imported.push({ profileName: s.profileName, aliasName: alias, packageId });
   }
   await appendActivity(tx, tenantId, {
     actorId,
@@ -232,6 +288,7 @@ export async function syncRouterUsersLive(
   try {
     const opts = await getRouterOpts(tx, tenantId, routerId, kek);
     const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+    const resolvedBranchId = router.branch_id ?? await resolveDefaultBranchId(tx, tenantId, { routerId });
 
     const selectedProfiles = await tx<{ profile_name: string; package_id: string }[]>`
       SELECT profile_name, package_id FROM router_ppp_profiles
@@ -312,7 +369,7 @@ export async function syncRouterUsersLive(
             pppoe_username, package_id, bill_day, status, is_online, approval_status, no_expire
           )
           VALUES (
-            ${tenantId}, ${router.branch_id}, ${router.pop_id}, ${routerId}, ${code},
+            ${tenantId}, ${resolvedBranchId}, ${router.pop_id}, ${routerId}, ${code},
             ${s["comment"] || uname}, '', ${uname}, ${pkgId}, 1,
             ${disabled ? "expired" : "active"}, ${isOnlineNow}, 'approved', false
           )
@@ -553,32 +610,93 @@ export async function pushClientSecretLive(
     id: string;
     code: string;
     name: string;
-    pppoe_username: string;
+    pppoe_username: string | null;
     router_id: string | null;
     status: string;
     is_blocked: boolean;
     is_inactive: boolean;
+    is_mac_user: boolean;
     mac_address: string | null;
     mac_bound: boolean;
     mac_bind_mode: string;
     static_ip: string | null;
     mikrotik_profile: string;
+    real_speed_mbps: number;
     pppoe_password_enc: Buffer | null;
   }[]>`
     SELECT c.id, c.code, c.name, c.pppoe_username, c.router_id, c.status, c.is_blocked, c.is_inactive,
+           COALESCE(c.is_mac_user, false) AS is_mac_user,
            c.mac_address, c.mac_bound, c.mac_bind_mode,
-           c.static_ip::text, p.mikrotik_profile, cs.pppoe_password_enc
+           c.static_ip::text, p.mikrotik_profile, p.real_speed_mbps, cs.pppoe_password_enc
     FROM clients c
     JOIN packages p ON p.id = c.package_id
     LEFT JOIN client_secrets cs ON cs.client_id = c.id
     WHERE c.id = ${clientId} AND c.tenant_id = ${tenantId} AND c.deleted_at IS NULL`;
   if (!c || !c.router_id) return { pushed: false, reasonKey: "no_router_assigned" };
+  const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
+  const conn = await getRouterOpts(tx, tenantId, c.router_id, kek);
+
+  if (c.is_mac_user) {
+    if (!c.mac_address) return { pushed: false, reasonKey: "missing_mac_address" };
+    const mac = c.mac_address.toUpperCase();
+    const queueName = `mac-${c.code}`;
+    const speedLimit = `${Math.max(1, Number(c.real_speed_mbps || 10))}M/${Math.max(1, Number(c.real_speed_mbps || 10))}M`;
+    const comment = `${c.name} / ${c.code}`;
+
+    await withRouterOs(conn, async (api) => {
+      const leases = await api.command(["/ip/dhcp-server/lease/print", `?mac-address=${mac}`]);
+      let leaseIp: string | null = c.static_ip ?? null;
+      if (leases.length > 0 && leases[0]![".id"]) {
+        if (!leaseIp && leases[0]!["address"]) leaseIp = leases[0]!["address"];
+        const setLease = [
+          "/ip/dhcp-server/lease/set",
+          `=.id=${leases[0]![".id"]}`,
+          `=comment=${comment}`,
+          `=disabled=${isDisabled ? "yes" : "no"}`,
+        ];
+        if (c.static_ip) setLease.push(`=address=${c.static_ip}`);
+        await api.command(setLease);
+      } else {
+        const addLease = [
+          "/ip/dhcp-server/lease/add",
+          `=mac-address=${mac}`,
+          `=comment=${comment}`,
+          `=disabled=${isDisabled ? "yes" : "no"}`,
+        ];
+        if (c.static_ip) addLease.push(`=address=${c.static_ip}`);
+        await api.command(addLease);
+      }
+
+      const queues = await api.command(["/queue/simple/print", `?name=${queueName}`]);
+      const target = leaseIp ? `${leaseIp}/32` : "0.0.0.0/0";
+      if (queues.length > 0 && queues[0]![".id"]) {
+        await api.command([
+          "/queue/simple/set",
+          `=.id=${queues[0]![".id"]}`,
+          `=target=${target}`,
+          `=max-limit=${speedLimit}`,
+          `=disabled=${isDisabled ? "yes" : "no"}`,
+          `=comment=${comment} (${mac})`,
+        ]);
+      } else {
+        await api.command([
+          "/queue/simple/add",
+          `=name=${queueName}`,
+          `=target=${target}`,
+          `=max-limit=${speedLimit}`,
+          `=disabled=${isDisabled ? "yes" : "no"}`,
+          `=comment=${comment} (${mac})`,
+        ]);
+      }
+    });
+    return { pushed: true };
+  }
+
+  if (!c.pppoe_username) return { pushed: false, reasonKey: "missing_username" };
   if (!c.pppoe_password_enc) return { pushed: false, reasonKey: "missing_password" };
 
-  const conn = await getRouterOpts(tx, tenantId, c.router_id, kek);
   const dek = await unwrapDekFromMaster(tx, tenantId, kek);
   const plainPw = decrypt(c.pppoe_password_enc, dek).toString("utf8");
-  const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
 
   const bindCaller = c.mac_bound && c.mac_bind_mode === "block" && c.mac_address ? c.mac_address : "";
   await withRouterOs(conn, async (api) => {
@@ -622,14 +740,29 @@ export async function pushClientSecretLive(
 }
 
 /**
- * Remove a client secret from its router (e.g. when moved to Trash).
+ * Remove a client secret (or MAC DHCP lease + Simple Queue) from its router (e.g. when moved to Trash).
  */
 export async function removeClientSecretLive(tx: Tx, tenantId: string, clientId: string, kek: Buffer) {
-  const [c] = await tx<{ pppoe_username: string; router_id: string | null }[]>`
-    SELECT pppoe_username, router_id FROM clients WHERE id = ${clientId} AND tenant_id = ${tenantId}`;
+  const [c] = await tx<{ code: string; pppoe_username: string | null; is_mac_user: boolean; mac_address: string | null; router_id: string | null }[]>`
+    SELECT code, pppoe_username, COALESCE(is_mac_user, false) AS is_mac_user, mac_address, router_id
+    FROM clients WHERE id = ${clientId} AND tenant_id = ${tenantId}`;
   if (!c || !c.router_id) return { removed: false };
   const conn = await getRouterOpts(tx, tenantId, c.router_id, kek);
   await withRouterOs(conn, async (api) => {
+    if (c.is_mac_user) {
+      if (c.mac_address) {
+        const leases = await api.command(["/ip/dhcp-server/lease/print", `?mac-address=${c.mac_address.toUpperCase()}`]);
+        for (const l of leases) {
+          if (l[".id"]) await api.command(["/ip/dhcp-server/lease/remove", `=.id=${l[".id"]}`]);
+        }
+      }
+      const queues = await api.command(["/queue/simple/print", `?name=mac-${c.code}`]);
+      for (const q of queues) {
+        if (q[".id"]) await api.command(["/queue/simple/remove", `=.id=${q[".id"]}`]);
+      }
+      return;
+    }
+    if (!c.pppoe_username) return;
     const existing = await api.command(["/ppp/secret/print", `?name=${c.pppoe_username}`]);
     for (const s of existing) {
       if (s[".id"]) await api.command(["/ppp/secret/remove", `=.id=${s[".id"]}`]);
@@ -665,7 +798,10 @@ export async function bulkPushClientsLive(
     id: string;
     code: string;
     name: string;
-    pppoe_username: string;
+    pppoe_username: string | null;
+    is_mac_user: boolean;
+    mac_address: string | null;
+    real_speed_mbps: number;
     status: string;
     is_blocked: boolean;
     is_inactive: boolean;
@@ -673,7 +809,10 @@ export async function bulkPushClientsLive(
     mikrotik_profile: string;
     pppoe_password_enc: Buffer | null;
   }[]>`
-    SELECT c.id, c.code, c.name, c.pppoe_username, c.status, c.is_blocked, c.is_inactive,
+    SELECT c.id, c.code, c.name, c.pppoe_username,
+           COALESCE(c.is_mac_user, false) AS is_mac_user, c.mac_address,
+           COALESCE(p.real_speed_mbps, p.display_speed_mbps, 10) AS real_speed_mbps,
+           c.status, c.is_blocked, c.is_inactive,
            c.static_ip::text, p.mikrotik_profile, cs.pppoe_password_enc
     FROM clients c
     JOIN packages p ON p.id = c.package_id
@@ -702,25 +841,62 @@ export async function bulkPushClientsLive(
     const secretMap = new Map(existingSecrets.map((s) => [(s["name"] ?? "").toLowerCase(), s]));
 
     for (const c of clients) {
+      const displayIdentity = c.pppoe_username || c.mac_address || c.code;
+      const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
+      if (c.is_mac_user) {
+        if (!c.mac_address) {
+          failed++;
+          failedRows.push({ clientId: c.id, pppoeUsername: displayIdentity, profile: c.mikrotik_profile, status: "failed", reason: "Missing MAC address" });
+          errors.push({ pppoeUsername: displayIdentity, reasonKey: "missing_mac" });
+          continue;
+        }
+        try {
+          const leases = await api.command(["/ip/dhcp-server/lease/print", `?mac-address=${c.mac_address}`]);
+          if (leases[0]?.[".id"]) {
+            await api.command(["/ip/dhcp-server/lease/set", `=.id=${leases[0][".id"]}`, `=comment=${c.name} / ${c.code}`, `=disabled=${isDisabled ? "yes" : "no"}`]);
+            updated++;
+          } else {
+            const cmd = ["/ip/dhcp-server/lease/add", `=mac-address=${c.mac_address}`, `=comment=${c.name} / ${c.code}`, `=disabled=${isDisabled ? "yes" : "no"}`];
+            if (c.static_ip) cmd.push(`=address=${c.static_ip}`);
+            await api.command(cmd);
+            created++;
+          }
+          const qName = `mac-${c.code}`;
+          const speed = `${Math.max(1, c.real_speed_mbps)}M/${Math.max(1, c.real_speed_mbps)}M`;
+          const queues = await api.command(["/queue/simple/print", `?name=${qName}`]);
+          if (queues[0]?.[".id"]) {
+            await api.command(["/queue/simple/set", `=.id=${queues[0][".id"]}`, `=max-limit=${speed}`, `=disabled=${isDisabled ? "yes" : "no"}`]);
+          } else if (c.static_ip) {
+            await api.command(["/queue/simple/add", `=name=${qName}`, `=target=${c.static_ip}/32`, `=max-limit=${speed}`, `=disabled=${isDisabled ? "yes" : "no"}`]);
+          }
+          await tx`UPDATE clients SET router_id = ${routerId} WHERE id = ${c.id}`;
+          pushedRows.push({ clientId: c.id, pppoeUsername: displayIdentity, profile: c.mikrotik_profile, status: "pushed" });
+        } catch (rowErr) {
+          const msg = rowErr instanceof Error ? rowErr.message : String(rowErr);
+          failed++;
+          failedRows.push({ clientId: c.id, pppoeUsername: displayIdentity, profile: c.mikrotik_profile, status: "failed", reason: msg });
+          errors.push({ pppoeUsername: displayIdentity, reasonKey: "router_push_failed" });
+        }
+        continue;
+      }
       if (!profileSet.has(c.mikrotik_profile)) {
         skipped++;
         failed++;
         blockedPackages.add(c.mikrotik_profile);
         const reason = `Profile "${c.mikrotik_profile}" not found on ${router.name}`;
-        skippedRows.push({ pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, reason });
-        failedRows.push({ clientId: c.id, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, status: "failed", reason });
-        errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "profile_missing_on_router" });
+        skippedRows.push({ pppoeUsername: displayIdentity, profile: c.mikrotik_profile, reason });
+        failedRows.push({ clientId: c.id, pppoeUsername: displayIdentity, profile: c.mikrotik_profile, status: "failed", reason });
+        errors.push({ pppoeUsername: displayIdentity, reasonKey: "profile_missing_on_router" });
         continue;
       }
-      if (!c.pppoe_password_enc) {
+      if (!c.pppoe_password_enc || !c.pppoe_username) {
         failed++;
-        failedRows.push({ clientId: c.id, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, status: "failed", reason: "Missing PPPoE password" });
-        errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "missing_password" });
+        failedRows.push({ clientId: c.id, pppoeUsername: displayIdentity, profile: c.mikrotik_profile, status: "failed", reason: "Missing PPPoE password" });
+        errors.push({ pppoeUsername: displayIdentity, reasonKey: "missing_password" });
         continue;
       }
       try {
         const plainPw = decrypt(c.pppoe_password_enc, dek).toString("utf8");
-        const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
         const ex = secretMap.get(c.pppoe_username.toLowerCase());
         if (ex?.[".id"]) {
           await api.command([
@@ -747,12 +923,12 @@ export async function bulkPushClientsLive(
           created++;
         }
         await tx`UPDATE clients SET router_id = ${routerId} WHERE id = ${c.id}`;
-        pushedRows.push({ clientId: c.id, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, status: "pushed" });
+        pushedRows.push({ clientId: c.id, pppoeUsername: displayIdentity, profile: c.mikrotik_profile, status: "pushed" });
       } catch (rowErr) {
         const msg = rowErr instanceof Error ? rowErr.message : String(rowErr);
         failed++;
-        failedRows.push({ clientId: c.id, pppoeUsername: c.pppoe_username, profile: c.mikrotik_profile, status: "failed", reason: msg });
-        errors.push({ pppoeUsername: c.pppoe_username, reasonKey: "router_push_failed" });
+        failedRows.push({ clientId: c.id, pppoeUsername: displayIdentity, profile: c.mikrotik_profile, status: "failed", reason: msg });
+        errors.push({ pppoeUsername: displayIdentity, reasonKey: "router_push_failed" });
       }
     }
   });
@@ -852,6 +1028,7 @@ export async function importSelectedRouterUsersLive(
   const [router] = await tx<{ id: string; branch_id: string | null; pop_id: string | null }[]>`
     SELECT id, branch_id, pop_id FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
   if (!router) throw new Error("router not found");
+  const resolvedBranchId = router.branch_id ?? await resolveDefaultBranchId(tx, tenantId, { routerId });
 
   const selectedProfiles = await tx<{ profile_name: string; package_id: string }[]>`
     SELECT profile_name, package_id FROM router_ppp_profiles
@@ -900,7 +1077,7 @@ export async function importSelectedRouterUsersLive(
         status, is_online, approval_status, no_expire
       )
       VALUES (
-        ${tenantId}, ${router.branch_id}, ${router.pop_id}, ${routerId}, ${code},
+        ${tenantId}, ${resolvedBranchId}, ${router.pop_id}, ${routerId}, ${code},
         ${s["comment"]?.trim() || uname}, '', ${uname}, ${pkgId}, ${billDay},
         ${input.expiresOn}::date, ${promiseDays},
         ${disabled ? "inactive" : "active"}, ${isOnline}, 'approved', false

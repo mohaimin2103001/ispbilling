@@ -8,6 +8,7 @@ import {
   normalizeRouterEndpoint,
   probeOltStaged,
   raiseOrUpdateNetworkAlert,
+  resolveDefaultBranchId,
   resolveHierarchyPath,
   resolveOltConnectivityAlert,
   resolveSessionSnapshot,
@@ -679,7 +680,7 @@ network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
   const branchScope = getBranchScope(user);
   const { items, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const rows = await tx<Record<string, unknown>[]>`
-      SELECT r.id, r.branch_id AS "branchId", r.pop_id AS "popId", r.name, r.host, r.api_port AS "apiPort",
+      SELECT r.id, r.branch_id AS "branchId", br.name AS "branchName", r.pop_id AS "popId", r.name, r.host, r.api_port AS "apiPort",
              r.use_tls AS "useTls",
              host(r.nat_public_ip) AS "natPublicIp",
              r.username, r.board_model AS "boardModel", r.routeros_version AS "routerosVersion",
@@ -698,6 +699,7 @@ network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
              ) ELSE 0 END AS "unknownUsers",
              (SELECT COUNT(*)::int FROM router_ppp_profiles rp WHERE rp.router_id = r.id AND rp.selected_for_sync = true AND rp.package_id IS NOT NULL) AS "syncedPackageCount"
       FROM routers r
+      LEFT JOIN branches br ON br.id = r.branch_id
       WHERE (${branchScope}::uuid IS NULL OR r.branch_id = ${branchScope})
       ORDER BY r.name`;
     const mapped = rows.map((r) => {
@@ -732,6 +734,7 @@ network.post(
     useTls: z.boolean().optional(),
     syncIntervalMinutes: z.union([z.literal(1), z.literal(5), z.literal(10), z.literal(30)]).default(5),
     popId: z.string().uuid().optional(),
+    branchId: z.string().uuid().optional(),
     autoHeal: z.boolean().default(true),
     natPublicIp: z.string().trim().min(7).max(45).nullable().optional(),
     status: z.enum(["connected", "failed", "unknown", "online", "offline"]).default("unknown"),
@@ -744,8 +747,14 @@ network.post(
     const ep = normalizeRouterEndpoint(b.host, b.apiPort);
     const useTls = b.useTls ?? ep.port === 8729;
     const normalizedStatus = b.status === "online" ? "connected" : b.status === "offline" ? "failed" : b.status;
-    const branchId = getBranchScope(user);
+    const branchScope = getBranchScope(user);
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const branchId = await resolveDefaultBranchId(tx, user.tenantId, {
+        explicitBranchId: b.branchId ?? null,
+        userBranchId: branchScope,
+      }).catch(() => {
+        throw new HTTPException(400, { message: "Invalid branch" });
+      });
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       const [r] = await tx<{ id: string; status: string }[]>`
         INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, use_tls, sync_interval_minutes, auto_heal, nat_public_ip, status, board_model, routeros_version)

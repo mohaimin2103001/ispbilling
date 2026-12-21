@@ -1,6 +1,6 @@
 import { clientQueryPolicy, isResellerRole } from "@isp/authz";
 import { decrypt, encrypt } from "@isp/crypto";
-import { allocateClientCode, appendActivity, enqueue, removeClientSecretLive, resolveHierarchyPath, resolveOwnerPromiseDays, setPromiseDate, tenantTx } from "@isp/db";
+import { allocateClientCode, appendActivity, enqueue, removeClientSecretLive, resolveDefaultBranchId, resolveHierarchyPath, resolveOwnerPromiseDays, setPromiseDate, tenantTx } from "@isp/db";
 import { tenantDek } from "../secrets.js";
 import { normalizeBdPhone } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
@@ -221,6 +221,7 @@ const CreateClient = z.object({
   popId: z.string().uuid().optional(),
   zoneId: z.string().uuid().optional(),
   areaId: z.string().uuid().optional(),
+  branchId: z.string().uuid().optional(),
   customClientId: z.string().trim().max(40).optional(),
   routerId: z.string().uuid().nullable().optional(),
 });
@@ -242,6 +243,14 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
       popId: body.popId ?? null,
       zoneId: body.zoneId ?? null,
       areaId: body.areaId ?? null,
+    });
+    const finalBranchId = await resolveDefaultBranchId(tx, user.tenantId, {
+      explicitBranchId: body.branchId ?? null,
+      popBranchId: resolved.branchId,
+      routerId: body.routerId ?? null,
+      userBranchId: branchScope,
+    }).catch(() => {
+      throw new HTTPException(400, { message: "Invalid branch" });
     });
     const dek = await tenantDek(tx, user.tenantId, kek);
     let resellerId: string | null = null;
@@ -274,7 +283,7 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
         pop_id, zone_id, area_id, code, name, phone, address, pppoe_username, package_id, bill_day, grace_days, approval_status
       )
       VALUES (
-        ${user.tenantId}, ${resolved.branchId ?? branchScope}, ${resellerId}, ${subResellerId}, ${body.routerId ?? null},
+        ${user.tenantId}, ${finalBranchId}, ${resellerId}, ${subResellerId}, ${body.routerId ?? null},
         ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${code}, ${body.name}, ${body.phone},
         ${body.address ?? null}, ${body.pppoeUsername}, ${body.packageId}, ${body.billDay}, ${promiseDays}, ${approvalStatus}
       )

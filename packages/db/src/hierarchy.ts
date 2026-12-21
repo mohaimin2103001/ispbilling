@@ -8,6 +8,46 @@ export interface ResolvedHierarchyPath {
 }
 
 /**
+ * Resolves a guaranteed non-null branch_id for a tenant using priority:
+ * explicitBranchId -> popBranchId -> router's branch -> userBranchId -> tenant's primary branch.
+ */
+export async function resolveDefaultBranchId(
+  tx: Tx,
+  tenantId: string,
+  opts: {
+    explicitBranchId?: string | null;
+    popBranchId?: string | null;
+    routerId?: string | null;
+    userBranchId?: string | null;
+  } = {},
+): Promise<string> {
+  if (opts.explicitBranchId) {
+    const [b] = await tx<{ id: string }[]>`
+      SELECT id FROM branches WHERE id = ${opts.explicitBranchId} AND tenant_id = ${tenantId}`;
+    if (!b) throw new Error("invalid_branch");
+    return b.id;
+  }
+  if (opts.popBranchId) return opts.popBranchId;
+  if (opts.routerId) {
+    const [r] = await tx<{ branch_id: string | null }[]>`
+      SELECT branch_id FROM routers WHERE id = ${opts.routerId} AND tenant_id = ${tenantId}`;
+    if (r?.branch_id) return r.branch_id;
+  }
+  if (opts.userBranchId) return opts.userBranchId;
+  const [def] = await tx<{ id: string }[]>`
+    SELECT b.id
+    FROM branches b
+    WHERE b.tenant_id = ${tenantId}
+    ORDER BY (SELECT COUNT(*) FROM clients c WHERE c.branch_id = b.id AND c.deleted_at IS NULL) DESC,
+             b.created_at ASC
+    LIMIT 1`;
+  if (def) return def.id;
+  const [created] = await tx<{ id: string }[]>`
+    INSERT INTO branches (tenant_id, name) VALUES (${tenantId}, 'Main') RETURNING id`;
+  return created!.id;
+}
+
+/**
  * Validates and resolves the lowest supplied level in Branch -> POP -> Zone -> Area
  * so pop_id, zone_id, and area_id stored on a client row are always consistent.
  */

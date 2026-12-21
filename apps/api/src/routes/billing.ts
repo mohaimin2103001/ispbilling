@@ -111,6 +111,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       active: string;
       online: string;
       offline: string;
+      unknown_online: string;
       expired: string;
       due_clients: string;
       due: string;
@@ -145,13 +146,23 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
              AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS active,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_online = true
+           LEFT JOIN routers rt ON rt.id = cl.router_id
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved'
+             AND cl.is_online = true AND rt.id IS NOT NULL AND rt.last_sync_at IS NOT NULL
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
              AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS online,
         (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND COALESCE(cl.is_online, false) = false
+           LEFT JOIN routers rt ON rt.id = cl.router_id
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved'
+             AND cl.is_online = false AND rt.id IS NOT NULL AND rt.last_sync_at IS NOT NULL
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
              AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS offline,
+        (SELECT COUNT(*) FROM clients cl
+           LEFT JOIN routers rt ON rt.id = cl.router_id
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved'
+             AND (cl.is_online IS NULL OR rt.id IS NULL OR rt.last_sync_at IS NULL)
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS unknown_online,
         (SELECT COUNT(*) FROM clients cl
            WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.client_type NOT IN ('free', 'vip') AND cl.status = 'expired'
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
@@ -300,7 +311,11 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
              AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS achieved_paisa`;
 
-    return { t: t!, week, forecast, routers, routerSync, oltAlerts, networkAlertsSummary, activeNetworkAlerts, targetRow: targetRow! };
+    const [branchRow] = branchScope
+      ? await tx<{ id: string; name: string }[]>`SELECT id, name FROM branches WHERE id = ${branchScope} LIMIT 1`
+      : [];
+
+    return { t: t!, week, forecast, routers, routerSync, oltAlerts, networkAlertsSummary, activeNetworkAlerts, targetRow: targetRow!, activeBranch: branchRow ?? null };
   });
 
   const targetPaisa = Number(stats.targetRow.target_paisa ?? 0);
@@ -310,7 +325,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
 
   return c.json({
     role: user.role,
-    ...(isResellerRole(user.role) ? {} : { branchId: user.branchId }),
+    ...(isResellerRole(user.role) ? {} : { branchId: user.branchId, activeBranch: stats.activeBranch }),
     period,
     from,
     to,
@@ -321,6 +336,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
     activeClients: Number(stats.t.active),
     onlineClients: Number(stats.t.online),
     offlineClients: Number(stats.t.offline),
+    unknownOnlineClients: Number(stats.t.unknown_online),
     expiredClients: Number(stats.t.expired),
     dueClients: Number(stats.t.due_clients),
     totalDuePaisa: Number(stats.t.due),
@@ -806,12 +822,25 @@ billing.get("/client-reports", requirePermission("billing.view"), async (c) => {
   return c.json(res);
 });
 
+billing.get("/collectors", requirePermission("billing.view"), async (c) => {
+  const user = c.get("user");
+  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<{ id: string; name: string; role: string }[]>`
+    SELECT id, name, role
+    FROM users
+    WHERE tenant_id = ${user.tenantId}
+      AND active = true
+      AND role IN ('merchant', 'employee', 'manager')
+    ORDER BY CASE WHEN role = 'merchant' THEN 0 ELSE 1 END, name`);
+  return c.json({ items: rows });
+});
+
 billing.post(
   "/recharge",
   requirePermission("billing.collect"),
   zValidator("json", z.object({
     clientId: z.string().uuid(),
     billingMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+    monthsCount: z.number().int().min(1).max(12).optional(),
     method: z.enum(["cash", "bkash_personal", "nagad_personal", "gateway", "pay_system"]),
     paidAmountTaka: z.number().nonnegative().max(10_000_000),
     advanceExtraTaka: z.number().nonnegative().max(10_000_000).optional(),
@@ -820,8 +849,15 @@ billing.post(
     voucherCode: z.string().trim().max(16).nullable().optional(),
     voucherDoor: z.enum(["client_app", "portal", "website", "office"]).optional(),
     manualDiscountTaka: z.number().nonnegative().max(1_000_000).optional(),
+    manualDiscountReason: z.string().trim().max(200).nullable().optional(),
     trxId: z.string().trim().max(64).nullable().optional(),
+    senderNumber: z.string().trim().max(32).nullable().optional(),
     receivingNumber: z.string().trim().max(32).nullable().optional(),
+    note: z.string().trim().max(300).nullable().optional(),
+    promiseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    receivedByUserId: z.string().uuid().optional(),
+    sendSms: z.boolean().optional(),
+    requireReferences: z.boolean().optional(),
     paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     isTest: z.boolean().optional(),
   })),
@@ -835,11 +871,20 @@ billing.post(
     try {
       const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
         await assertClientInScope(tx, user, b.clientId);
+        let collectorId = user.userId;
+        if (b.receivedByUserId && b.receivedByUserId !== user.userId) {
+          const [targetCollector] = await tx<{ id: string }[]>`
+            SELECT id FROM users
+            WHERE id = ${b.receivedByUserId} AND tenant_id = ${user.tenantId} AND active = true`;
+          if (!targetCollector) throw new Error("Selected collector not found");
+          collectorId = targetCollector.id;
+        }
         const res = await rechargeClientV2(tx, {
           tenantId: user.tenantId,
           clientId: b.clientId,
-          collectorId: user.userId,
+          collectorId,
           billingMonth: b.billingMonth ?? dhakaToday().slice(0, 7),
+          monthsCount: b.monthsCount ?? 1,
           paymentMethodUi: b.method,
           paidAmountPaisa: takaToPaisa(b.paidAmountTaka),
           advanceExtraPaisa: b.advanceExtraTaka ? takaToPaisa(b.advanceExtraTaka) : 0,
@@ -848,8 +893,14 @@ billing.post(
           voucherCode: b.voucherCode ?? null,
           voucherDoor: b.voucherDoor ?? "office",
           manualDiscountPaisa: b.manualDiscountTaka ? takaToPaisa(b.manualDiscountTaka) : 0,
+          manualDiscountReason: b.manualDiscountReason ?? null,
           trxId: b.trxId ?? null,
+          senderNumber: b.senderNumber ?? null,
           receivingNumber: b.receivingNumber ?? null,
+          note: b.note ?? null,
+          promiseDate: b.promiseDate ?? null,
+          sendSms: b.sendSms ?? true,
+          requireReferences: b.requireReferences ?? false,
           paymentDate: b.paymentDate ?? dhakaToday(),
           idempotencyKey: key,
           isTest: b.isTest ?? false,

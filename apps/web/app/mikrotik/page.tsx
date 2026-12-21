@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { CustomCalendarModal } from "../../components/CustomCalendar";
 import { PasswordInput } from "../../components/PasswordInput";
@@ -9,6 +10,8 @@ import { t } from "../../lib/i18n";
 
 interface RouterRow {
   id: string;
+  branchId?: string | null;
+  branchName?: string | null;
   name: string;
   host: string;
   apiPort: number;
@@ -41,6 +44,8 @@ interface RouterSummary {
 interface ProfileItem {
   name: string;
   rateLimit: string | null;
+  aliasName?: string | null;
+  priceTaka?: number | null;
 }
 
 interface MismatchPkg {
@@ -125,12 +130,6 @@ interface UserImportReport {
   skippedUnmatched: { pppoeUsername: string; profile: string }[];
 }
 
-function parseMbpsFromRate(rateLimit: string | null): number {
-  if (!rateLimit) return 10;
-  const m = rateLimit.match(/(\d+)\s*[Mm]/);
-  return m ? Math.max(1, Number(m[1])) : 10;
-}
-
 export default function MikrotikPage() {
   const { lang, me } = useAppShell();
   const [routers, setRouters] = useState<RouterRow[]>([]);
@@ -153,6 +152,8 @@ export default function MikrotikPage() {
   const [host, setHost] = useState("");
   const [apiPort, setApiPort] = useState("8728");
   const [useTls, setUseTls] = useState(false);
+  const [formBranchId, setFormBranchId] = useState("");
+  const [branches, setBranches] = useState<{ id: string; name: string }[]>([]);
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [syncInterval, setSyncInterval] = useState<1 | 5 | 10 | 30>(5);
@@ -163,21 +164,25 @@ export default function MikrotikPage() {
   const [testedVersion, setTestedVersion] = useState<string | null>(null);
   const [formTestResult, setFormTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [savingForm, setSavingForm] = useState(false);
+  const [testingRouterId, setTestingRouterId] = useState<string | null>(null);
+  const [routerTestMap, setRouterTestMap] = useState<Record<string, { ok: boolean; text: string }>>({});
 
-  // Part 3: Package Sync (router first -> checkboxes + price + speed + match report)
+  // Part 3: Package Sync (router first -> checkboxes + alias + price + match report)
   const [syncRouterId, setSyncRouterId] = useState("");
   const [loadingProfiles, setLoadingProfiles] = useState(false);
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
   const [checkedProfiles, setCheckedProfiles] = useState<Set<string>>(new Set());
   const [profilePrices, setProfilePrices] = useState<Record<string, string>>({});
-  const [profileSpeeds, setProfileSpeeds] = useState<Record<string, string>>({});
+  const [profileAliases, setProfileAliases] = useState<Record<string, string>>({});
   const [mismatchReport, setMismatchReport] = useState<{
     matched: MismatchPkg[];
     missingOnRouter: MismatchPkg[];
     missingInSoftware: string[];
   } | null>(null);
   const [mapChoice, setMapChoice] = useState<Record<string, string>>({});
-  const [allPackages, setAllPackages] = useState<{ id: string; name: string; pricePaisa: number }[]>([]);
+  const [allPackages, setAllPackages] = useState<{ id: string; name: string; pricePaisa: number; routerName?: string | null; totalClients?: number }[]>([]);
+  const [delPkg, setDelPkg] = useState<{ id: string; name: string; routerName?: string | null; totalClients?: number } | null>(null);
+  const [deletingPkg, setDeletingPkg] = useState(false);
 
   // Part 4 & Part 5 Reports
   const [importReport, setImportReport] = useState<UserImportReport | null>(null);
@@ -257,6 +262,7 @@ export default function MikrotikPage() {
   // Per-router ⋮ Action Menu (Package Sync + User Sync)
   const [openRouterMenuId, setOpenRouterMenuId] = useState<string | null>(null);
   const [routerMenuUp, setRouterMenuUp] = useState(false);
+  const [routerMenuAlignRight, setRouterMenuAlignRight] = useState(false);
   const routerMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -292,6 +298,14 @@ export default function MikrotikPage() {
         setPops(r.pops ?? []);
         setZones(r.zones ?? []);
         setAreas(r.areas ?? []);
+      })
+      .catch(() => {});
+    api<{ currentBranchId: string | null; items: { id: string; name: string }[] }>("/v1/merchant/branches/accessible")
+      .then((r) => {
+        setBranches(r.items ?? []);
+        if (!formBranchId && (r.currentBranchId || r.items?.[0]?.id)) {
+          setFormBranchId(r.currentBranchId || r.items[0]!.id);
+        }
       })
       .catch(() => {});
   }, []);
@@ -394,6 +408,7 @@ export default function MikrotikPage() {
     setHost("");
     setApiPort("8728");
     setUseTls(false);
+    setFormBranchId(me?.branchId || branches[0]?.id || "");
     setUsername("admin");
     setPassword("");
     setSyncInterval(5);
@@ -411,6 +426,7 @@ export default function MikrotikPage() {
     setHost(r.host);
     setApiPort(String(r.apiPort));
     setUseTls(Boolean(r.useTls ?? r.apiPort === 8729));
+    setFormBranchId(r.branchId || me?.branchId || branches[0]?.id || "");
     setUsername(r.username);
     setPassword("");
     setSyncInterval(r.syncIntervalMinutes ?? 5);
@@ -487,6 +503,25 @@ export default function MikrotikPage() {
     }
   };
 
+  const confirmDeletePkg = async () => {
+    if (!delPkg) return;
+    setDeletingPkg(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      await api(`/v1/merchant/packages/${delPkg.id}`, { method: "DELETE" });
+      setMsgOk(true);
+      setMsg(`${delPkg.name}: ${t(lang, "pkgDeletedMsg")}`);
+      setDelPkg(null);
+      load();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setDelPkg(null);
+    } finally {
+      setDeletingPkg(false);
+    }
+  };
+
   const confirmRouterDelete = async (mode?: "delete_packages" | "keep_unlinked") => {
     if (!delPreview) return;
     setDeletingRouter(true);
@@ -494,6 +529,7 @@ export default function MikrotikPage() {
     try {
       const qs = mode ? `?mode=${mode}` : "";
       await api(`/v1/merchant/routers/${delPreview.router.id}${qs}`, { method: "DELETE" });
+      setMsgOk(true);
       setMsg(`${delPreview.router.name}: ${t(lang, "deletedMsg")}`);
       setDelPreview(null);
       load();
@@ -515,6 +551,7 @@ export default function MikrotikPage() {
           method: "PATCH",
           json: {
             name: name.trim(),
+            ...(formBranchId ? { branchId: formBranchId } : {}),
             host: host.trim(),
             apiPort: Number(apiPort) || 8728,
             useTls,
@@ -532,6 +569,7 @@ export default function MikrotikPage() {
           method: "POST",
           json: {
             name: name.trim(),
+            ...(formBranchId ? { branchId: formBranchId } : {}),
             host: host.trim(),
             apiPort: Number(apiPort) || 8728,
             useTls,
@@ -561,22 +599,43 @@ export default function MikrotikPage() {
     setErr(null);
     setMsg(null);
     setMsgOk(false);
+    setTestingRouterId(id);
     try {
-      const res = await api<{ ok: boolean; model?: string; version?: string; latencyMs?: number; reasonKey?: string }>(
+      const res = await api<{ ok: boolean; model?: string | null; version?: string | null; latencyMs?: number; reasonKey?: string; detail?: string }>(
         `/v1/merchant/routers/${id}/test-live`,
         { method: "POST" },
       );
       if (res.ok) {
         const lat = res.latencyMs != null ? ` · ${t(lang, "latencyLabel")}: ${formatNum(res.latencyMs, lang)} ms` : "";
+        const fullText = `${t(lang, "connSuccessModel")}: ${res.model ?? "—"}, RouterOS: ${res.version ?? "—"}${lat}`;
         setMsgOk(true);
-        setMsg(`${t(lang, "connSuccessModel")}: ${res.model ?? "—"}, RouterOS: ${res.version ?? "—"}${lat}`);
+        setMsg(fullText);
+        setRouterTestMap((prev) => ({
+          ...prev,
+          [id]: {
+            ok: true,
+            text: res.latencyMs != null ? `${t(lang, "latencyLabel")}: ${formatNum(res.latencyMs, lang)} ms` : formatStatusLabel("connected", lang),
+          },
+        }));
       } else {
-        setErr(`${t(lang, "connFailed")}: ${reasonText(res.reasonKey)}`);
+        const failDetail = res.detail || reasonText(res.reasonKey);
+        setErr(`${t(lang, "connFailed")}: ${failDetail}`);
+        setRouterTestMap((prev) => ({
+          ...prev,
+          [id]: { ok: false, text: failDetail },
+        }));
       }
       load();
       if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("alerts-updated"));
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      const failDetail = ex instanceof Error ? ex.message : t(lang, "failedLabel");
+      setErr(`${t(lang, "connFailed")}: ${failDetail}`);
+      setRouterTestMap((prev) => ({
+        ...prev,
+        [id]: { ok: false, text: failDetail },
+      }));
+    } finally {
+      setTestingRouterId(null);
     }
   };
 
@@ -598,13 +657,13 @@ export default function MikrotikPage() {
       setMismatchReport(res.mismatchReport);
       setCheckedProfiles(new Set());
       const prices: Record<string, string> = {};
-      const speeds: Record<string, string> = {};
+      const aliases: Record<string, string> = {};
       for (const p of res.profiles) {
-        prices[p.name] = "500";
-        speeds[p.name] = String(parseMbpsFromRate(p.rateLimit));
+        prices[p.name] = p.priceTaka != null ? String(p.priceTaka) : "500";
+        aliases[p.name] = p.aliasName && p.aliasName !== p.name ? p.aliasName : "";
       }
       setProfilePrices(prices);
-      setProfileSpeeds(speeds);
+      setProfileAliases(aliases);
     } catch (ex) {
       setProfiles([]);
       setMismatchReport(null);
@@ -625,12 +684,13 @@ export default function MikrotikPage() {
           json: {
             profiles: [...checkedProfiles].map((profileName) => ({
               profileName,
+              aliasName: (profileAliases[profileName] ?? "").trim() || profileName,
               priceTaka: Number(profilePrices[profileName] ?? 500),
-              realSpeedMbps: Math.max(1, Number(profileSpeeds[profileName] ?? 10)),
             })),
           },
         },
       );
+      setMsgOk(true);
       setMsg(`${t(lang, "importCheckedBtn")}: ${formatNum(res.imported.length, lang)} ✓`);
       load();
       loadProfilesForRouter(syncRouterId);
@@ -676,6 +736,7 @@ export default function MikrotikPage() {
       );
       const savedCount = res.importedCount ?? res.imported ?? scSelected.size;
       const namesPreview = (res.importedUsernames ?? []).slice(0, 5).join(", ");
+      setMsgOk(true);
       setMsg(
         `${t(lang, "saveSelectedClientsBtn")}: ${formatNum(savedCount, lang)}${namesPreview ? ` (${namesPreview})` : ""} ✓`,
       );
@@ -698,6 +759,7 @@ export default function MikrotikPage() {
         method: "POST",
         json: { usernames: [...scSelected], reason: "Blacklisted during client sync" },
       });
+      setMsgOk(true);
       setMsg(`${t(lang, "moveToBlacklistBtn")}: ${formatNum(scSelected.size, lang)} ✓`);
       setScSelected(new Set());
       loadSelectClients(scRouterId);
@@ -714,6 +776,7 @@ export default function MikrotikPage() {
       await api(`/v1/merchant/routers/${routerId}/blacklist/${encodeURIComponent(pppoeUsername)}`, {
         method: "DELETE",
       });
+      setMsgOk(true);
       setMsg(`${pppoeUsername}: ${t(lang, "removeFromBlacklistBtn")} ✓`);
       loadBlacklist(routerId);
     } catch (ex) {
@@ -741,7 +804,15 @@ export default function MikrotikPage() {
       setUkRowErrors((prev) => ({ ...prev, ...errMap }));
       setUkPushIds(null);
       setUkSelected(new Set());
-      setMsg(`${rName}: ${formatNum(res.created + res.updated, lang)} ${t(lang, "createdCountLabel")} / ${formatNum(res.failed, lang)} ${t(lang, "failedCountLabel")}`);
+      const pushSummary = `${rName}: ${formatNum(res.created + res.updated, lang)} ${t(lang, "createdCountLabel")} / ${formatNum(res.failed, lang)} ${t(lang, "failedCountLabel")}`;
+      if (res.failed > 0 && res.created + res.updated === 0) {
+        setMsg(null);
+        setMsgOk(false);
+        setErr(pushSummary);
+      } else {
+        setMsgOk(res.failed === 0);
+        setMsg(pushSummary);
+      }
       load();
       loadUnknownClients();
     } catch (ex) {
@@ -922,7 +993,12 @@ export default function MikrotikPage() {
           <tbody>
             {routers.map((r) => (
               <tr key={r.id}>
-                <td><strong>{r.name}</strong></td>
+                <td>
+                  <strong>{r.name}</strong>
+                  {r.branchName && (
+                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>{r.branchName}</div>
+                  )}
+                </td>
                 <td><code>{r.host}:{r.apiPort}</code></td>
                 <td>
                   <div>{r.boardModel ?? "—"}</div>
@@ -930,6 +1006,20 @@ export default function MikrotikPage() {
                 </td>
                 <td>
                   <span className={`pill ${statusPillClass(r.status)}`}>{formatStatusLabel(r.status === "online" ? "connected" : r.status, lang)}</span>
+                  {routerTestMap[r.id] && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        marginTop: 4,
+                        color: routerTestMap[r.id]!.ok ? "var(--green-600)" : "var(--red)",
+                        maxWidth: 190,
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {routerTestMap[r.id]!.text}
+                    </div>
+                  )}
                 </td>
                 <td>{formatNum(r.totalUsers, lang)}</td>
                 <td>
@@ -957,7 +1047,14 @@ export default function MikrotikPage() {
                 </td>
                 <td style={{ position: "relative" }}>
                   <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", maxWidth: 230 }}>
-                    <button type="button" className="sc-btn" onClick={() => testSavedRouter(r.id)}>{t(lang, "testBtn")}</button>
+                    <button
+                      type="button"
+                      className="sc-btn"
+                      disabled={testingRouterId === r.id}
+                      onClick={() => testSavedRouter(r.id)}
+                    >
+                      {testingRouterId === r.id ? t(lang, "testingConnection") : t(lang, "testBtn")}
+                    </button>
                     <button
                       type="button"
                       className="sc-btn"
@@ -1012,56 +1109,66 @@ export default function MikrotikPage() {
                         </button>
                       </>
                     )}
-                    <button
-                      type="button"
-                      className="sc-btn"
-                      data-router-menu-trigger="true"
-                      aria-label={t(lang, "actionsCol")}
-                      onClick={(e) => {
-                        if (openRouterMenuId === r.id) {
-                          setOpenRouterMenuId(null);
-                        } else {
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          setRouterMenuUp(rect.bottom > window.innerHeight - 240);
-                          setOpenRouterMenuId(r.id);
-                        }
-                      }}
-                    >
-                      ⋮
-                    </button>
-                  </div>
-                  {openRouterMenuId === r.id && (
-                    <div
-                      ref={routerMenuRef}
-                      className={`action-menu-dropdown ${routerMenuUp ? "open-up" : "open-down"}`}
-                      style={{ display: "grid", gap: 4, padding: 8, minWidth: 190 }}
-                    >
+                    <div style={{ position: "relative", display: "inline-flex" }}>
                       <button
                         type="button"
                         className="sc-btn"
-                        style={{ justifyContent: "flex-start" }}
-                        onClick={() => {
-                          setOpenRouterMenuId(null);
-                          loadProfilesForRouter(r.id);
+                        data-router-menu-trigger="true"
+                        aria-label={t(lang, "actionsCol")}
+                        onClick={(e) => {
+                          if (openRouterMenuId === r.id) {
+                            setOpenRouterMenuId(null);
+                          } else {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setRouterMenuUp(rect.bottom + 115 > window.innerHeight && rect.top > 120);
+                            setRouterMenuAlignRight(rect.left + 200 > window.innerWidth - 16);
+                            setOpenRouterMenuId(r.id);
+                          }
                         }}
                       >
-                        ⇅ {t(lang, "packageSyncMenuLabel")}
+                        ⋮
                       </button>
-                      {canSync && (
-                        <button
-                          type="button"
-                          className="sc-btn"
-                          style={{ justifyContent: "flex-start" }}
-                          onClick={() => {
-                            setOpenRouterMenuId(null);
-                            syncUsers(r);
+                      {openRouterMenuId === r.id && (
+                        <div
+                          ref={routerMenuRef}
+                          className={`action-menu-dropdown ${routerMenuUp ? "open-up" : "open-down"}`}
+                          style={{
+                            display: "grid",
+                            gap: 4,
+                            padding: 8,
+                            minWidth: 190,
+                            left: routerMenuAlignRight ? "auto" : 0,
+                            right: routerMenuAlignRight ? 0 : "auto",
                           }}
                         >
-                          ⇅ {t(lang, "userSyncBtn")}
-                        </button>
+                          <button
+                            type="button"
+                            className="sc-btn"
+                            style={{ justifyContent: "flex-start" }}
+                            onClick={() => {
+                              setOpenRouterMenuId(null);
+                              loadProfilesForRouter(r.id);
+                            }}
+                          >
+                            ⇅ {t(lang, "packageSyncMenuLabel")}
+                          </button>
+                          {canSync && (
+                            <button
+                              type="button"
+                              className="sc-btn"
+                              style={{ justifyContent: "flex-start" }}
+                              onClick={() => {
+                                setOpenRouterMenuId(null);
+                                syncUsers(r);
+                              }}
+                            >
+                              ⇅ {t(lang, "userSyncBtn")}
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
-                  )}
+                  </div>
                 </td>
               </tr>
             ))}
@@ -1086,7 +1193,16 @@ export default function MikrotikPage() {
 
             {loadingProfiles && <p style={{ color: "var(--muted)" }}>{t(lang, "testingConnection")}</p>}
 
-            {!loadingProfiles && profiles.length > 0 && (
+            {!loadingProfiles && profiles.length > 0 && (() => {
+              const unsyncedProfiles = profiles.filter((p) => !p.aliasName);
+              if (unsyncedProfiles.length === 0) {
+                return (
+                  <div className="success" style={{ fontSize: 13, marginBottom: 8 }}>
+                    {t(lang, "allProfilesSyncedMsg")}
+                  </div>
+                );
+              }
+              return (
               <>
                 <div className="banner" style={{ fontSize: 12.5, marginBottom: 8 }}>
                   {t(lang, "pkgSyncDefaultsNotice")}
@@ -1097,12 +1213,12 @@ export default function MikrotikPage() {
                       <tr>
                         <th />
                         <th>{t(lang, "profileNameLabel")}</th>
+                        <th>{t(lang, "profileAliasLabel")}</th>
                         <th>{t(lang, "priceTakaLabel")}</th>
-                        <th>{t(lang, "profileSpeedMbpsLabel")}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {profiles.map((p) => {
+                      {unsyncedProfiles.map((p) => {
                         const checked = checkedProfiles.has(p.name);
                         return (
                           <tr key={p.name}>
@@ -1121,20 +1237,21 @@ export default function MikrotikPage() {
                             <td><strong>{p.name}</strong> {p.rateLimit ? <span style={{ color: "var(--muted)", fontSize: 12 }}>({p.rateLimit})</span> : ""}</td>
                             <td>
                               <input
-                                type="number"
-                                min="0"
-                                style={{ width: 100 }}
-                                value={profilePrices[p.name] ?? "500"}
-                                onChange={(e) => setProfilePrices((prev) => ({ ...prev, [p.name]: e.target.value }))}
+                                type="text"
+                                maxLength={80}
+                                placeholder={p.name}
+                                style={{ width: 170 }}
+                                value={profileAliases[p.name] ?? ""}
+                                onChange={(e) => setProfileAliases((prev) => ({ ...prev, [p.name]: e.target.value }))}
                               />
                             </td>
                             <td>
                               <input
                                 type="number"
-                                min="1"
-                                style={{ width: 90 }}
-                                value={profileSpeeds[p.name] ?? "10"}
-                                onChange={(e) => setProfileSpeeds((prev) => ({ ...prev, [p.name]: e.target.value }))}
+                                min="0"
+                                style={{ width: 100 }}
+                                value={profilePrices[p.name] ?? "500"}
+                                onChange={(e) => setProfilePrices((prev) => ({ ...prev, [p.name]: e.target.value }))}
                               />
                             </td>
                           </tr>
@@ -1149,7 +1266,8 @@ export default function MikrotikPage() {
                   </button>
                 </div>
               </>
-            )}
+              );
+            })()}
 
             {mismatchReport && (
               <div style={{ marginTop: 16 }}>
@@ -1229,18 +1347,71 @@ export default function MikrotikPage() {
           <div className="table-wrap" style={{ marginTop: 8 }}>
             <table>
               <thead>
-                <tr><th>{t(lang, "packageIdCol")}</th><th>{t(lang, "nameCol")}</th><th>{t(lang, "priceTakaLabel")}</th></tr>
+                <tr>
+                  <th>{t(lang, "packageIdCol")}</th>
+                  <th>{t(lang, "nameCol")}</th>
+                  <th>MikroTik</th>
+                  <th>{t(lang, "usersCol")}</th>
+                  <th>{t(lang, "priceTakaLabel")}</th>
+                  <th>{t(lang, "actionsCol")}</th>
+                </tr>
               </thead>
               <tbody>
                 {allPackages.map((p) => (
                   <tr key={p.id}>
                     <td><code style={{ fontSize: 11.5 }}>{p.id}</code></td>
                     <td><strong>{p.name}</strong></td>
+                    <td>
+                      <span className={`pill ${p.routerName ? "blue" : "gray"}`}>
+                        {p.routerName ?? t(lang, "noMikrotikBadge")}
+                      </span>
+                    </td>
+                    <td><strong>{formatNum(p.totalClients ?? 0, lang)}</strong></td>
                     <td>{formatMoney(p.pricePaisa, lang)}</td>
+                    <td>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "nowrap" }}>
+                        <Link className="sc-btn" href={`/packages/?editId=${encodeURIComponent(p.id)}`}>
+                          {t(lang, "editBtn")}
+                        </Link>
+                        <button
+                          type="button"
+                          className="sc-btn danger"
+                          disabled={(p.totalClients ?? 0) > 0}
+                          title={(p.totalClients ?? 0) > 0 ? `${t(lang, "pkgDeleteBlockedHint")} (${formatNum(p.totalClients ?? 0, lang)})` : t(lang, "deleteBtn")}
+                          onClick={() => setDelPkg(p)}
+                        >
+                          {t(lang, "deleteBtn")}
+                        </button>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Package Confirmation Modal */}
+      {delPkg && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(440px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>{t(lang, "deletePkgTitle")} — {delPkg.name}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setDelPkg(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <div style={{ fontSize: 13.5, color: "var(--muted)", marginBottom: 12 }}>
+              MikroTik: <strong style={{ color: "var(--ink)" }}>{delPkg.routerName ?? t(lang, "noMikrotikBadge")}</strong> · {t(lang, "usersCol")}: <strong style={{ color: "var(--ink)" }}>{formatNum(delPkg.totalClients ?? 0, lang)}</strong>
+            </div>
+            <p style={{ marginTop: 0, marginBottom: 14, fontSize: 13.5 }}>
+              {t(lang, "deletePkgConfirmMsg")}
+            </p>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              <button type="button" className="sc-btn" onClick={() => setDelPkg(null)}>{t(lang, "cancel")}</button>
+              <button type="button" className="sc-btn danger" disabled={deletingPkg} onClick={confirmDeletePkg}>
+                {deletingPkg ? t(lang, "saving") : t(lang, "deleteBtn")}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1799,6 +1970,7 @@ export default function MikrotikPage() {
                   json: { connectionMode: healthModal.connectionMode, wanPingTarget: healthModal.wanPingTarget },
                 });
                 setHealthModal({ ...healthModal, script: res.script ?? "" });
+                setMsgOk(true);
                 setMsg(`${healthModal.name} ✓`);
                 load();
               }}
@@ -1879,6 +2051,16 @@ export default function MikrotikPage() {
             </div>
             <form className="form" onSubmit={submitRouterForm}>
               <label>{t(lang, "routerNameLabel")} *<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
+              {branches.length > 0 && (
+                <label>
+                  {t(lang, "branchLabel")} *
+                  <select required value={formBranchId} onChange={(e) => setFormBranchId(e.target.value)}>
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>{b.name}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <label>{t(lang, "routerIpLabel")} *<input required value={host} onChange={(e) => { setHost(e.target.value); setTestedStatus("unknown"); }} /></label>
               <label>{t(lang, "apiPortLabel")} *<input required type="number" min={1} max={65535} value={apiPort} onChange={(e) => { const v = e.target.value; setApiPort(v); if (Number(v) === 8729) setUseTls(true); else if (Number(v) === 8728) setUseTls(false); setTestedStatus("unknown"); }} /></label>
               <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
@@ -1909,7 +2091,7 @@ export default function MikrotikPage() {
               </label>
 
               {formTestResult && (
-                <div className={formTestResult.ok ? "notice" : "error"}>{formTestResult.text}</div>
+                <div className={formTestResult.ok ? "success" : "error"}>{formTestResult.text}</div>
               )}
 
               <div style={{ display: "flex", gap: 8, justifyContent: "space-between", marginTop: 8 }}>
