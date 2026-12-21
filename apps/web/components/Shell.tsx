@@ -164,6 +164,7 @@ const NAV_GROUPS: NavGroup[] = [
       { key: "vatReportTab", href: "/due/?tab=vat" },
       { key: "refundsTab", href: "/due/?tab=refunds" },
       { key: "vouchersNav", href: "/vouchers/" },
+      { key: "portalExpireNav", href: "/portal-expire/" },
     ],
   },
   { id: "clients", icon: "👥", key: "clients", href: "/clients/" },
@@ -746,7 +747,7 @@ function ShellInner({ children }: { children: ReactNode }) {
               )}
 
               <div style={{ position: "relative" }}>
-                <button type="button" className="icon-btn" onClick={() => { setNotifOpen(!notifOpen); setMenuOpen(false); }}>
+                <button type="button" className="icon-btn" aria-label={t(lang, "notificationsTitle")} title={t(lang, "notificationsTitle")} onClick={() => { setNotifOpen(!notifOpen); setMenuOpen(false); }}>
                   🔔
                   {totalNotifs > 0 && <span className="badge-dot">{formatNum(totalNotifs, lang)}</span>}
                 </button>

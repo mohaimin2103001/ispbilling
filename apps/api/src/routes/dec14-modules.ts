@@ -239,7 +239,7 @@ dec14Modules.get("/gis/nodes", requirePermission("clients.view"), async (c) => {
              pk.name AS "packageName", pk.display_speed_mbps AS "displaySpeedMbps",
              to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
              c.due_paisa::text AS "duePaisa",
-             (SELECT onu.rx_power_dbm FROM olt_onus onu WHERE onu.client_id = c.id ORDER BY onu.last_sync_at DESC NULLS LAST LIMIT 1) AS "rxPowerDbm",
+             (SELECT onu.rx_power_dbm FROM olt_onus onu WHERE onu.client_id = c.id ORDER BY onu.last_synced_at DESC NULLS LAST LIMIT 1) AS "rxPowerDbm",
              CONCAT_WS(' > ', p.name, z.name, a.name, sb.name) AS "hierarchyPath"
       FROM clients c
       JOIN packages pk ON pk.id = c.package_id

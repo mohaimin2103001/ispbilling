@@ -32,6 +32,7 @@ async function getRouterOpts(tx: Tx, tenantId: string, routerId: string, kek: Bu
 
 export async function testUnsavedRouterConnection(opts: RouterConnectOpts) {
   try {
+    const t0 = performance.now();
     const info = await withRouterOs(opts, async (api) => {
       const [idRow] = await api.command(["/system/identity/print"]);
       const [resRow] = await api.command(["/system/resource/print"]);
@@ -42,7 +43,8 @@ export async function testUnsavedRouterConnection(opts: RouterConnectOpts) {
         uptime: resRow?.["uptime"] ?? null,
       };
     });
-    return { ok: true as const, ...info };
+    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+    return { ok: true as const, ...info, latencyMs };
   } catch (e) {
     const rawReasonKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
     const detail = e instanceof Error ? e.message : String(e);
@@ -84,6 +86,7 @@ export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerI
   if (!meta) throw new Error("router not found");
   try {
     const opts = await getRouterOpts(tx, tenantId, routerId, kek);
+    const t0 = performance.now();
     const info = await withRouterOs(opts, async (api) => {
       const [idRow] = await api.command(["/system/identity/print"]);
       const [resRow] = await api.command(["/system/resource/print"]);
@@ -94,6 +97,7 @@ export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerI
         uptime: resRow?.["uptime"] ?? null,
       };
     });
+    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
 
     await tx`
       UPDATE routers
@@ -103,7 +107,7 @@ export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerI
       WHERE id = ${routerId}`;
     await resolveRouterConnectivityAlert(tx, tenantId, routerId);
 
-    return { ok: true as const, ...info };
+    return { ok: true as const, ...info, latencyMs };
   } catch (e) {
     const rawReasonKey = e instanceof RouterOsError ? e.reasonKey : "unreachable";
     const detail = e instanceof Error ? e.message : String(e);

@@ -252,6 +252,8 @@ export default function TicketsPage() {
     if (cid) {
       setPreClient({ id: cid, code: pppoe ?? "", name: cname ?? cid.slice(0, 8) });
       setSelectedClientId(cid);
+      if (pppoe || cname) setQ(pppoe ?? cname ?? "");
+      void loadClientCardInfo(cid);
       setCreateOpen(true);
     }
   }, []);
@@ -271,6 +273,9 @@ export default function TicketsPage() {
     try {
       const r = await api<ClientLookupPayload>(`/v1/merchant/tickets/client-lookup?clientId=${encodeURIComponent(cid)}`);
       setClientLookup(r);
+      if (r.client?.pppoeUsername) {
+        setQ((prev) => prev.trim() ? prev : r.client.pppoeUsername);
+      }
     } catch (ex) {
       setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
     }
@@ -672,11 +677,13 @@ export default function TicketsPage() {
 
         {ticketType === "client_problem" && !isNewConnFlow && (
           <>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
-              <label style={{ flex: "1 1 220px" }}>{t(lang, "clientSearchPlaceholder")}
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(180px, 1fr) minmax(200px, 1fr) auto", gap: 10, alignItems: "end" }}>
+              <label className="wiz-field">
+                <span>{t(lang, "clientSearchPlaceholder")}</span>
                 <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t(lang, "clientSearchPlaceholder")} />
               </label>
-              <label style={{ flex: "1 1 260px" }}>{t(lang, "selectClientLabel")} *
+              <label className="wiz-field">
+                <span>{t(lang, "selectClientLabel")} *</span>
                 <select name="clientId" required value={activeClientId} onChange={(e) => setSelectedClientId(e.target.value)}>
                   {clientOptions.map((c) => <option key={c.id} value={c.id}>{c.code} · {c.name}</option>)}
                 </select>

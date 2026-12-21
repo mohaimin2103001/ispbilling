@@ -144,6 +144,7 @@ export default function MikrotikPage() {
   const [alerts, setAlerts] = useState<RouterAlertRow[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [msgOk, setMsgOk] = useState(false);
 
   // Add / Edit Router Modal
   const [formOpen, setFormOpen] = useState(false);
@@ -426,7 +427,7 @@ export default function MikrotikPage() {
     setTestingForm(true);
     setFormTestResult(null);
     try {
-      const res = await api<{ ok: boolean; model?: string | null; version?: string | null; reasonKey?: string; detail?: string }>(
+      const res = await api<{ ok: boolean; model?: string | null; version?: string | null; latencyMs?: number; reasonKey?: string; detail?: string }>(
         "/v1/merchant/routers/test-connection",
         {
           method: "POST",
@@ -444,9 +445,10 @@ export default function MikrotikPage() {
         setTestedStatus("connected");
         setTestedModel(res.model ?? null);
         setTestedVersion(res.version ?? null);
+        const lat = res.latencyMs != null ? ` · ${t(lang, "latencyLabel")}: ${formatNum(res.latencyMs, lang)} ms` : "";
         setFormTestResult({
           ok: true,
-          text: `${t(lang, "connSuccessModel")}: ${res.model ?? "—"}, RouterOS: ${res.version ?? "—"}`,
+          text: `${t(lang, "connSuccessModel")}: ${res.model ?? "—"}, RouterOS: ${res.version ?? "—"}${lat}`,
         });
       } else {
         setTestedStatus("failed");
@@ -545,6 +547,7 @@ export default function MikrotikPage() {
         });
       }
       setFormOpen(false);
+      setMsgOk(true);
       setMsg(t(lang, "routerSavedMsg"));
       load();
     } catch (ex) {
@@ -557,13 +560,16 @@ export default function MikrotikPage() {
   const testSavedRouter = async (id: string) => {
     setErr(null);
     setMsg(null);
+    setMsgOk(false);
     try {
-      const res = await api<{ ok: boolean; model?: string; version?: string; reasonKey?: string }>(
+      const res = await api<{ ok: boolean; model?: string; version?: string; latencyMs?: number; reasonKey?: string }>(
         `/v1/merchant/routers/${id}/test-live`,
         { method: "POST" },
       );
       if (res.ok) {
-        setMsg(`${t(lang, "connSuccessModel")}: ${res.model ?? "—"}, RouterOS: ${res.version ?? "—"}`);
+        const lat = res.latencyMs != null ? ` · ${t(lang, "latencyLabel")}: ${formatNum(res.latencyMs, lang)} ms` : "";
+        setMsgOk(true);
+        setMsg(`${t(lang, "connSuccessModel")}: ${res.model ?? "—"}, RouterOS: ${res.version ?? "—"}${lat}`);
       } else {
         setErr(`${t(lang, "connFailed")}: ${reasonText(res.reasonKey)}`);
       }
@@ -839,7 +845,7 @@ export default function MikrotikPage() {
       </div>
 
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
-      {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
+      {msg && <div className={msgOk ? "success" : "notice"} style={{ marginBottom: 12 }}>{msg}</div>}
       {pushingRouterName && <div className="banner" style={{ marginBottom: 12 }}>{t(lang, "pushingProgressMsg")} ({pushingRouterName})</div>}
 
       {/* Part 7 & Part 15 Navigation Tabs */}

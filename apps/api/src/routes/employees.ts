@@ -276,6 +276,7 @@ employees.get("/", requirePermission("employees.view"), async (c) => {
              COALESCE(er.name, INITCAP(u.role)) AS "roleName",
              er.permissions AS "rolePermissions",
              u.permissions, u.revoked_permissions AS "revokedPermissions", u.active,
+             u.hard_locked AS "hardLocked", u.locked_until AS "lockedUntil",
              u.home_branch_id AS "homeBranchId", hb.name AS "homeBranchName",
              u.managed_branch_id AS "managedBranchId", mb.name AS "managedBranchName",
              u.specific_clients_only AS "specificClientsOnly",
@@ -617,6 +618,31 @@ employees.post("/:id/deactivate", requirePermission("employees.manage"), async (
     return r.count;
   });
   if (!n) throw new HTTPException(404, { message: "employee not found" });
+  return c.json({ ok: true });
+});
+
+employees.post("/:id/unlock-login", requirePermission("employees.manage"), async (c) => {
+  const actor = c.get("user");
+  if (actor.role !== "merchant") {
+    throw new HTTPException(403, { message: "Only Merchant or Super Admin can unlock login" });
+  }
+  const id = c.req.param("id");
+  const ok = await tenantTx(c.get("deps").sql, actor, async (tx) => {
+    const r = await tx`
+      UPDATE users
+      SET failed_login_count = 0, locked_until = NULL, hard_locked = false, lock_reason = NULL
+      WHERE id = ${id} AND role <> 'merchant'`;
+    if (r.count) {
+      await appendActivity(tx, actor.tenantId, {
+        actorId: actor.userId,
+        action: "employee.login_unlocked",
+        entity: "user",
+        entityId: id,
+      });
+    }
+    return r.count;
+  });
+  if (!ok) throw new HTTPException(404, { message: "employee not found" });
   return c.json({ ok: true });
 });
 

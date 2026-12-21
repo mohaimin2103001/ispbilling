@@ -185,7 +185,8 @@ export default function HostedExpirePage() {
 
             <div style={{ marginTop: 10, padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface2)", display: "grid", gap: 8 }}>
               <strong style={{ fontSize: 13.5 }}>{t(lang, "quickPayTitle")}</strong>
-              <label style={{ fontSize: 12.5 }}>{t(lang, "paymentMethodLabel")}
+              <label className="wiz-field" style={{ fontSize: 12.5 }}>
+                <span>{t(lang, "paymentMethodLabel")}</span>
                 <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as any)}>
                   <option value="bkash_personal">{t(lang, "bkashPersonalOpt")}</option>
                   <option value="nagad_personal">{t(lang, "nagadPersonalOpt")}</option>

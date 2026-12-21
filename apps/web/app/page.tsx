@@ -247,6 +247,8 @@ export default function DashboardPage() {
 
   const monthNamesEn = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const monthNamesBn = ["জানু", "ফেব্রু", "মার্চ", "এপ্রি", "মে", "জুন", "জুলা", "আগ", "সেপ্টে", "অক্টো", "নভে", "ডিসে"];
+  const weekdayNamesEn = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const weekdayNamesBn = ["রবি", "সোম", "মঙ্গল", "বুধ", "বৃহঃ", "শুক্র", "শনি"];
   const [selYear, selMon] = chartMonth.split("-");
   const rangeCountText =
     period === "yearly"
@@ -348,7 +350,7 @@ export default function DashboardPage() {
 
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 14, marginBottom: 14 }}>
             {/* Collection Chart: Weekly / Monthly / Yearly / Custom Date Range + Y-axis + Bar Amount Labels */}
-            <div className="card" style={{ gridColumn: "span 1" }}>
+            <div className="card" style={{ gridColumn: "span 1", minWidth: 0 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
                 <div>
                   <h3 style={{ margin: 0 }}>{t(lang, "collectionChart")}</h3>
@@ -420,46 +422,51 @@ export default function DashboardPage() {
                 </div>
               )}
 
-              <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: "12px 10px 8px", background: "var(--surface)" }}>
+              <div style={{ border: "1px solid var(--line)", borderRadius: 10, padding: "12px 10px 8px", background: "var(--surface)", overflow: "hidden" }}>
                 <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
-                  {/* Y-axis */}
-                  <div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", fontSize: 10.5, color: "var(--muted)", textAlign: "right", minWidth: 44, paddingBottom: 22 }}>
+                  {/* Fixed Y-axis */}
+                  <div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", fontSize: 10.5, color: "var(--muted)", textAlign: "right", minWidth: 44, paddingBottom: 26, flex: "0 0 auto" }}>
                     <span>{rawMax > 0 ? fmtCompact(max, true) : formatMoney(0, lang)}</span>
                     <span>{rawMax > 0 ? fmtCompact(Math.round(max / 2), true) : formatMoney(0, lang)}</span>
                     <span>{formatMoney(0, lang)}</span>
                   </div>
-                  <div style={{ flex: 1, display: "flex", alignItems: "flex-end", gap: series.length > 15 ? 2 : 8, paddingTop: 18 }}>
-                    {series.map((x) => {
-                      const takaAmt = Math.round(x.totalPaisa / 100);
-                      const barPx = takaAmt > 0 && rawMax > 0 ? Math.max(4, Math.round((x.totalPaisa / max) * 112)) : 0;
-                      const xLabel =
-                        period === "yearly"
-                          ? (lang === "bn" ? monthNamesBn : monthNamesEn)[Math.max(0, Number(x.day.slice(5, 7)) - 1)] ?? formatNum(x.day.slice(5), lang)
-                          : period === "monthly"
-                          ? formatNum(Number(x.day.slice(8, 10)), lang)
-                          : formatNum(x.day.slice(5), lang);
-                      return (
-                        <div key={x.day} style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "flex-end", alignItems: "center", height: 148 }}>
-                          <div style={{ flex: "0 0 auto", fontSize: series.length > 20 ? 8.5 : 10.5, fontWeight: takaAmt > 0 ? 600 : 400, color: takaAmt > 0 ? "var(--ink)" : "var(--muted)", marginBottom: 3, whiteSpace: "nowrap" }}>
-                            {fmtCompact(x.totalPaisa, false)}
+                  {/* Scrollable Plot Area for Custom Range / Narrow Screens */}
+                  <div style={{ flex: 1, minWidth: 0, overflowX: "auto", overflowY: "hidden", paddingBottom: 4 }}>
+                    <div style={{ display: "flex", alignItems: "flex-end", gap: series.length > 15 ? 3 : 8, paddingTop: 18, minWidth: series.length > 31 ? `${series.length * 38}px` : "100%" }}>
+                      {series.map((x) => {
+                        const takaAmt = Math.round(x.totalPaisa / 100);
+                        const barPx = takaAmt > 0 && rawMax > 0 ? Math.max(4, Math.round((x.totalPaisa / max) * 112)) : 0;
+                        const xLabel =
+                          period === "yearly"
+                            ? (lang === "bn" ? monthNamesBn : monthNamesEn)[Math.max(0, Number(x.day.slice(5, 7)) - 1)] ?? formatNum(x.day.slice(5), lang)
+                            : period === "monthly"
+                            ? formatNum(Number(x.day.slice(8, 10)), lang)
+                            : period === "weekly"
+                            ? (lang === "bn" ? weekdayNamesBn : weekdayNamesEn)[new Date(`${x.day.slice(0, 10)}T12:00:00Z`).getUTCDay()] ?? formatNum(x.day.slice(5), lang)
+                            : formatNum(x.day.slice(5), lang);
+                        return (
+                          <div key={x.day} style={{ flex: series.length > 31 ? "0 0 35px" : "1 1 0", minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "flex-end", alignItems: "center", height: 148 }}>
+                            <div style={{ flex: "0 0 auto", fontSize: series.length > 20 && series.length <= 31 ? 8.5 : 10.5, fontWeight: takaAmt > 0 ? 600 : 400, color: takaAmt > 0 ? "var(--ink)" : "var(--muted)", marginBottom: 3, whiteSpace: "nowrap" }}>
+                              {fmtCompact(x.totalPaisa, false)}
+                            </div>
+                            <div
+                              style={{
+                                flex: "0 0 auto",
+                                width: "100%",
+                                maxWidth: series.length > 20 && series.length <= 31 ? 12 : 34,
+                                height: `${barPx}px`,
+                                background: barPx > 0 ? "var(--green-500)" : "transparent",
+                                borderRadius: "4px 4px 0 0",
+                              }}
+                              title={`${formatDisplayDate(x.day, lang)}: ${formatMoney(x.totalPaisa, lang)}`}
+                            />
+                            <div style={{ flex: "0 0 auto", width: "100%", borderTop: "1px solid var(--line)", paddingTop: 4, fontSize: series.length > 20 && series.length <= 31 ? 9 : 11, color: "var(--muted)", textAlign: "center", whiteSpace: "nowrap" }}>
+                              {xLabel}
+                            </div>
                           </div>
-                          <div
-                            style={{
-                              flex: "0 0 auto",
-                              width: "100%",
-                              maxWidth: series.length > 20 ? 12 : 34,
-                              height: `${barPx}px`,
-                              background: barPx > 0 ? "var(--green-500)" : "transparent",
-                              borderRadius: "4px 4px 0 0",
-                            }}
-                            title={`${formatDisplayDate(x.day, lang)}: ${formatMoney(x.totalPaisa, lang)}`}
-                          />
-                          <div style={{ flex: "0 0 auto", width: "100%", borderTop: "1px solid var(--line)", paddingTop: 4, fontSize: series.length > 20 ? 9 : 11, color: "var(--muted)", textAlign: "center", whiteSpace: "nowrap" }}>
-                            {xLabel}
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               </div>

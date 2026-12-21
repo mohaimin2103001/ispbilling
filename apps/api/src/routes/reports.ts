@@ -4,7 +4,7 @@ import { addDays, dhakaToday } from "@isp/domain";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, getResellerScopeIds, requirePermission } from "../middleware.js";
+import { getBranchScope, getResellerScopeIds, normalizeSearchQuery, requirePermission } from "../middleware.js";
 
 export const reports = new Hono<AppEnv>();
 
@@ -24,6 +24,8 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
   const collectorId = c.req.query("collectorId") || null;
   const provider = c.req.query("provider") || null;
   const receivingNumber = c.req.query("receivingNumber") || null;
+  const sq = normalizeSearchQuery(c.req.query("q"));
+  const normLike = sq.phoneDigits ? `%${sq.phoneDigits}%` : null;
   const exportFmt = c.req.query("export");
   if (exportFmt && user.role !== "merchant") {
     throw new HTTPException(403, { message: "Only Merchant can download/export reports" });
@@ -37,6 +39,12 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       AND (${popId}::uuid IS NULL OR cl.pop_id = ${popId})
       AND (${packageId}::uuid IS NULL OR cl.package_id = ${packageId})
       AND (${collectorId}::uuid IS NULL OR p.collector_id = ${collectorId})
+      AND (${sq.like}::text IS NULL
+           OR cl.name ILIKE ${sq.like}
+           OR cl.pppoe_username::text ILIKE ${sq.like}
+           OR LOWER(cl.code) = LOWER(${sq.q})
+           OR (${sq.allowPhoneSubstr}::boolean AND cl.phone LIKE ${normLike})
+           OR (NOT ${sq.allowPhoneSubstr}::boolean AND cl.phone = ${sq.q}))
       AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))`;
 
     // 1. Summary cards: Cash counts strictly physical cash (method = 'cash'), NEVER bKash/Nagad/Bank
@@ -122,7 +130,9 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       id: string;
       receivedAt: string;
       clientId: string;
+      clientCode: string;
       clientName: string;
+      phone: string | null;
       pppoeUsername: string;
       isOnline: boolean;
       amountPaisa: string;
@@ -140,8 +150,8 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
       receivedByRole: string | null;
       receivedByPanel: string | null;
     }[]>`
-      SELECT p.id, p.received_at AS "receivedAt", cl.id AS "clientId", cl.name AS "clientName",
-             cl.pppoe_username AS "pppoeUsername", cl.is_online AS "isOnline",
+      SELECT p.id, p.received_at AS "receivedAt", cl.id AS "clientId", cl.code AS "clientCode", cl.name AS "clientName",
+             cl.phone, cl.pppoe_username AS "pppoeUsername", cl.is_online AS "isOnline",
              p.amount_paisa AS "amountPaisa", p.discount_paisa AS "discountPaisa",
              p.coupon_code AS "couponCode",
              p.channel AS source, p.method, p.receiving_number AS "receivingNumber",

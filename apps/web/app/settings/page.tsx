@@ -742,18 +742,16 @@ function SettingsInner() {
               }}
             >
               <h3>{t(lang, "whiteLabelTitle")} {wlActive ? <span className="pill green">{t(lang, "activeBadge")}</span> : <span className="pill gray">{t(lang, "extraServiceBadge")}</span>}</h3>
-              {wlSubdomainSlug && (
-                <div>
-                  <a
-                    className="sc-btn"
-                    href={`/portal-expire/?slug=${encodeURIComponent(wlSubdomainSlug)}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {t(lang, "openHostedExpirePreviewBtn")}
-                  </a>
-                </div>
-              )}
+              <div>
+                <a
+                  className="sc-btn"
+                  href={wlSubdomainSlug ? `/portal-expire/?slug=${encodeURIComponent(wlSubdomainSlug)}` : "/portal-expire/"}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {t(lang, "openHostedExpirePreviewBtn")}
+                </a>
+              </div>
               <label>{t(lang, "brandColorLabel")}
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <input type="color" value={wlBrandColor} onChange={(e) => setWlBrandColor(e.target.value)} style={{ width: 54, padding: 2 }} />

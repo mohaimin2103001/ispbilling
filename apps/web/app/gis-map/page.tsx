@@ -38,11 +38,13 @@ export default function GisMapPage() {
   const [layer, setLayer] = useState<"street" | "satellite" | "fallback">("street");
   const [pickTarget, setPickTarget] = useState<{ kind: "pop" | "box"; id: string } | null>(null);
   const [pickedMsg, setPickedMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
   const mapElRef = useRef<HTMLDivElement | null>(null);
   const mapObjRef = useRef<any>(null);
 
   const load = useCallback(() => {
-    api<GisData>("/v1/merchant/gis/nodes").then(setData).catch(() => {});
+    setErr(null);
+    api<GisData>("/v1/merchant/gis/nodes").then(setData).catch((e: Error) => setErr(e.message));
   }, []);
 
   useEffect(() => {
@@ -239,6 +241,7 @@ export default function GisMapPage() {
         </div>
       )}
 
+      {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
       <div ref={mapElRef} className="card" style={{ height: 540, width: "100%", padding: 0, overflow: "hidden" }} />
     </Shell>
   );

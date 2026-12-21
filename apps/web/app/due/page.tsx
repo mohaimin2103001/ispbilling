@@ -394,8 +394,10 @@ function BillingDueInner() {
 
   return (
     <Shell>
-      {/* Confirmation 3: Billing & Collection tabs incl. Unmatched Payments */}
-      <div className="toolbar" style={{ marginBottom: 14 }}>
+      <h2 style={{ margin: "0 0 10px 0" }}>{t(lang, "billingCollectionNav")}</h2>
+      {/* Unified Billing & Collection Sub-Navigation Pills */}
+      <div className="toolbar" style={{ marginBottom: 14, gap: 6, flexWrap: "wrap" }}>
+        <Link className="sc-btn" href="/collect/">{t(lang, "totalCollectionNav")}</Link>
         <Link className={`sc-btn ${tab === "due" ? "primary" : ""}`} href="/due/">{t(lang, "dueNav")}</Link>
         <Link className={`sc-btn ${tab === "free" ? "primary" : ""}`} href="/due/?tab=free">{t(lang, "freeClientsNav")}</Link>
         <Link className={`sc-btn ${tab === "vip" ? "primary" : ""}`} href="/due/?tab=vip">{t(lang, "vipClientsNav")}</Link>
@@ -406,6 +408,7 @@ function BillingDueInner() {
           {t(lang, "unmatchedPaymentsNav")} ({formatNum(unmatchedRows.length, lang)})
         </Link>
         <Link className={`sc-btn ${tab === "reports" ? "primary" : ""}`} href="/due/?tab=reports">{t(lang, "clientReportFilterTab")}</Link>
+        <Link className="sc-btn" href="/collect/?coupons=1">{t(lang, "couponMgmtTab")}</Link>
         <Link className={`sc-btn ${tab === "vat" ? "primary" : ""}`} href="/due/?tab=vat">{t(lang, "vatReportTab")}</Link>
         <Link className={`sc-btn ${tab === "refunds" ? "primary" : ""}`} href="/due/?tab=refunds">{t(lang, "refundsTab")}</Link>
       </div>
@@ -689,9 +692,19 @@ function BillingDueInner() {
       {/* TAB 8: Part 6.4 Client Report Filter */}
       {tab === "reports" && (
         <div className="card">
-          <h3>{t(lang, "clientReportFilterTab")}</h3>
-          <div className="wiz-grid" style={{ marginTop: 10, marginBottom: 12 }}>
-            <label>{t(lang, "regenerationMonthLabel")}
+          <h3 style={{ margin: 0 }}>{t(lang, "clientReportFilterTab")}</h3>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fill, minmax(195px, 1fr))",
+              gap: "12px 14px",
+              alignItems: "end",
+              marginTop: 12,
+              marginBottom: 14,
+            }}
+          >
+            <label className="wiz-field">
+              <span>{t(lang, "regenerationMonthLabel")}</span>
               <input
                 type="month"
                 value={repMonth}
@@ -708,23 +721,32 @@ function BillingDueInner() {
                 }}
               />
             </label>
-            <label>{t(lang, "dateCol")} ({t(lang, "fromPrefix")})<DateInput value={repBillFrom} onChange={setRepBillFrom} /></label>
-            <label>{t(lang, "expireDate")}<DateInput value={repBillTo} onChange={setRepBillTo} /></label>
-            <label>{t(lang, "billingSystemLabel")}
+            <label className="wiz-field">
+              <span>{t(lang, "fromDate")}</span>
+              <DateInput value={repBillFrom} onChange={setRepBillFrom} />
+            </label>
+            <label className="wiz-field">
+              <span>{t(lang, "toDate")}</span>
+              <DateInput value={repBillTo} onChange={setRepBillTo} />
+            </label>
+            <label className="wiz-field">
+              <span>{t(lang, "billingSystemLabel")}</span>
               <select value={repBillingType} onChange={(e) => setRepBillingType(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 <option value="fixed_date">{t(lang, "monthlyFixedPill")}</option>
                 <option value="date_to_date">{t(lang, "dateToDatePill")}</option>
               </select>
             </label>
-            <label>{t(lang, "statusCol")}
+            <label className="wiz-field">
+              <span>{t(lang, "statusCol")}</span>
               <select value={repBillType} onChange={(e) => setRepBillType(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 <option value="paid">{t(lang, "paid")}</option>
                 <option value="due">{t(lang, "dueCard")}</option>
               </select>
             </label>
-            <label>{t(lang, "methodCol")}
+            <label className="wiz-field">
+              <span>{t(lang, "methodCol")}</span>
               <select value={repMethod} onChange={(e) => setRepMethod(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 <option value="cash">{t(lang, "cashMethod")}</option>
@@ -733,44 +755,51 @@ function BillingDueInner() {
                 <option value="gateway">Gateway</option>
               </select>
             </label>
-            <label>{t(lang, "discountTitle")}
+            <label className="wiz-field">
+              <span>{t(lang, "discountTitle")}</span>
               <select value={repDiscount} onChange={(e) => setRepDiscount(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 <option value="yes">{t(lang, "yesLabel")}</option>
                 <option value="no">{t(lang, "noLabel")}</option>
               </select>
             </label>
-            <label>POP
+            <label className="wiz-field">
+              <span>POP</span>
               <select value={repPopId} onChange={(e) => { setRepPopId(e.target.value); setRepZoneId(""); setRepAreaId(""); }}>
                 <option value="">{t(lang, "allStatus")}</option>
                 {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </label>
-            <label>{t(lang, "zoneLabel")}
+            <label className="wiz-field">
+              <span>{t(lang, "zoneLabel")}</span>
               <select value={repZoneId} onChange={(e) => { setRepZoneId(e.target.value); setRepAreaId(""); }}>
                 <option value="">{t(lang, "allStatus")}</option>
                 {zones.filter((z) => !repPopId || z.popId === repPopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
               </select>
             </label>
-            <label>{t(lang, "areaLabel")}
+            <label className="wiz-field">
+              <span>{t(lang, "areaLabel")}</span>
               <select value={repAreaId} onChange={(e) => setRepAreaId(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 {areas.filter((a) => !repZoneId || a.zoneId === repZoneId).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
               </select>
             </label>
-            <label>Box
+            <label className="wiz-field">
+              <span>Box</span>
               <select value={repBoxId} onChange={(e) => setRepBoxId(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 {boxes.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
               </select>
             </label>
-            <label>{t(lang, "collectedByAutoLabel")}
+            <label className="wiz-field">
+              <span>{t(lang, "collectedByAutoLabel")}</span>
               <select value={repCollector} onChange={(e) => setRepCollector(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 {staffOpts.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
             </label>
-            <label>{t(lang, "clientTypeLabel")}
+            <label className="wiz-field">
+              <span>{t(lang, "clientTypeLabel")}</span>
               <select value={repClientType} onChange={(e) => setRepClientType(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 <option value="regular">{t(lang, "regularStatus")}</option>
@@ -778,10 +807,16 @@ function BillingDueInner() {
                 <option value="free">{t(lang, "freeStatus")}</option>
               </select>
             </label>
+            <label className="wiz-field">
+              <span>{t(lang, "minAmountLabel")}</span>
+              <input type="number" placeholder="0" value={repMinAmt} onChange={(e) => setRepMinAmt(e.target.value)} />
+            </label>
+            <label className="wiz-field">
+              <span>{t(lang, "maxAmountLabel")}</span>
+              <input type="number" placeholder="0" value={repMaxAmt} onChange={(e) => setRepMaxAmt(e.target.value)} />
+            </label>
           </div>
-          <div className="toolbar" style={{ flexWrap: "wrap", gap: 8 }}>
-            <input type="number" placeholder="Min Amount (৳)" value={repMinAmt} onChange={(e) => setRepMinAmt(e.target.value)} style={{ maxWidth: 160 }} />
-            <input type="number" placeholder="Max Amount (৳)" value={repMaxAmt} onChange={(e) => setRepMaxAmt(e.target.value)} style={{ maxWidth: 160 }} />
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 14 }}>
             <button type="button" className="sc-btn primary" onClick={loadClientReports}>{t(lang, "save")}</button>
             <button type="button" className="sc-btn" onClick={() => {
               setRepMonth(""); setRepBillFrom(""); setRepBillTo(""); setRepBillingType(""); setRepBillType(""); setRepMethod("");

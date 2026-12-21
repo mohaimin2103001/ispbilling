@@ -1,6 +1,8 @@
 "use client";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
@@ -11,7 +13,9 @@ interface TxRow {
   id: string;
   receivedAt: string;
   clientId: string;
+  clientCode?: string;
   clientName: string;
+  phone?: string | null;
   pppoeUsername: string;
   isOnline?: boolean | null;
   amountPaisa: number;
@@ -48,9 +52,11 @@ interface ReportPayload {
   transactions: TxRow[];
 }
 
-export default function TotalCollectionPage() {
+function TotalCollectionInner() {
   const { lang, me } = useAppShell();
+  const searchParams = useSearchParams();
   const [data, setData] = useState<ReportPayload | null>(null);
+  const [q, setQ] = useState("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [source, setSource] = useState<"" | "cash" | "bkash" | "nagad" | "bank" | "gateway" | "pay_system">("");
@@ -85,7 +91,7 @@ export default function TotalCollectionPage() {
 
   const canRefEdit = me?.role === "merchant" || me?.permissions.includes("payment.reference_edit");
 
-  const load = useCallback((f = from, tDate = to, s = source, col = collectorFilter, p = provider, rn = receivingNumber) => {
+  const load = useCallback((f = from, tDate = to, s = source, col = collectorFilter, p = provider, rn = receivingNumber, search = q) => {
     const params = new URLSearchParams();
     if (f) params.set("from", f);
     if (tDate) params.set("to", tDate);
@@ -93,6 +99,7 @@ export default function TotalCollectionPage() {
     if (col) params.set("collectorId", col);
     if (p) params.set("provider", p);
     if (rn) params.set("receivingNumber", rn);
+    if (search.trim()) params.set("q", search.trim());
     api<ReportPayload>(`/v1/merchant/reports/total-collection?${params}`)
       .then((r) => {
         setData(r);
@@ -100,7 +107,14 @@ export default function TotalCollectionPage() {
         if (!tDate) setTo(r.to);
       })
       .catch(() => {});
-  }, [from, to, source, collectorFilter, provider, receivingNumber]);
+  }, [from, to, source, collectorFilter, provider, receivingNumber, q]);
+
+  useEffect(() => {
+    if (searchParams.get("coupons") === "1") {
+      setShowCoupons(true);
+      api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {});
+    }
+  }, [searchParams]);
 
   useEffect(() => {
     load();
@@ -112,8 +126,11 @@ export default function TotalCollectionPage() {
   }, [me]);
 
   useEffect(() => {
-    if (from && to) load(from, to, source, collectorFilter, provider, receivingNumber);
-  }, [from, to, source, collectorFilter, provider, receivingNumber]);
+    if (from && to) {
+      const tm = setTimeout(() => load(from, to, source, collectorFilter, provider, receivingNumber, q), 150);
+      return () => clearTimeout(tm);
+    }
+  }, [from, to, source, collectorFilter, provider, receivingNumber, q, load]);
 
   const openTransfer = (row: TxRow) => {
     setReplaceRow(row);
@@ -171,21 +188,56 @@ export default function TotalCollectionPage() {
     if (collectorFilter) params.set("collectorId", collectorFilter);
     if (provider) params.set("provider", provider);
     if (receivingNumber) params.set("receivingNumber", receivingNumber);
+    if (q.trim()) params.set("q", q.trim());
     return `${base}/v1/merchant/reports/total-collection?${params}`;
   };
 
   return (
     <Shell>
-      <div className="toolbar" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <h2 style={{ margin: 0 }}>{t(lang, "totalCollectionNav")}</h2>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {me?.role === "merchant" && (
-            <a className="sc-btn" href={exportCsvUrl()} target="_blank" rel="noreferrer">{t(lang, "exportCsvBtn")}</a>
-          )}
-          <button type="button" className="sc-btn" onClick={() => { setShowCoupons(true); api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {}); }}>
-            {t(lang, "couponCodeLabel")}
-          </button>
-        </div>
+      <div className="toolbar" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 8 }}>
+        <h2 style={{ margin: 0 }}>{t(lang, "billingCollectionNav")}</h2>
+        {me?.role === "merchant" && (
+          <a className="sc-btn" href={exportCsvUrl()} target="_blank" rel="noreferrer">⬇ {t(lang, "exportCsvBtn")}</a>
+        )}
+      </div>
+
+      {/* Unified Billing & Collection Sub-Navigation Pills */}
+      <div className="toolbar" style={{ marginBottom: 12, gap: 6, flexWrap: "wrap" }}>
+        <Link className="sc-btn primary" href="/collect/">{t(lang, "totalCollectionNav")}</Link>
+        <Link className="sc-btn" href="/due/">{t(lang, "dueNav")}</Link>
+        <Link className="sc-btn" href="/due/?tab=free">{t(lang, "freeClientsNav")}</Link>
+        <Link className="sc-btn" href="/due/?tab=vip">{t(lang, "vipClientsNav")}</Link>
+        <Link className="sc-btn" href="/due/?tab=advance">{t(lang, "advanceClientsNav")}</Link>
+        <Link className="sc-btn" href="/due/?tab=resellers">{t(lang, "resellerDueNav")}</Link>
+        <Link className="sc-btn" href="/due/?tab=deposits">{t(lang, "employeeDepositsNav")}</Link>
+        <Link className="sc-btn" href="/due/?tab=unmatched">{t(lang, "unmatchedPaymentsNav")}</Link>
+        <Link className="sc-btn" href="/due/?tab=reports">{t(lang, "clientReportFilterTab")}</Link>
+        <button
+          type="button"
+          className={`sc-btn ${showCoupons ? "primary" : ""}`}
+          onClick={() => {
+            setShowCoupons(true);
+            api<{ items: typeof coupons }>("/v1/merchant/billing/coupons").then((r) => setCoupons(r.items)).catch(() => {});
+          }}
+        >
+          {t(lang, "couponMgmtTab")}
+        </button>
+        <Link className="sc-btn" href="/due/?tab=vat">{t(lang, "vatReportTab")}</Link>
+        <Link className="sc-btn" href="/due/?tab=refunds">{t(lang, "refundsTab")}</Link>
+      </div>
+
+      {/* Search bar matching Billing & Collection design */}
+      <div className="toolbar" style={{ marginBottom: 12 }}>
+        <input
+          type="search"
+          placeholder={t(lang, "clientSearchPlaceholder")}
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          style={{ flex: 1, maxWidth: 520, minWidth: 260 }}
+        />
+        {q && (
+          <button type="button" className="sc-btn" onClick={() => setQ("")}>{t(lang, "resetFiltersBtn")}</button>
+        )}
       </div>
 
       {/* Labelled, Non-Clipping Filter Bar Above Summary Cards (2.6) */}
@@ -324,8 +376,12 @@ export default function TotalCollectionPage() {
                       <td>
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                           <ClientStatusDot online={tr.isOnline} lang={lang} />
-                          <span>{tr.clientName}</span>
-                          {tr.isTest && <span className="pill gray">{t(lang, "testBadge")}</span>}
+                          <div>
+                            <div><strong>{tr.clientName}</strong>{tr.isTest && <span className="pill gray" style={{ marginLeft: 6 }}>{t(lang, "testBadge")}</span>}</div>
+                            <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                              {tr.pppoeUsername}{tr.clientCode ? ` · ${tr.clientCode}` : ""}{tr.phone ? ` · ${formatNum(tr.phone, lang)}` : ""}
+                            </div>
+                          </div>
                         </span>
                       </td>
                       <td>{tr.pppoeUsername}</td>
@@ -526,5 +582,13 @@ export default function TotalCollectionPage() {
         </div>
       )}
     </Shell>
+  );
+}
+
+export default function TotalCollectionPage() {
+  return (
+    <Suspense fallback={<div style={{ padding: 24 }}>…</div>}>
+      <TotalCollectionInner />
+    </Suspense>
   );
 }

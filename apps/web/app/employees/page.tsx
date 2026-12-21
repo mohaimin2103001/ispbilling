@@ -28,6 +28,8 @@ interface Emp {
   revokedPermissions: string[];
   effectivePermissions: string[];
   active: boolean;
+  hardLocked?: boolean;
+  lockedUntil?: string | null;
   homeBranchId?: string | null;
   homeBranchName?: string | null;
   managedBranchId?: string | null;
@@ -252,7 +254,7 @@ function Avatar({ name, photoDataUrl }: { name: string; photoDataUrl?: string | 
 const labelText = (lang: Lang, en: string, bn: string) => (lang === "bn" ? bn : en);
 
 export default function EmployeesPage() {
-  const { lang } = useAppShell();
+  const { lang, me } = useAppShell();
   const [tab, setTab] = useState<"employees" | "roles" | "permissions" | "payroll">("employees");
 
   const [emps, setEmps] = useState<Emp[]>([]);
@@ -931,13 +933,30 @@ export default function EmployeesPage() {
                       </td>
                       <td><strong>{formatMoney(u.salaryPaisa, lang)}</strong></td>
                       <td>
-                        <span className={`pill ${u.active ? "green" : "gray"}`}>
-                          {formatStatusLabel(u.active ? "active" : "inactive", lang)}
-                        </span>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          <span className={`pill ${u.active ? "green" : "gray"}`}>
+                            {formatStatusLabel(u.active ? "active" : "inactive", lang)}
+                          </span>
+                          {(u.hardLocked || (u.lockedUntil && new Date(u.lockedUntil).getTime() > Date.now())) && (
+                            <span className="pill red">{t(lang, "loginLockedBadge")}</span>
+                          )}
+                        </div>
                       </td>
                       <td>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           <button type="button" className="sc-btn" onClick={() => openEditEmp(u)}>{t(lang, "editBtn")}</button>
+                          {me?.role === "merchant" && (u.hardLocked || (u.lockedUntil && new Date(u.lockedUntil).getTime() > Date.now())) && (
+                            <button
+                              type="button"
+                              className="sc-btn primary"
+                              onClick={async () => {
+                                await api(`/v1/merchant/employees/${u.id}/unlock-login`, { method: "POST" });
+                                load();
+                              }}
+                            >
+                              {t(lang, "unlockLoginBtn")}
+                            </button>
+                          )}
                           {u.active ? (
                             <button
                               type="button"

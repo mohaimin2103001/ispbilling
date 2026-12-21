@@ -62,18 +62,69 @@ auth.post(
       password_hash: string;
     }[]>`
       SELECT * FROM auth_find_user(${email})`;
+
+    if (u) {
+      const [lock] = await sql<{ failed_login_count: number; locked_until: string | null; hard_locked: boolean }[]>`
+        SELECT * FROM auth_get_lock_state(${u.id})`;
+      if (lock?.hard_locked) {
+        throw new HTTPException(423, {
+          message: "Account locked after repeated failed attempts. Super Admin or Merchant must unlock it.",
+        });
+      }
+      if (lock?.locked_until && new Date(lock.locked_until).getTime() > Date.now()) {
+        const minsLeft = Math.max(1, Math.ceil((new Date(lock.locked_until).getTime() - Date.now()) / 60_000));
+        throw new HTTPException(423, {
+          message: `Too many wrong passwords. Account locked for ${minsLeft} minute(s).`,
+        });
+      }
+    }
+
     const ok = await verifyPassword(password, u?.password_hash ?? DUMMY_HASH);
     // Never log the password; only the outcome and IP.
     await sql`INSERT INTO login_attempts (email, ip, ok) VALUES (${email}, ${ip}::inet, ${Boolean(u) && ok})`;
-    if (!u || !ok) throw new HTTPException(401, { message: "invalid email or password" });
+    if (!u || !ok) {
+      if (u) {
+        const [rec] = await sql<{
+          failed_login_count: number;
+          locked_until: string | null;
+          hard_locked: boolean;
+          soft_locked_now: boolean;
+          hard_locked_now: boolean;
+        }[]>`SELECT * FROM auth_record_login_failure(${u.id})`;
+        if (rec?.hard_locked) {
+          throw new HTTPException(423, {
+            message: "Account permanently locked after repeated wrong passwords. Super Admin or Merchant must unlock it.",
+          });
+        }
+        if (rec?.soft_locked_now) {
+          throw new HTTPException(423, {
+            message: "Too many wrong passwords. Locked for 15 minutes and Super Admin notified.",
+          });
+        }
+      }
+      throw new HTTPException(401, { message: "invalid email or password" });
+    }
+
+    await sql`SELECT auth_reset_login_failures(${u.id})`;
+
+    const deviceKey = (c.req.header("x-device-id")?.trim() || `${ip}|${ua.slice(0, 120)}`);
+    if (u.role === "merchant") {
+      const [lim] = await sql<{ allowed: boolean; active_devices: number }[]>`
+        SELECT * FROM auth_check_merchant_device_limit(${u.id}, ${deviceKey}, 5)`;
+      if (lim && !lim.allowed) {
+        throw new HTTPException(409, {
+          message: `Maximum 5 active devices allowed on Merchant account (${lim.active_devices}/5 active). Sign out another session first.`,
+        });
+      }
+    }
 
     // Point 28: Password-only login (no 2FA prompt gate)
     const { token, hash } = newSessionToken();
     const ttlDays = rememberMe || rememberDevice ? REMEMBER_SESSION_DAYS : SESSION_DAYS;
     const expires = new Date(Date.now() + ttlDays * 86_400_000);
     await tenantTx(sql, { tenantId: u.tenant_id, userId: u.id }, (tx) =>
-      tx`INSERT INTO sessions (tenant_id, user_id, token_hash, expires_at, ip_address, user_agent)
-         VALUES (${u.tenant_id}, ${u.id}, ${hash}, ${expires}, ${ip}, ${ua.slice(0, 120)})`);
+      tx`INSERT INTO sessions (tenant_id, user_id, token_hash, expires_at, ip_address, user_agent, device_key)
+         VALUES (${u.tenant_id}, ${u.id}, ${hash}, ${expires}, ${ip}, ${ua.slice(0, 120)}, ${deviceKey})`);
 
     setCookie(c, SESSION_COOKIE, token, {
       httpOnly: true,
@@ -262,5 +313,30 @@ auth.get("/login-history", requireAuth, async (c) => {
     ? await sql<{ id: number; ip: string; ok: boolean; at: string }[]>`
         SELECT id, ip, ok, at FROM auth_login_history(${usr.email})`
     : [];
+  return c.json({ items });
+});
+
+auth.post(
+  "/super/unlock-login",
+  zValidator("json", z.object({ userId: z.string().uuid() })),
+  async (c) => {
+    const adminKey = process.env.SUPER_ADMIN_KEY || "dev-super-admin-key";
+    if (c.req.header("x-super-admin-key") !== adminKey) {
+      throw new HTTPException(403, { message: "Super Admin authorization required" });
+    }
+    const { userId } = c.req.valid("json");
+    await c.get("deps").sql`SELECT auth_unlock_user(${userId})`;
+    return c.json({ ok: true });
+  },
+);
+
+auth.get("/super/notifications", async (c) => {
+  const adminKey = process.env.SUPER_ADMIN_KEY || "dev-super-admin-key";
+  if (c.req.header("x-super-admin-key") !== adminKey) {
+    throw new HTTPException(403, { message: "Super Admin authorization required" });
+  }
+  const items = await c.get("deps").sql`
+    SELECT id, tenant_id AS "tenantId", user_id AS "userId", kind, message, read_at AS "readAt", created_at AS "createdAt"
+    FROM super_admin_notifications ORDER BY created_at DESC LIMIT 50`;
   return c.json({ items });
 });

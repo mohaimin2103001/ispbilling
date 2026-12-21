@@ -37,13 +37,29 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown;
   const headers = new Headers(init.headers);
   if (init.json !== undefined) headers.set("content-type", "application/json");
   if (init.idempotencyKey) headers.set("idempotency-key", init.idempotencyKey);
-  const res = await fetch(`${BASE}${path}`, {
-    ...init,
-    cache: "no-store",
-    headers,
-    credentials: "include",
-    body: init.json !== undefined ? JSON.stringify(init.json) : init.body,
-  });
+  const res = await (async () => {
+    const method = (init.method ?? "GET").toUpperCase();
+    const opts: RequestInit = {
+      ...init,
+      cache: "no-store",
+      headers,
+      credentials: "include",
+      body: init.json !== undefined ? JSON.stringify(init.json) : init.body,
+    };
+    try {
+      return await fetch(`${BASE}${path}`, opts);
+    } catch (err) {
+      if (method === "GET") {
+        await new Promise((r) => setTimeout(r, 300));
+        try {
+          return await fetch(`${BASE}${path}`, opts);
+        } catch {
+          throw new ApiError(0, "Network connection to API interrupted — please check server and retry.");
+        }
+      }
+      throw new ApiError(0, err instanceof Error && err.message !== "Failed to fetch" ? err.message : "Network connection to API interrupted.");
+    }
+  })();
   if (!res.ok) {
     const problem = (await res.json().catch(() => null)) as ProblemPayload | null;
     throw new ApiError(res.status, extractApiError(problem, res.statusText));

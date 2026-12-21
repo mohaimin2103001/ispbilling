@@ -41,7 +41,7 @@ export function createApp(deps: Deps) {
     cors({
       origin: (origin) => (isAllowedWebOrigin(origin, deps.webOrigin) ? origin : null),
       credentials: true,
-      allowHeaders: ["content-type", "authorization", "idempotency-key"],
+      allowHeaders: ["content-type", "authorization", "idempotency-key", "x-device-id", "x-super-admin-key"],
     }),
   );
   app.use("*", async (c, next) => {
