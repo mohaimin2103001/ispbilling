@@ -65,10 +65,13 @@ resellers.get("/eligible-packages", requirePermission("resellers.view"), async (
   const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const routers = await tx`SELECT id, name, host FROM routers ORDER BY name`;
     const packages = await tx`
-      SELECT id, name, price_paisa AS "pricePaisa", NULL::uuid AS "routerId", display_speed_mbps AS "displaySpeedMbps"
-      FROM packages
-      WHERE active = true
-      ORDER BY name`;
+      SELECT p.id, p.name, p.price_paisa AS "pricePaisa",
+             (SELECT rp.router_id FROM router_ppp_profiles rp WHERE rp.package_id = p.id LIMIT 1) AS "routerId",
+             COALESCE((SELECT array_agg(DISTINCT rp.router_id::text) FROM router_ppp_profiles rp WHERE rp.package_id = p.id), '{}'::text[]) AS "routerIds",
+             p.display_speed_mbps AS "displaySpeedMbps"
+      FROM packages p
+      WHERE p.active = true
+      ORDER BY p.name`;
     const olts = await tx`SELECT id, name, brand AS vendor, host FROM olts ORDER BY name`;
     return {
       routers,

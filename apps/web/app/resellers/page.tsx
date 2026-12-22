@@ -55,7 +55,7 @@ export default function ResellersPage() {
   const [items, setItems] = useState<ResellerItem[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [routers, setRouters] = useState<{ id: string; name: string }[]>([]);
-  const [packages, setPackages] = useState<{ id: string; name: string; pricePaisa: number; routerId?: string | null }[]>([]);
+  const [packages, setPackages] = useState<{ id: string; name: string; pricePaisa: number; routerId?: string | null; routerIds?: string[] }[]>([]);
   const [olts, setOlts] = useState<{ id: string; name: string }[]>([]);
 
   // Create / Edit Reseller Modal
@@ -215,9 +215,11 @@ export default function ResellersPage() {
         await api(`/v1/merchant/resellers/${editingId}`, { method: "PATCH", json: payload });
         setMsg(`${name}: ${t(lang, "updatedMsg")} ✓`);
       } else {
+        const parentRow = parentId ? items.find((x) => x.id === parentId) : null;
+        const childRole = !parentId ? "reseller" : parentRow?.role === "sub_reseller" ? "retailer" : "sub_reseller";
         await api("/v1/merchant/resellers", {
           method: "POST",
-          json: { ...payload, email, password, role: parentId ? "sub_reseller" : "reseller", parentUserId: parentId },
+          json: { ...payload, email, password, role: childRole, parentUserId: parentId },
         });
         setMsg(`${name}: ${t(lang, "createdMsg")} ✓`);
       }
@@ -233,23 +235,32 @@ export default function ResellersPage() {
   for (const r of items) {
     if (r.parentUserId) subMap.set(r.parentUserId, [...(subMap.get(r.parentUserId) ?? []), r]);
   }
+  const pkgMatchesRouter = (p: { routerId?: string | null; routerIds?: string[] }, rId: string) =>
+    p.routerIds && p.routerIds.length > 0 ? p.routerIds.includes(rId) : p.routerId === rId;
   const filteredRouterPackages = allowedRouterId
-    ? packages.filter((p) => !p.routerId || p.routerId === allowedRouterId)
+    ? packages.filter((p) => pkgMatchesRouter(p, allowedRouterId))
     : packages;
 
   const toggleArr = (arr: string[], id: string, setFn: (v: string[]) => void) => {
     setFn(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
   };
 
-  const renderRow = (r: ResellerItem, isSub = false) => {
+  const renderRow = (r: ResellerItem, depth = 0) => {
     const subs = subMap.get(r.id) ?? [];
     const isExp = expanded.has(r.id);
     const docsCount = [r.docNid, r.docTradeLicense, r.docPhoto].filter(Boolean).length;
+    const indentPx = depth * 24;
+    const roleLabel =
+      r.role === "retailer"
+        ? (lang === "bn" ? "রিটেইলার" : "Retailer")
+        : r.role === "sub_reseller"
+          ? t(lang, "subResellerBadge")
+          : t(lang, "resellerBadge");
     return (
-      <tr key={r.id} style={isSub ? { background: "var(--surface2)" } : undefined}>
-        <td>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, paddingLeft: isSub ? 22 : 0 }}>
-            {!isSub && subs.length > 0 && (
+      <tr key={r.id} style={depth === 1 ? { background: "var(--surface2)" } : depth >= 2 ? { background: "var(--bg)" } : undefined}>
+        <td style={depth > 0 ? { borderLeft: `3px solid ${depth === 1 ? "#2563eb" : "#7c3aed"}` } : undefined}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, paddingLeft: indentPx }}>
+            {subs.length > 0 && (
               <button
                 type="button"
                 className="sc-btn"
@@ -263,11 +274,11 @@ export default function ResellersPage() {
                 {isExp ? "▾" : "▸"} {formatNum(subs.length, lang)}
               </button>
             )}
-            <strong>{isSub ? `↳ ${r.name}` : r.name}</strong>
+            <strong>{depth > 0 ? `↳ ${r.name}` : r.name}</strong>
           </div>
-          <div style={{ fontSize: 11.5, color: "var(--muted)", paddingLeft: isSub ? 22 : 0 }}>{r.email}</div>
+          <div style={{ fontSize: 11.5, color: "var(--muted)", paddingLeft: indentPx }}>{r.email}</div>
         </td>
-        <td><span className="pill gray">{r.role === "sub_reseller" ? t(lang, "subResellerBadge") : t(lang, "resellerBadge")}</span></td>
+        <td><span className="pill gray">{roleLabel}</span></td>
         <td>{formatNum(r.clientCount, lang)}</td>
         <td>
           <span className={`pill ${docsCount === 3 ? "green" : "amber"}`}>{formatNum(docsCount, lang)}/{formatNum(3, lang)}</span>
@@ -394,8 +405,10 @@ export default function ResellersPage() {
                 >
                   TG
                 </button>
-                {!isSub && (
-                  <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); openCreate(r.id); }}>{t(lang, "subPrefixBtn")}</button>
+                {(r.role === "reseller" || r.role === "sub_reseller") && (
+                  <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); openCreate(r.id); }}>
+                    {r.role === "sub_reseller" ? (lang === "bn" ? "+ রিটেইলার" : "+ Retailer") : t(lang, "subPrefixBtn")}
+                  </button>
                 )}
                 <button
                   type="button"
@@ -447,13 +460,17 @@ export default function ResellersPage() {
             </tr>
           </thead>
           <tbody>
-            {directResellers.map((r) => {
-              const subs = subMap.get(r.id) ?? [];
-              return [
-                renderRow(r, false),
-                ...(expanded.has(r.id) ? subs.map((s) => renderRow(s, true)) : []),
-              ];
-            })}
+            {(() => {
+              const renderTree = (r: ResellerItem, depth = 0): ReturnType<typeof renderRow>[] => {
+                const subs = subMap.get(r.id) ?? [];
+                const rows: ReturnType<typeof renderRow>[] = [renderRow(r, depth)];
+                if (expanded.has(r.id)) {
+                  for (const s of subs) rows.push(...renderTree(s, depth + 1));
+                }
+                return rows;
+              };
+              return directResellers.flatMap((r) => renderTree(r, 0));
+            })()}
             {directResellers.length === 0 && <tr><td colSpan={9} style={{ color: "var(--muted)" }}>{t(lang, "noResellersYet")}</td></tr>}
           </tbody>
         </table>
@@ -622,14 +639,27 @@ export default function ResellersPage() {
                 ) : (
                   <div style={{ marginTop: 10 }}>
                     <label>{t(lang, "step1SelectRouterLabel")}
-                      <select value={allowedRouterId} onChange={(e) => setAllowedRouterId(e.target.value)}>
+                      <select
+                        value={allowedRouterId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setAllowedRouterId(nextId);
+                          if (nextId) {
+                            setAllowedPackageIds((prev) => prev.filter((pid) => packages.some((pk) => pk.id === pid && pkgMatchesRouter(pk, nextId))));
+                          }
+                        }}
+                      >
                         <option value="">{t(lang, "allMerchantRoutersOpt")}</option>
                         {routers.map((rt) => <option key={rt.id} value={rt.id}>{rt.name}</option>)}
                       </select>
                     </label>
                     <div style={{ fontSize: 12.5, fontWeight: 700, marginTop: 8 }}>{t(lang, "step2PackagePermitLabel")}</div>
                     <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
-                      {filteredRouterPackages.map((pk) => (
+                      {filteredRouterPackages.length === 0 ? (
+                        <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                          {lang === "bn" ? "এই MikroTik-এ কোনো প্যাকেজ নেই" : "No packages found for this MikroTik"}
+                        </span>
+                      ) : filteredRouterPackages.map((pk) => (
                         <label key={pk.id} style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5 }}>
                           <input type="checkbox" style={{ width: 15, minHeight: 15 }} checked={allowedPackageIds.includes(pk.id)} onChange={() => toggleArr(allowedPackageIds, pk.id, setAllowedPackageIds)} />
                           {pk.name} ({formatMoney(pk.pricePaisa, lang)})
