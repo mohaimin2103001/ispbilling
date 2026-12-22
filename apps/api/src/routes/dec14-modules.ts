@@ -527,11 +527,14 @@ dec14Modules.get("/schedules", requirePermission("schedule.view"), async (c) => 
            fs.arrived_at AS "arrivedAt",
            fs.worker_finished_at AS "workerFinishedAt",
            fs.completed_at AS "completedAt",
+           fs.created_at AS "createdAt",
+           COALESCE(uc.name, '—') AS "openedByName",
            fs.reschedule_reason AS "rescheduleReason",
            (fs.scheduled_date < (now() AT TIME ZONE 'Asia/Dhaka')::date AND fs.status NOT IN ('worker_finished', 'completed', 'cancelled')) AS "isOverdue",
            fs.title, fs.notes, fs.status
     FROM field_schedules fs
     JOIN users u ON u.id = fs.technician_id
+    LEFT JOIN users uc ON uc.id = fs.created_by
     LEFT JOIN clients cl ON cl.id = fs.client_id
     LEFT JOIN areas a ON a.id = fs.area_id
     WHERE fs.scheduled_date BETWEEN ${fromDate}::date AND ${toDate}::date
@@ -549,7 +552,7 @@ dec14Modules.post(
     ticketId: z.string().uuid().nullable().optional(),
     jobKind: z.enum(["new_connection", "fiber_maintenance", "fiber_cut", "shifting", "other"]).default("fiber_maintenance"),
     scheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-    slotStart: z.string().regex(/^\d{2}:\d{2}$/),
+    slotStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     slotEnd: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     estDurationMin: z.number().int().min(15).max(720).default(60),
     title: z.string().trim().min(1).max(160),
@@ -563,14 +566,15 @@ dec14Modules.post(
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
-    const effectiveEnd = b.slotEnd ?? computeSlotEndFromDuration(b.slotStart, b.estDurationMin);
+    const effectiveStart = b.slotStart ?? new Date(Date.now() + 6 * 3600_000).toISOString().slice(11, 16);
+    const effectiveEnd = b.slotEnd ?? computeSlotEndFromDuration(effectiveStart, b.estDurationMin);
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const overlaps = await tx<{ id: string }[]>`
         SELECT id FROM field_schedules
         WHERE technician_id = ${b.technicianId}
           AND scheduled_date = ${b.scheduledDate}::date
           AND status IN ('scheduled', 'on_the_way', 'arrived', 'in_progress', 'rescheduled')
-          AND slot_start < ${effectiveEnd}::time AND slot_end > ${b.slotStart}::time`;
+          AND slot_start < ${effectiveEnd}::time AND slot_end > ${effectiveStart}::time`;
       const [ins] = await tx<{ id: string }[]>`
         INSERT INTO field_schedules (
           tenant_id, technician_id, client_id, area_id, ticket_id, job_kind,
@@ -579,7 +583,7 @@ dec14Modules.post(
         )
         VALUES (
           ${user.tenantId}, ${b.technicianId}, ${b.clientId ?? null}, ${b.areaId ?? null}, ${b.ticketId ?? null}, ${b.jobKind},
-          ${b.scheduledDate}::date, ${b.slotStart}::time, ${effectiveEnd}::time, ${b.estDurationMin}, ${b.title},
+          ${b.scheduledDate}::date, ${effectiveStart}::time, ${effectiveEnd}::time, ${b.estDurationMin}, ${b.title},
           ${b.address ?? null}, ${b.phone ?? null}, ${b.mapLink ?? null},
           ${b.fiberMetersTaken}, ${b.fiberMetersReturned}, ${b.notes ?? null}, ${user.userId}
         )
@@ -675,6 +679,7 @@ dec14Modules.patch(
   requirePermission("schedule.view"),
   zValidator("json", z.object({
     status: z.enum(["scheduled", "on_the_way", "arrived", "in_progress", "worker_finished", "completed", "rescheduled", "cancelled"]),
+    fiberMetersTaken: z.number().nonnegative().optional(),
     fiberMetersReturned: z.number().nonnegative().optional(),
     photoName: z.string().max(120).optional(),
     photoDataUrl: z.string().max(1_500_000).optional(),
@@ -709,6 +714,21 @@ dec14Modules.patch(
         FROM field_schedules WHERE id = ${id} FOR UPDATE`;
       if (!cur) throw new HTTPException(404, { message: "Field job not found" });
 
+      const prevTaken = Number(cur.fiber_meters_taken || 0);
+      const nextTaken = b.fiberMetersTaken !== undefined ? Math.max(0, b.fiberMetersTaken) : prevTaken;
+      const takenDelta = Number((nextTaken - prevTaken).toFixed(2));
+      if (takenDelta !== 0) {
+        await applyFieldJobFiberStock(tx, user.tenantId, user.userId, {
+          technicianId: cur.technician_id,
+          clientId: cur.client_id,
+          ticketId: cur.ticket_id,
+          address: cur.address,
+          title: cur.title,
+          takenMeters: takenDelta > 0 ? takenDelta : 0,
+          returnedMeters: takenDelta < 0 ? Math.abs(takenDelta) : 0,
+        });
+      }
+
       const prevRet = Number(cur.fiber_meters_returned || 0);
       const nextRet = b.fiberMetersReturned !== undefined ? Math.max(0, b.fiberMetersReturned) : prevRet;
       const retDelta = Number((nextRet - prevRet).toFixed(2));
@@ -733,13 +753,14 @@ dec14Modules.patch(
       await tx`
         UPDATE field_schedules
         SET status = ${b.status},
+            fiber_meters_taken = ${nextTaken},
             fiber_meters_returned = ${nextRet},
             photo_name = COALESCE(${b.photoName ?? null}, photo_name),
             photo_data_url = COALESCE(${b.photoDataUrl ?? null}, photo_data_url),
             reschedule_reason = COALESCE(${b.rescheduleReason ?? null}, reschedule_reason),
             scheduled_date = COALESCE(${b.scheduledDate ?? null}::date, scheduled_date),
             slot_start = COALESCE(${b.slotStart ?? null}::time, slot_start),
-            slot_end = COALESCE(${effectiveEnd}::time, slot_end),
+            slot_end = CASE WHEN ${b.status === "worker_finished"} THEN (now() AT TIME ZONE 'Asia/Dhaka')::time ELSE COALESCE(${effectiveEnd}::time, slot_end) END,
             est_duration_min = COALESCE(${b.estDurationMin ?? null}, est_duration_min),
             on_the_way_at = CASE WHEN ${b.status === "on_the_way"} THEN now() ELSE on_the_way_at END,
             arrived_at = CASE WHEN ${b.status === "arrived" || b.status === "in_progress"} THEN COALESCE(arrived_at, now()) ELSE arrived_at END,

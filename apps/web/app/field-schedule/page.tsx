@@ -32,6 +32,8 @@ interface ScheduleRow {
   arrivedAt?: string | null;
   workerFinishedAt: string | null;
   completedAt: string | null;
+  createdAt?: string | null;
+  openedByName?: string | null;
   rescheduleReason: string | null;
   isOverdue?: boolean;
   title: string;
@@ -96,8 +98,9 @@ export default function FieldSchedulePage() {
   const [editMapLink, setEditMapLink] = useState("");
   const [editNotes, setEditNotes] = useState("");
 
-  // Worker Finish modal (fiberMetersReturned + optional photo)
+  // Worker Finish modal (fiberMetersTaken + fiberMetersReturned + optional photo)
   const [finishTarget, setFinishTarget] = useState<ScheduleRow | null>(null);
+  const [finishFiberTaken, setFinishFiberTaken] = useState("0");
   const [fiberReturned, setFiberReturned] = useState("0");
   const [photoName, setPhotoName] = useState<string | null>(null);
   const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
@@ -175,13 +178,10 @@ export default function FieldSchedulePage() {
           technicianId: effectiveTechId,
           jobKind,
           scheduledDate: schedDate,
-          slotStart,
-          estDurationMin: Number(estDurationMin) || 60,
           title: title.trim(),
           address: address.trim() || undefined,
           phone: phone.trim() || undefined,
           mapLink: mapLink.trim() || undefined,
-          fiberMetersTaken: Math.max(0, Number(fiberTaken) || 0),
           notes: notes.trim() || undefined,
         },
       });
@@ -208,12 +208,14 @@ export default function FieldSchedulePage() {
         method: "PATCH",
         json: {
           status: "worker_finished",
+          fiberMetersTaken: Math.max(0, Number(finishFiberTaken) || 0),
           fiberMetersReturned: Math.max(0, Number(fiberReturned) || 0),
           ...(photoName ? { photoName, photoDataUrl } : {}),
         },
       });
       setNotice(t(lang, "savedMsg"));
       setFinishTarget(null);
+      setFinishFiberTaken("0");
       setFiberReturned("0");
       setPhotoName(null);
       setPhotoDataUrl(null);
@@ -363,7 +365,13 @@ export default function FieldSchedulePage() {
                 <td>
                   <div>{formatDisplayDate(s.scheduledDate, lang)}</div>
                   <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                    {t(lang, "goingTimeLabel")}: {formatNum(s.slotStart, lang)} (~{formatNum(s.estDurationMin ?? 60, lang)}m)
+                    {lang === "bn" ? "শুরু" : "Start"}: {s.createdAt ? formatTime(s.createdAt, lang) : formatNum(s.slotStart, lang)}
+                    {(s.workerFinishedAt || s.completedAt) && (
+                      <> · {lang === "bn" ? "শেষ" : "End"}: {formatTime(s.workerFinishedAt || s.completedAt!, lang)}</>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                    {lang === "bn" ? "ওপেন করেছেন" : "Open By"}: <strong>{s.openedByName || "—"}</strong>
                   </div>
                   {s.isOverdue && (
                     <span className="pill red" style={{ marginTop: 4 }}>{t(lang, "overdueBadge")}</span>
@@ -434,7 +442,7 @@ export default function FieldSchedulePage() {
                         )}
                         {(s.status === "scheduled" || s.status === "on_the_way" || s.status === "arrived" || s.status === "in_progress" || s.status === "rescheduled") && (
                           <>
-                            <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setFinishTarget(s); setFiberReturned("0"); }}>
+                            <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setFinishTarget(s); setFinishFiberTaken(String(s.fiberMetersTaken ?? 0)); setFiberReturned("0"); }}>
                               {t(lang, "markWorkerFinishedBtn")}
                             </button>
                             <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setReschedTarget(s); setReschedReason(""); setReschedDate(s.scheduledDate); setReschedStart(s.slotStart); setReschedDur(String(s.estDurationMin ?? 60)); }}>
@@ -497,19 +505,12 @@ export default function FieldSchedulePage() {
               </div>
               <div className="wiz-grid">
                 <label>{t(lang, "dateLabel")}<DateInput required value={schedDate} onChange={setSchedDate} /></label>
-                <label>{t(lang, "fiberTakenLabel")}<input type="number" min={0} value={fiberTaken} onChange={(e) => setFiberTaken(e.target.value)} /></label>
-              </div>
-              <div className="wiz-grid">
-                <label>{t(lang, "goingTimeLabel")}<input type="time" required value={slotStart} onChange={(e) => setSlotStart(e.target.value)} /></label>
-                <label>{t(lang, "estDurationLabel")}
-                  <select value={estDurationMin} onChange={(e) => setEstDurationMin(e.target.value)}>
-                    <option value="30">{formatNum(30, lang)}m</option>
-                    <option value="60">{formatNum(60, lang)}m</option>
-                    <option value="90">{formatNum(90, lang)}m</option>
-                    <option value="120">{formatNum(120, lang)}m</option>
-                    <option value="180">{formatNum(180, lang)}m</option>
-                  </select>
+                <label>{lang === "bn" ? "ওপেন করেছেন (অটো)" : "Open By (Auto)"}
+                  <input type="text" readOnly disabled value={me?.name ?? "—"} />
                 </label>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                {lang === "bn" ? "শুরুর সময় অটো সেভ হবে; টেকনিশিয়ান কাজ শেষ করলে শেষের সময় ও ফাইবার মিটার অটো যুক্ত হবে।" : "Start time is recorded automatically; End time and Fiber meters are recorded when the worker marks Finished."}
               </div>
               <label>{t(lang, "taskCol")} *<input required value={title} onChange={(e) => setTitle(e.target.value)} /></label>
               <div className="wiz-grid">
@@ -536,9 +537,15 @@ export default function FieldSchedulePage() {
               <button type="button" className="sc-btn" onClick={() => setFinishTarget(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
             <form className="form" onSubmit={submitWorkerFinish}>
+              <label>{lang === "bn" ? "ব্যবহৃত ফাইবার (মিটার)" : "Fiber Meters Used (m)"}
+                <input type="number" min={0} value={finishFiberTaken} onChange={(e) => setFinishFiberTaken(e.target.value)} />
+              </label>
               <label>{t(lang, "fiberReturnedLabel")}
                 <input type="number" min={0} value={fiberReturned} onChange={(e) => setFiberReturned(e.target.value)} />
               </label>
+              <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                {lang === "bn" ? "সাবমিট করলে শেষের সময় অটো সেভ হবে।" : "End time is recorded automatically on submit."}
+              </div>
               <label>{t(lang, "fiberPhotoLabel")}
                 <input type="file" accept="image/*" onChange={handlePhotoUpload} />
               </label>
