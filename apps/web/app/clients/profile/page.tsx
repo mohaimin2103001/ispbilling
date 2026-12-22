@@ -131,6 +131,17 @@ function fmtLogoutReason(key: string | null | undefined, lang: Lang): string {
   return out === k ? t(lang, "logout_unknown") : out;
 }
 
+function parseLatLngPair(raw: string): { lat: string; lng: string } | null {
+  const m = raw.match(/(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/);
+  if (!m) return null;
+  const lat = Number(m[1]);
+  const lng = Number(m[2]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return null;
+  }
+  return { lat: m[1]!, lng: m[2]! };
+}
+
 export default function ClientProfilePage() {
   const router = useRouter();
   const { lang, me } = useAppShell();
@@ -143,7 +154,7 @@ export default function ClientProfilePage() {
   // Modals / Forms
   const [activeModal, setActiveModal] = useState<
     null | "recharge" | "due" | "advance" | "discount" | "transfer" | "replace" | "receipt"
-    | "refund" | "extend" | "package" | "password" | "cycle" | "location" | "sms" | "hardware"
+    | "refund" | "extend" | "package" | "password" | "cycle" | "location" | "sms" | "hardware" | "edit"
   >(null);
   const [receiptPay, setReceiptPay] = useState<PaymentItem | null>(null);
   const [replacePay, setReplacePay] = useState<PaymentItem | null>(null);
@@ -185,6 +196,13 @@ export default function ClientProfilePage() {
   const [editAddr, setEditAddr] = useState("");
   const [editLat, setEditLat] = useState("");
   const [editLng, setEditLng] = useState("");
+  const [editMapsLink, setEditMapsLink] = useState("");
+  const [editFullName, setEditFullName] = useState("");
+  const [editPhone, setEditPhone] = useState("");
+  const [editAltPhone, setEditAltPhone] = useState("");
+  const [editEmail, setEditEmail] = useState("");
+  const [editPppoeOrMac, setEditPppoeOrMac] = useState("");
+  const [editNotes, setEditNotes] = useState("");
   const [smsBody, setSmsBody] = useState("");
 
   // Recharge / Due / Advance / Discount states
@@ -421,7 +439,11 @@ export default function ClientProfilePage() {
                 <span className="pill blue">{t(lang, "ownerLabel")}: {data.client.ownerName ?? "Merchant"}</span>
               </div>
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginTop: 6, fontSize: 13 }}>
-                <span>PPPoE: <code>{data.client.pppoeUsername}</code></span>
+                <span>
+                  {data.client.isMacUser
+                    ? <>MAC: <code>{data.client.macAddress || "—"}</code></>
+                    : <>PPPoE: <code>{data.client.pppoeUsername}</code></>}
+                </span>
                 <span>· {t(lang, "phone")}: <strong>{data.client.phone}</strong></span>
                 {(() => {
                   const lo = formatLastOnline(
@@ -449,6 +471,35 @@ export default function ClientProfilePage() {
               </div>
             </div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+              {canPerm("clients.edit") && (
+                <button
+                  type="button"
+                  className="sc-btn primary"
+                  onClick={() => {
+                    setEditFullName(String(data.client.name ?? ""));
+                    setEditPhone(String(data.client.phone ?? ""));
+                    setEditAltPhone(String(data.client.altPhone ?? ""));
+                    setEditEmail(String(data.client.email ?? ""));
+                    setEditPppoeOrMac(
+                      data.client.isMacUser
+                        ? String(data.client.macAddress ?? "")
+                        : String(data.client.pppoeUsername ?? ""),
+                    );
+                    setEditAddr(String(data.client.address ?? ""));
+                    setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
+                    setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
+                    setEditMapsLink(String(data.client.googleMapsLink ?? ""));
+                    setLocPopId(String(data.client.popId ?? ""));
+                    setLocZoneId(String(data.client.zoneId ?? ""));
+                    setLocAreaId(String(data.client.areaId ?? ""));
+                    setEditNotes(String(data.client.notes ?? ""));
+                    setErr(null);
+                    setActiveModal("edit");
+                  }}
+                >
+                  ✎ {t(lang, "editBtn")}
+                </button>
+              )}
               <button
                 type="button"
                 className="sc-btn"
@@ -580,6 +631,7 @@ export default function ClientProfilePage() {
                       setEditAddr(String(data.client.address ?? ""));
                       setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
                       setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
+                      setEditMapsLink(String(data.client.googleMapsLink ?? ""));
                       setLocPopId(String(data.client.popId ?? ""));
                       setLocZoneId(String(data.client.zoneId ?? ""));
                       setLocAreaId(String(data.client.areaId ?? ""));
@@ -642,24 +694,30 @@ export default function ClientProfilePage() {
                 <strong>{data.connectionPath.ponPort ?? "—"}</strong> → <strong>{data.connectionPath.onuSerial ?? "—"}</strong>
               </p>
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 13, marginBottom: 6 }}>
-                <span>PPPoE: <code>{data.client.pppoeUsername}</code></span>
-                <span>
-                  Pass: <code>{revealedPass ?? "••••••"}</code>{" "}
-                  <button
-                    type="button"
-                    style={{ background: "none", border: 0, cursor: "pointer", padding: 0 }}
-                    title={t(lang, "revealPassBtn")}
-                    onClick={async () => {
-                      if (revealedPass) { setRevealedPass(null); return; }
-                      try {
-                        const res = await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" });
-                        setRevealedPass(res.password);
-                      } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-                    }}
-                  >
-                    👁
-                  </button>
-                </span>
+                {data.client.isMacUser ? (
+                  <span>MAC: <code>{data.client.macAddress || "—"}</code></span>
+                ) : (
+                  <>
+                    <span>PPPoE: <code>{data.client.pppoeUsername}</code></span>
+                    <span>
+                      Pass: <code>{revealedPass ?? "••••••"}</code>{" "}
+                      <button
+                        type="button"
+                        style={{ background: "none", border: 0, cursor: "pointer", padding: 0 }}
+                        title={t(lang, "revealPassBtn")}
+                        onClick={async () => {
+                          if (revealedPass) { setRevealedPass(null); return; }
+                          try {
+                            const res = await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" });
+                            setRevealedPass(res.password);
+                          } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                        }}
+                      >
+                        👁
+                      </button>
+                    </span>
+                  </>
+                )}
                 <span>{t(lang, "billDayLabel")}: <strong>{formatNum(Number(data.client.billDay ?? 1), lang)}</strong></span>
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 6, fontSize: 13, marginBottom: 8 }}>
@@ -824,7 +882,29 @@ export default function ClientProfilePage() {
 
             {/* Location (Hierarchy + Splitter Box + Division/District/Thana + Maps) */}
             <div className="card">
-              <h3>{t(lang, "locationTitle")}</h3>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <h3 style={{ margin: 0 }}>{t(lang, "locationTitle")}</h3>
+                {canPerm("clients.edit") && (
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    style={{ fontSize: 12 }}
+                    onClick={() => {
+                      setEditAddr(String(data.client.address ?? ""));
+                      setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
+                      setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
+                      setEditMapsLink(String(data.client.googleMapsLink ?? ""));
+                      setLocPopId(String(data.client.popId ?? ""));
+                      setLocZoneId(String(data.client.zoneId ?? ""));
+                      setLocAreaId(String(data.client.areaId ?? ""));
+                      setErr(null);
+                      setActiveModal("location");
+                    }}
+                  >
+                    ✎ {t(lang, "editLocationBtn")}
+                  </button>
+                )}
+              </div>
               <p style={{ marginTop: 8 }}>
                 {t(lang, "hierPathLabel")}:{" "}
                 <strong>
@@ -1553,6 +1633,159 @@ export default function ClientProfilePage() {
         </div>
       )}
 
+      {/* Full Edit Client Profile Modal */}
+      {activeModal === "edit" && data && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(680px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>✎ {t(lang, "editBtn")} — {data.client.code} · {data.client.name}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <form className="wiz-grid" onSubmit={async (e) => {
+              e.preventDefault();
+              setErr(null);
+              try {
+                const parsedFromLink = parseLatLngPair(editMapsLink);
+                const finalLat = editLat.trim() ? Number(editLat.trim()) : parsedFromLink ? Number(parsedFromLink.lat) : null;
+                const finalLng = editLng.trim() ? Number(editLng.trim()) : parsedFromLink ? Number(parsedFromLink.lng) : null;
+                const autoMapLink =
+                  editMapsLink.trim() && !parseLatLngPair(editMapsLink) && editMapsLink.trim().startsWith("http")
+                    ? editMapsLink.trim()
+                    : finalLat != null && finalLng != null
+                      ? `https://www.google.com/maps?q=${finalLat},${finalLng}`
+                      : editMapsLink.trim() || null;
+
+                await api(`/v1/merchant/clients/${clientId}`, {
+                  method: "PATCH",
+                  json: {
+                    name: editFullName.trim(),
+                    phone: editPhone.trim(),
+                    altPhone: editAltPhone.trim() || null,
+                    email: editEmail.trim() || null,
+                    ...(data.client.isMacUser
+                      ? { macAddress: editPppoeOrMac.trim() || null }
+                      : { pppoeUsername: editPppoeOrMac.trim() }),
+                    ...(canPerm("clients.edit.zone") ? {
+                      popId: locPopId || null,
+                      zoneId: locZoneId || null,
+                      areaId: locAreaId || null,
+                    } : {}),
+                    address: editAddr.trim() || null,
+                    latitude: Number.isFinite(finalLat) ? finalLat : null,
+                    longitude: Number.isFinite(finalLng) ? finalLng : null,
+                    googleMapsLink: autoMapLink,
+                    notes: editNotes.trim() || null,
+                  },
+                });
+                setActiveModal(null);
+                setNotice(`${t(lang, "editBtn")} ✓`);
+                load(clientId!);
+              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+            }}>
+              <label className="wiz-field">
+                <span>{t(lang, "fullName")} *</span>
+                <input required value={editFullName} onChange={(e) => setEditFullName(e.target.value)} />
+              </label>
+              <label className="wiz-field">
+                <span>{t(lang, "phone")} *</span>
+                <input required value={editPhone} onChange={(e) => setEditPhone(e.target.value)} />
+              </label>
+              <label className="wiz-field">
+                <span>{data.client.isMacUser ? t(lang, "macAddress") : t(lang, "pppoeUsername")} *</span>
+                <input required value={editPppoeOrMac} onChange={(e) => setEditPppoeOrMac(e.target.value)} />
+              </label>
+              <label className="wiz-field">
+                <span>{t(lang, "altPhoneLabel")}</span>
+                <input value={editAltPhone} onChange={(e) => setEditAltPhone(e.target.value)} />
+              </label>
+              <label className="wiz-field">
+                <span>{t(lang, "emailLabel")}</span>
+                <input type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} />
+              </label>
+              <label className="wiz-field">
+                <span>{t(lang, "popLabel")}</span>
+                <select value={locPopId} disabled={!canPerm("clients.edit.zone")} onChange={(e) => { setLocPopId(e.target.value); setLocZoneId(""); setLocAreaId(""); }}>
+                  <option value="">—</option>
+                  {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+              <label className="wiz-field">
+                <span>{t(lang, "zoneLabel")}</span>
+                <select value={locZoneId} disabled={!canPerm("clients.edit.zone") || !locPopId} onChange={(e) => { setLocZoneId(e.target.value); setLocAreaId(""); }}>
+                  <option value="">—</option>
+                  {zones.filter((z) => z.popId === locPopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                </select>
+              </label>
+              <label className="wiz-field">
+                <span>{t(lang, "areaLabel")}</span>
+                <select value={locAreaId} disabled={!canPerm("clients.edit.zone") || !locZoneId} onChange={(e) => setLocAreaId(e.target.value)}>
+                  <option value="">—</option>
+                  {areas.filter((a) => a.zoneId === locZoneId).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              </label>
+              <label className="wiz-field full">
+                <span>{t(lang, "addressLabel")}</span>
+                <input value={editAddr} onChange={(e) => setEditAddr(e.target.value)} />
+              </label>
+              <label className="wiz-field full">
+                <span>{t(lang, "mapsLinkLabel")} / Lat, Lng</span>
+                <input
+                  placeholder="24.36258108793081, 88.63885756112069 or https://maps.google.com/..."
+                  value={editMapsLink}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setEditMapsLink(v);
+                    const p = parseLatLngPair(v);
+                    if (p) {
+                      setEditLat(p.lat);
+                      setEditLng(p.lng);
+                    }
+                  }}
+                />
+              </label>
+              <label className="wiz-field">
+                <span>{t(lang, "latitudeLabel")}</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="24.36258108793081"
+                  value={editLat}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    const p = parseLatLngPair(v);
+                    if (p) {
+                      setEditLat(p.lat);
+                      setEditLng(p.lng);
+                      setEditMapsLink(`https://www.google.com/maps?q=${p.lat},${p.lng}`);
+                    } else {
+                      setEditLat(v);
+                    }
+                  }}
+                />
+              </label>
+              <label className="wiz-field">
+                <span>{t(lang, "longitudeLabel")}</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="88.63885756112069"
+                  value={editLng}
+                  onChange={(e) => setEditLng(e.target.value)}
+                />
+              </label>
+              <label className="wiz-field full">
+                <span>{t(lang, "notesLabel")}</span>
+                <input value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
+              </label>
+              <div className="wiz-field full" style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexDirection: "row" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Edit Location Modal */}
       {activeModal === "location" && data && (
         <div className="modal-backdrop">
@@ -1564,15 +1797,28 @@ export default function ClientProfilePage() {
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
               try {
+                const parsedFromLink = parseLatLngPair(editMapsLink);
+                const finalLat = editLat.trim() ? Number(editLat.trim()) : parsedFromLink ? Number(parsedFromLink.lat) : null;
+                const finalLng = editLng.trim() ? Number(editLng.trim()) : parsedFromLink ? Number(parsedFromLink.lng) : null;
+                const autoMapLink =
+                  editMapsLink.trim() && !parseLatLngPair(editMapsLink) && editMapsLink.trim().startsWith("http")
+                    ? editMapsLink.trim()
+                    : finalLat != null && finalLng != null
+                      ? `https://www.google.com/maps?q=${finalLat},${finalLng}`
+                      : editMapsLink.trim() || null;
+
                 await api(`/v1/merchant/clients/${clientId}`, {
                   method: "PATCH",
                   json: {
-                    popId: locPopId || null,
-                    zoneId: locZoneId || null,
-                    areaId: locAreaId || null,
+                    ...(canPerm("clients.edit.zone") ? {
+                      popId: locPopId || null,
+                      zoneId: locZoneId || null,
+                      areaId: locAreaId || null,
+                    } : {}),
                     address: editAddr || null,
-                    latitude: editLat ? Number(editLat) : null,
-                    longitude: editLng ? Number(editLng) : null,
+                    latitude: Number.isFinite(finalLat) ? finalLat : null,
+                    longitude: Number.isFinite(finalLng) ? finalLng : null,
+                    googleMapsLink: autoMapLink,
                   },
                 });
                 setActiveModal(null);
@@ -1581,26 +1827,67 @@ export default function ClientProfilePage() {
               } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
             }}>
               <label>{t(lang, "popLabel")}
-                <select value={locPopId} onChange={(e) => { setLocPopId(e.target.value); setLocZoneId(""); setLocAreaId(""); }}>
+                <select value={locPopId} disabled={!canPerm("clients.edit.zone")} onChange={(e) => { setLocPopId(e.target.value); setLocZoneId(""); setLocAreaId(""); }}>
                   <option value="">—</option>
                   {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
               </label>
               <label>{t(lang, "zoneLabel")}
-                <select value={locZoneId} disabled={!locPopId} onChange={(e) => { setLocZoneId(e.target.value); setLocAreaId(""); }}>
+                <select value={locZoneId} disabled={!canPerm("clients.edit.zone") || !locPopId} onChange={(e) => { setLocZoneId(e.target.value); setLocAreaId(""); }}>
                   <option value="">—</option>
                   {zones.filter((z) => z.popId === locPopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
                 </select>
               </label>
               <label>{t(lang, "areaLabel")}
-                <select value={locAreaId} disabled={!locZoneId} onChange={(e) => setLocAreaId(e.target.value)}>
+                <select value={locAreaId} disabled={!canPerm("clients.edit.zone") || !locZoneId} onChange={(e) => setLocAreaId(e.target.value)}>
                   <option value="">—</option>
                   {areas.filter((a) => a.zoneId === locZoneId).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
                 </select>
               </label>
               <label>{t(lang, "addressLabel")}<input value={editAddr} onChange={(e) => setEditAddr(e.target.value)} /></label>
-              <label>{t(lang, "latitudeLabel")}<input type="number" step="any" value={editLat} onChange={(e) => setEditLat(e.target.value)} /></label>
-              <label>{t(lang, "longitudeLabel")}<input type="number" step="any" value={editLng} onChange={(e) => setEditLng(e.target.value)} /></label>
+              <label>{t(lang, "mapsLinkLabel")} / Lat, Lng
+                <input
+                  placeholder="24.36258108793081, 88.63885756112069"
+                  value={editMapsLink}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setEditMapsLink(v);
+                    const p = parseLatLngPair(v);
+                    if (p) {
+                      setEditLat(p.lat);
+                      setEditLng(p.lng);
+                    }
+                  }}
+                />
+              </label>
+              <label>{t(lang, "latitudeLabel")}
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="24.36258108793081"
+                  value={editLat}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    const p = parseLatLngPair(v);
+                    if (p) {
+                      setEditLat(p.lat);
+                      setEditLng(p.lng);
+                      setEditMapsLink(`https://www.google.com/maps?q=${p.lat},${p.lng}`);
+                    } else {
+                      setEditLat(v);
+                    }
+                  }}
+                />
+              </label>
+              <label>{t(lang, "longitudeLabel")}
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="88.63885756112069"
+                  value={editLng}
+                  onChange={(e) => setEditLng(e.target.value)}
+                />
+              </label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                 <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>

@@ -1672,15 +1672,45 @@ function ClientsPageInner() {
                   </label>
                   <label className="wiz-field">
                     <span>{t(lang, "mapsLinkLabel")}</span>
-                    <input value={editMapsLink} onChange={(e) => setEditMapsLink(e.target.value)} placeholder="https://www.google.com/maps?q=24.37,88.60" />
+                    <input
+                      value={editMapsLink}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        const m = v.match(/(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/);
+                        if (m) {
+                          setEditLat(m[1]!);
+                          setEditLng(m[2]!);
+                          setEditMapsLink(v.startsWith("http") ? v : `https://www.google.com/maps?q=${m[1]},${m[2]}`);
+                        } else {
+                          setEditMapsLink(v);
+                        }
+                      }}
+                      placeholder="24.362581, 88.638857 or https://maps.google.com/..."
+                    />
                   </label>
                   <label className="wiz-field">
                     <span>{t(lang, "latitudeLabel")}</span>
-                    <input type="number" step="0.000001" value={editLat} onChange={(e) => setEditLat(e.target.value)} placeholder="e.g. 24.3745" />
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={editLat}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        const m = v.match(/(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/);
+                        if (m) {
+                          setEditLat(m[1]!);
+                          setEditLng(m[2]!);
+                          setEditMapsLink(`https://www.google.com/maps?q=${m[1]},${m[2]}`);
+                        } else {
+                          setEditLat(v);
+                        }
+                      }}
+                      placeholder="e.g. 24.3745"
+                    />
                   </label>
                   <label className="wiz-field">
                     <span>{t(lang, "longitudeLabel")}</span>
-                    <input type="number" step="0.000001" value={editLng} onChange={(e) => setEditLng(e.target.value)} placeholder="e.g. 88.6042" />
+                    <input type="text" inputMode="decimal" value={editLng} onChange={(e) => setEditLng(e.target.value)} placeholder="e.g. 88.6042" />
                   </label>
                   <label className="wiz-field">
                     <span>{t(lang, "photoUploadLabel")}</span>
@@ -2130,15 +2160,45 @@ function ClientsPageInner() {
                 </label>
                 <label className="wiz-field">
                   <span>{t(lang, "mapsLinkLabel")}</span>
-                  <input value={googleMapsLink} onChange={(e) => setGoogleMapsLink(e.target.value)} placeholder="https://www.google.com/maps?q=24.37,88.60" />
+                  <input
+                    value={googleMapsLink}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      const m = v.match(/(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/);
+                      if (m) {
+                        setWizLat(m[1]!);
+                        setWizLng(m[2]!);
+                        setGoogleMapsLink(v.startsWith("http") ? v : `https://www.google.com/maps?q=${m[1]},${m[2]}`);
+                      } else {
+                        setGoogleMapsLink(v);
+                      }
+                    }}
+                    placeholder="24.362581, 88.638857 or https://maps.google.com/..."
+                  />
                 </label>
                 <label className="wiz-field">
                   <span>{t(lang, "latitudeLabel")}</span>
-                  <input type="number" step="0.000001" value={wizLat} onChange={(e) => setWizLat(e.target.value)} placeholder="e.g. 24.3745" />
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={wizLat}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      const m = v.match(/(-?\d{1,2}\.\d+)\s*[,;\s]\s*(-?\d{1,3}\.\d+)/);
+                      if (m) {
+                        setWizLat(m[1]!);
+                        setWizLng(m[2]!);
+                        setGoogleMapsLink(`https://www.google.com/maps?q=${m[1]},${m[2]}`);
+                      } else {
+                        setWizLat(v);
+                      }
+                    }}
+                    placeholder="e.g. 24.3745"
+                  />
                 </label>
                 <label className="wiz-field">
                   <span>{t(lang, "longitudeLabel")}</span>
-                  <input type="number" step="0.000001" value={wizLng} onChange={(e) => setWizLng(e.target.value)} placeholder="e.g. 88.6042" />
+                  <input type="text" inputMode="decimal" value={wizLng} onChange={(e) => setWizLng(e.target.value)} placeholder="e.g. 88.6042" />
                 </label>
               </div>
             )}
