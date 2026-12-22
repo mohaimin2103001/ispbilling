@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
+import { DateInput } from "../../components/DateInput";
 import { PasswordInput } from "../../components/PasswordInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
@@ -1100,7 +1101,7 @@ export default function TicketsPage() {
                 </select>
               </label>
               <div className="wiz-grid">
-                <label>{t(lang, "dateLabel")}<input type="date" required value={fieldDate} onChange={(e) => setFieldDate(e.target.value)} /></label>
+                <label>{t(lang, "dateLabel")}<DateInput required value={fieldDate} onChange={setFieldDate} /></label>
                 <label>{t(lang, "fiberTakenLabel")}<input type="number" min={0} value={fieldMeters} onChange={(e) => setFieldMeters(e.target.value)} /></label>
                 <label>{t(lang, "fiberReturnedLabel")}<input type="number" min={0} value={fieldReturned} onChange={(e) => setFieldReturned(e.target.value)} /></label>
               </div>
@@ -1140,7 +1141,7 @@ export default function TicketsPage() {
                     {(routers.data?.items ?? []).map((rt) => <option key={rt.id} value={rt.id}>{rt.name}</option>)}
                   </select>
                 </label>
-                <label>{t(lang, "expireDate")}<input type="date" required value={ccExpireDate} onChange={(e) => setCcExpireDate(e.target.value)} /></label>
+                <label>{t(lang, "expireDate")}<DateInput required value={ccExpireDate} onChange={setCcExpireDate} /></label>
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 8 }}>
                 <button type="button" className="sc-btn" onClick={() => setCreateClientTk(null)}>{t(lang, "cancel")}</button>

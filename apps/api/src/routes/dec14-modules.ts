@@ -504,6 +504,7 @@ function computeSlotEndFromDuration(slotStart: string, durationMin = 60): string
 }
 
 dec14Modules.get("/schedules", requirePermission("schedule.view"), async (c) => {
+  const showAll = c.req.query("all") === "1";
   const fromDate = c.req.query("from") ?? dhakaToday();
   const toDate = c.req.query("to") ?? fromDate;
   const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
@@ -537,8 +538,8 @@ dec14Modules.get("/schedules", requirePermission("schedule.view"), async (c) => 
     LEFT JOIN users uc ON uc.id = fs.created_by
     LEFT JOIN clients cl ON cl.id = fs.client_id
     LEFT JOIN areas a ON a.id = fs.area_id
-    WHERE fs.scheduled_date BETWEEN ${fromDate}::date AND ${toDate}::date
-    ORDER BY fs.scheduled_date ASC, fs.slot_start ASC`);
+    WHERE (${showAll}::boolean OR fs.scheduled_date BETWEEN ${fromDate}::date AND ${toDate}::date)
+    ORDER BY fs.scheduled_date DESC, fs.created_at DESC LIMIT 200`);
   return c.json({ items });
 });
 

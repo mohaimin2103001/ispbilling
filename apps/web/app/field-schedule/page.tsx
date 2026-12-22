@@ -56,7 +56,7 @@ export default function FieldSchedulePage() {
   const isMerchantOnly = !me || me.role === "merchant";
 
   const today = new Date().toISOString().slice(0, 10);
-  const [range, setRange] = useState<"today" | "tomorrow" | "week">("today");
+  const [range, setRange] = useState<"all" | "today" | "tomorrow" | "week">("today");
   const [items, setItems] = useState<ScheduleRow[]>([]);
   const [employees, setEmployees] = useState<{ id: string; name: string; role?: string }[]>([]);
   const [openAdd, setOpenAdd] = useState(false);
@@ -117,6 +117,12 @@ export default function FieldSchedulePage() {
 
   const load = useCallback(() => {
     if (!canViewField) return;
+    if (range === "all") {
+      api<{ items: ScheduleRow[] }>(`/v1/merchant/schedules?all=1`)
+        .then((r) => setItems(r.items))
+        .catch((ex) => setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")));
+      return;
+    }
     const base = new Date();
     const d0 = new Date(base);
     if (range === "tomorrow") d0.setDate(d0.getDate() + 1);
@@ -336,6 +342,7 @@ export default function FieldSchedulePage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
         <h2 style={{ margin: 0 }}>{t(lang, "fieldScheduleNav")}</h2>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button type="button" className={`sc-btn ${range === "all" ? "primary" : ""}`} onClick={() => setRange("all")}>{lang === "bn" ? "সব" : "All"}</button>
           <button type="button" className={`sc-btn ${range === "today" ? "primary" : ""}`} onClick={() => setRange("today")}>{t(lang, "rangeTodayBtn")}</button>
           <button type="button" className={`sc-btn ${range === "tomorrow" ? "primary" : ""}`} onClick={() => setRange("tomorrow")}>{t(lang, "rangeTomorrowBtn")}</button>
           <button type="button" className={`sc-btn ${range === "week" ? "primary" : ""}`} onClick={() => setRange("week")}>{t(lang, "rangeWeekBtn")}</button>

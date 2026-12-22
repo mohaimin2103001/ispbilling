@@ -60,6 +60,18 @@ export default function ResellersPage() {
 
   // Create / Edit Reseller Modal
   const [showForm, setShowForm] = useState(false);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [openMenuUp, setOpenMenuUp] = useState(false);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onDown = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (!el?.closest?.("[data-reseller-menu]")) setOpenMenuId(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [openMenuId]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [parentId, setParentId] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -303,72 +315,98 @@ export default function ResellersPage() {
             </button>
           )}
         </td>
-        <td>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button type="button" className="sc-btn" onClick={() => openEdit(r)}>{t(lang, "editBtn")}</button>
+        <td style={{ textAlign: "right" }}>
+          <div data-reseller-menu="true" style={{ position: "relative", display: "inline-block" }}>
             <button
               type="button"
               className="sc-btn"
-              onClick={() => {
-                setCycleRow(r);
-                setCycleMode("invoice");
-                setCycleJoinDate(r.joinDate ?? new Date().toISOString().slice(0, 10));
-                setCycleExtendDate(r.extendedUntil ?? r.nextInvoiceDate ?? new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10));
-                setCycleAmt(r.monthlyFeePaisa && r.monthlyFeePaisa > 0 ? String(Math.round(r.monthlyFeePaisa / 100)) : "1000");
-                setErr(null);
+              onClick={(e) => {
+                if (openMenuId === r.id) {
+                  setOpenMenuId(null);
+                } else {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setOpenMenuUp(rect.bottom > window.innerHeight - 300);
+                  setOpenMenuId(r.id);
+                }
               }}
             >
-              {t(lang, "proRataInvoiceBtn")}
+              ⋮ {t(lang, "actionsCol")}
             </button>
-            {me?.role === "merchant" && (
-              <button
-                type="button"
-                className="sc-btn"
-                onClick={() => {
-                  setCycleRow(r);
-                  setCycleMode("extend");
-                  setCycleExtendDate(r.extendedUntil ?? r.nextInvoiceDate ?? new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10));
-                  setErr(null);
-                }}
+            {openMenuId === r.id && (
+              <div
+                className={`action-menu-dropdown ${openMenuUp ? "open-up" : "open-down"}`}
+                style={{ display: "grid", gap: 4, padding: 8, minWidth: 190 }}
               >
-                {t(lang, "extendDateBtn")}
-              </button>
+                <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); openEdit(r); }}>{t(lang, "editBtn")}</button>
+                <button
+                  type="button"
+                  className="sc-btn"
+                  onClick={() => {
+                    setOpenMenuId(null);
+                    setCycleRow(r);
+                    setCycleMode("invoice");
+                    setCycleJoinDate(r.joinDate ?? new Date().toISOString().slice(0, 10));
+                    setCycleExtendDate(r.extendedUntil ?? r.nextInvoiceDate ?? new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10));
+                    setCycleAmt(r.monthlyFeePaisa && r.monthlyFeePaisa > 0 ? String(Math.round(r.monthlyFeePaisa / 100)) : "1000");
+                    setErr(null);
+                  }}
+                >
+                  {t(lang, "proRataInvoiceBtn")}
+                </button>
+                {me?.role === "merchant" && (
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    onClick={() => {
+                      setOpenMenuId(null);
+                      setCycleRow(r);
+                      setCycleMode("extend");
+                      setCycleExtendDate(r.extendedUntil ?? r.nextInvoiceDate ?? new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10));
+                      setErr(null);
+                    }}
+                  >
+                    {t(lang, "extendDateBtn")}
+                  </button>
+                )}
+                {me?.role === "merchant" && r.permLoginAs !== false && (
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    onClick={async () => {
+                      setOpenMenuId(null);
+                      await api(`/v1/merchant/resellers/${r.id}/impersonate`, { method: "POST" });
+                      window.location.href = "/";
+                    }}
+                  >
+                    {t(lang, "loginAsBtn")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="sc-btn"
+                  onClick={async () => {
+                    setOpenMenuId(null);
+                    const cid = window.prompt(`${r.name} — Telegram Chat ID`);
+                    if (cid === null) return;
+                    await api(`/v1/merchant/resellers/${r.id}/telegram`, { method: "PATCH", json: { chatId: cid.trim() || null } });
+                    setMsg(`${r.name} Telegram ✓`);
+                  }}
+                >
+                  TG
+                </button>
+                {!isSub && (
+                  <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); openCreate(r.id); }}>{t(lang, "subPrefixBtn")}</button>
+                )}
+                <button
+                  type="button"
+                  className="sc-btn primary"
+                  disabled={r.balancePaisa <= 0}
+                  onClick={() => { setOpenMenuId(null); setPayRow(r); setPayAmt(String(Math.round(r.balancePaisa / 100))); setErr(null); }}
+                >
+                  {t(lang, "collectPaymentBtn")}
+                </button>
+              </div>
             )}
-            {me?.role === "merchant" && r.permLoginAs !== false && (
-              <button
-                type="button"
-                className="sc-btn"
-                onClick={async () => {
-                  await api(`/v1/merchant/resellers/${r.id}/impersonate`, { method: "POST" });
-                  window.location.href = "/";
-                }}
-              >
-                {t(lang, "loginAsBtn")}
-              </button>
-            )}
-            <button
-              type="button"
-              className="sc-btn"
-              onClick={async () => {
-                const cid = window.prompt(`${r.name} — Telegram Chat ID`);
-                if (cid === null) return;
-                await api(`/v1/merchant/resellers/${r.id}/telegram`, { method: "PATCH", json: { chatId: cid.trim() || null } });
-                setMsg(`${r.name} Telegram ✓`);
-              }}
-            >
-              TG
-            </button>
-            {!isSub && (
-              <button type="button" className="sc-btn" onClick={() => openCreate(r.id)}>{t(lang, "subPrefixBtn")}</button>
-            )}
-            <button
-              type="button"
-              className="sc-btn primary"
-              disabled={r.balancePaisa <= 0}
-              onClick={() => { setPayRow(r); setPayAmt(String(Math.round(r.balancePaisa / 100))); setErr(null); }}
-            >
-              {t(lang, "collectPaymentBtn")}
-            </button>
           </div>
         </td>
       </tr>
@@ -393,7 +431,7 @@ export default function ResellersPage() {
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
-      <div className="table-wrap">
+      <div className="table-wrap" style={{ overflow: openMenuId ? "visible" : undefined }}>
         <table>
           <thead>
             <tr>
