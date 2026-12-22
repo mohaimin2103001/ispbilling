@@ -810,7 +810,7 @@ platformOps.get("/bandwidth/live-stream", requirePermission("bandwidth.view"), a
       aborted = true;
     });
 
-    for (let tick = 0; tick < 20 && !aborted; tick++) {
+    for (let tick = 0; tick < 120 && !aborted; tick++) {
       if (clientId) {
         await tenantTx(sql, user, (tx) => sampleClientLiveTraffic(tx, user.tenantId, clientId, c.get("deps").kek)).catch(() => {});
       }
@@ -877,7 +877,7 @@ platformOps.get("/bandwidth/live-stream", requirePermission("bandwidth.view"), a
         totalDownloadBytes: totalDownBytes,
       };
       await stream.writeSSE({ data: JSON.stringify(payload), event: "bandwidth", id: String(tick) });
-      if (tick < 19 && !aborted) await stream.sleep(1500);
+      if (tick < 119 && !aborted) await stream.sleep(1500);
     }
   });
 });
