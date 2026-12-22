@@ -58,6 +58,18 @@ export default function FieldSchedulePage() {
   const [items, setItems] = useState<ScheduleRow[]>([]);
   const [employees, setEmployees] = useState<{ id: string; name: string; role?: string }[]>([]);
   const [openAdd, setOpenAdd] = useState(false);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [openMenuUp, setOpenMenuUp] = useState(false);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onDown = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (!el?.closest?.("[data-field-menu]")) setOpenMenuId(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [openMenuId]);
 
   const [techId, setTechId] = useState("");
   const [jobKind, setJobKind] = useState<"new_connection" | "fiber_maintenance" | "fiber_cut" | "shifting" | "other">("new_connection");
@@ -332,7 +344,7 @@ export default function FieldSchedulePage() {
       {notice && <div className="notice" style={{ marginBottom: 12 }}>{notice}</div>}
       {err && <div className="banner danger" style={{ marginBottom: 12 }}>{err}</div>}
 
-      <div className="table-wrap">
+      <div className="table-wrap" style={{ overflow: openMenuId ? "visible" : undefined }}>
         <table>
           <thead>
             <tr>
@@ -388,42 +400,64 @@ export default function FieldSchedulePage() {
                     {s.completedAt && <span>✅ {formatDateTime(s.completedAt, lang)}</span>}
                   </div>
                 </td>
-                <td>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {(s.status === "scheduled" || s.status === "rescheduled") && (
-                      <button type="button" className="sc-btn" onClick={() => void advanceStep(s, "on_the_way")}>
-                        {t(lang, "onTheWayBtn")}
-                      </button>
-                    )}
-                    {(s.status === "scheduled" || s.status === "on_the_way" || s.status === "rescheduled") && (
-                      <button type="button" className="sc-btn" onClick={() => void advanceStep(s, "arrived")}>
-                        {t(lang, "arrivedStartedBtn")}
-                      </button>
-                    )}
-                    {(s.status === "scheduled" || s.status === "on_the_way" || s.status === "arrived" || s.status === "in_progress" || s.status === "rescheduled") && (
-                      <>
-                        <button type="button" className="sc-btn" onClick={() => { setFinishTarget(s); setFiberReturned("0"); }}>
-                          {t(lang, "markWorkerFinishedBtn")}
-                        </button>
-                        <button type="button" className="sc-btn" onClick={() => { setReschedTarget(s); setReschedReason(""); setReschedDate(s.scheduledDate); setReschedStart(s.slotStart); setReschedDur(String(s.estDurationMin ?? 60)); }}>
-                          {t(lang, "rescheduleNotHomeBtn")}
-                        </button>
-                      </>
-                    )}
-                    {isSupervisor && s.status !== "completed" && s.status !== "cancelled" && (
-                      <button type="button" className="sc-btn" onClick={() => openEditModal(s)}>
-                        {t(lang, "editBtn")}
-                      </button>
-                    )}
-                    {isSupervisor && (s.status === "worker_finished" || s.status === "scheduled" || s.status === "on_the_way" || s.status === "arrived" || s.status === "in_progress") && (
-                      <button type="button" className="sc-btn primary" onClick={() => void approveComplete(s)}>
-                        {t(lang, "completeJobBtn")}
-                      </button>
-                    )}
-                    {isMerchantOnly && s.status === "completed" && (
-                      <button type="button" className="sc-btn danger" onClick={() => void deleteSchedule(s)}>
-                        {t(lang, "deleteBtn")}
-                      </button>
+                <td style={{ textAlign: "right" }}>
+                  <div data-field-menu="true" style={{ position: "relative", display: "inline-block" }}>
+                    <button
+                      type="button"
+                      className="sc-btn"
+                      onClick={(e) => {
+                        if (openMenuId === s.id) {
+                          setOpenMenuId(null);
+                        } else {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setOpenMenuUp(rect.bottom > window.innerHeight - 280);
+                          setOpenMenuId(s.id);
+                        }
+                      }}
+                    >
+                      ⋮ {t(lang, "actionsCol")}
+                    </button>
+                    {openMenuId === s.id && (
+                      <div
+                        className={`action-menu-dropdown ${openMenuUp ? "open-up" : "open-down"}`}
+                        style={{ display: "grid", gap: 4, padding: 8, minWidth: 190 }}
+                      >
+                        {(s.status === "scheduled" || s.status === "rescheduled") && (
+                          <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); void advanceStep(s, "on_the_way"); }}>
+                            {t(lang, "onTheWayBtn")}
+                          </button>
+                        )}
+                        {(s.status === "scheduled" || s.status === "on_the_way" || s.status === "rescheduled") && (
+                          <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); void advanceStep(s, "arrived"); }}>
+                            {t(lang, "arrivedStartedBtn")}
+                          </button>
+                        )}
+                        {(s.status === "scheduled" || s.status === "on_the_way" || s.status === "arrived" || s.status === "in_progress" || s.status === "rescheduled") && (
+                          <>
+                            <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setFinishTarget(s); setFiberReturned("0"); }}>
+                              {t(lang, "markWorkerFinishedBtn")}
+                            </button>
+                            <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setReschedTarget(s); setReschedReason(""); setReschedDate(s.scheduledDate); setReschedStart(s.slotStart); setReschedDur(String(s.estDurationMin ?? 60)); }}>
+                              {t(lang, "rescheduleNotHomeBtn")}
+                            </button>
+                          </>
+                        )}
+                        {isSupervisor && s.status !== "completed" && s.status !== "cancelled" && (
+                          <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); openEditModal(s); }}>
+                            {t(lang, "editBtn")}
+                          </button>
+                        )}
+                        {isSupervisor && (s.status === "worker_finished" || s.status === "scheduled" || s.status === "on_the_way" || s.status === "arrived" || s.status === "in_progress") && (
+                          <button type="button" className="sc-btn primary" onClick={() => { setOpenMenuId(null); void approveComplete(s); }}>
+                            {t(lang, "completeJobBtn")}
+                          </button>
+                        )}
+                        {isMerchantOnly && s.status === "completed" && (
+                          <button type="button" className="sc-btn danger" onClick={() => { setOpenMenuId(null); void deleteSchedule(s); }}>
+                            {t(lang, "deleteBtn")}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 </td>
