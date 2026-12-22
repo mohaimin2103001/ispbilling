@@ -293,6 +293,8 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       achieved_paisa: string;
       due_collected_paisa: string;
       advance_collected_paisa: string;
+      connection_fee_paisa: string;
+      store_sales_paisa: string;
     }[]>`
       SELECT
         (SELECT COUNT(*) FROM clients cl
@@ -333,7 +335,17 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
              AND al.action IN ('payment.recharged', 'payment.second_recharge_to_advance', 'payment.advance_deposited', 'payment.collected_v2')
              AND to_char(al.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS advance_collected_paisa`;
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS advance_collected_paisa,
+        (SELECT COALESCE(SUM(COALESCE(cl.connection_fee_paisa, 0)), 0)
+           FROM clients cl
+           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved'
+             AND to_char(cl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS connection_fee_paisa,
+        (SELECT COALESCE(SUM(ROUND(ABS(sl.qty) * COALESCE(sl.sell_price_paisa, 0))), 0)
+           FROM stock_ledger sl
+           WHERE sl.reason = 'sell'
+             AND to_char(sl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')) AS store_sales_paisa`;
 
     const [branchRow] = branchScope
       ? await tx<{ id: string; name: string }[]>`SELECT id, name FROM branches WHERE id = ${branchScope} LIMIT 1`
@@ -351,8 +363,12 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
   );
   const monthlyBillCollectedPaisa = Math.max(0, achievedPaisa - dueCollectedPaisa - advanceCollectedPaisa);
   const remainingPaisa = Math.max(0, targetPaisa - monthlyBillCollectedPaisa);
-  const overTargetPaisa = Math.max(0, monthlyBillCollectedPaisa - targetPaisa);
-  const targetPercent = targetPaisa > 0 ? Math.round((monthlyBillCollectedPaisa / targetPaisa) * 100) : 0;
+  const targetPercent = targetPaisa > 0 ? Math.min(100, Math.round((monthlyBillCollectedPaisa / targetPaisa) * 100)) : 0;
+  const openDuePaisa = Number(stats.t.due ?? 0);
+  const dueTargetPaisa = dueCollectedPaisa + openDuePaisa;
+  const duePercent = dueTargetPaisa > 0 ? Math.min(100, Math.round((dueCollectedPaisa / dueTargetPaisa) * 100)) : 0;
+  const connectionFeePaisa = Number(stats.targetRow.connection_fee_paisa ?? 0);
+  const storeSalesPaisa = Number(stats.targetRow.store_sales_paisa ?? 0);
 
   return c.json({
     role: user.role,
@@ -396,9 +412,13 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       achievedPaisa,
       monthlyBillCollectedPaisa,
       dueCollectedPaisa,
+      dueTargetPaisa,
+      duePercent,
+      openDuePaisa,
       advanceCollectedPaisa,
+      connectionFeePaisa,
+      storeSalesPaisa,
       remainingPaisa,
-      overTargetPaisa,
       percent: targetPercent,
     },
   });
