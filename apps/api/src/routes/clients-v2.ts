@@ -1801,8 +1801,11 @@ clientsV2.patch(
         area_id: string | null;
         nid_last4: string | null;
         package_id: string;
+        pppoe_username: string | null;
+        router_id: string | null;
       }[]>`
-        SELECT fiber_meters_used, pop_id, zone_id, area_id, nid_last4, package_id FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
+        SELECT fiber_meters_used, pop_id, zone_id, area_id, nid_last4, package_id, pppoe_username, router_id
+        FROM clients WHERE id = ${id} AND deleted_at IS NULL FOR UPDATE`;
       if (!prev) throw new HTTPException(404, { message: "client not found" });
 
       const effectivePkgId = b.packageId ?? prev.package_id;
@@ -1913,6 +1916,22 @@ clientsV2.patch(
         entityId: id,
         diff: safeDiff,
       });
+
+      const effectiveRouterId = b.routerId !== undefined ? b.routerId : prev.router_id;
+      const routerFieldsChanged =
+        b.pppoeUsername !== undefined ||
+        b.pppoePassword !== undefined ||
+        b.packageId !== undefined ||
+        b.name !== undefined ||
+        b.macAddress !== undefined ||
+        b.staticIp !== undefined ||
+        b.routerId !== undefined;
+      if (effectiveRouterId && routerFieldsChanged) {
+        await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek, {
+          oldPppoeUsername: prev.pppoe_username,
+          clearActiveSession: Boolean(b.pppoeUsername || b.pppoePassword),
+        }).catch(() => {});
+      }
     }).catch((e: unknown) => {
       if (e instanceof HTTPException) throw e;
       if (e && typeof e === "object" && "code" in e && e.code === "23505") {

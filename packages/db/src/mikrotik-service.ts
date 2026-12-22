@@ -604,7 +604,7 @@ export async function pushClientSecretLive(
   tenantId: string,
   clientId: string,
   kek: Buffer,
-  opts?: { clearActiveSession?: boolean },
+  opts?: { clearActiveSession?: boolean; oldPppoeUsername?: string | null },
 ): Promise<{ pushed: boolean; reasonKey?: string }> {
   const [c] = await tx<{
     id: string;
@@ -700,11 +700,17 @@ export async function pushClientSecretLive(
 
   const bindCaller = c.mac_bound && c.mac_bind_mode === "block" && c.mac_address ? c.mac_address : "";
   await withRouterOs(conn, async (api) => {
-    const existing = await api.command(["/ppp/secret/print", `?name=${c.pppoe_username}`]);
+    let existing = await api.command(["/ppp/secret/print", `?name=${c.pppoe_username}`]);
+    let renamedFromOld = false;
+    if (existing.length === 0 && opts?.oldPppoeUsername && opts.oldPppoeUsername !== c.pppoe_username) {
+      existing = await api.command(["/ppp/secret/print", `?name=${opts.oldPppoeUsername}`]);
+      if (existing.length > 0 && existing[0]![".id"]) renamedFromOld = true;
+    }
     if (existing.length > 0 && existing[0]![".id"]) {
       const cmd = [
         "/ppp/secret/set",
         `=.id=${existing[0]![".id"]}`,
+        ...(renamedFromOld ? [`=name=${c.pppoe_username}`] : []),
         `=password=${plainPw}`,
         `=profile=${c.mikrotik_profile}`,
         `=comment=${c.name} / ${c.code}`,
