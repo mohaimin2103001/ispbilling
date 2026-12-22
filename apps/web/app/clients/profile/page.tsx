@@ -495,6 +495,13 @@ export default function ClientProfilePage() {
                     setEditPhone(String(data.client.phone ?? ""));
                     setEditAltPhone(String(data.client.altPhone ?? ""));
                     setEditEmail(String(data.client.email ?? ""));
+                    setEditPppoeOrMac(
+                      data.client.isMacUser
+                        ? String(data.client.macAddress ?? "")
+                        : String(data.client.pppoeUsername ?? ""),
+                    );
+                    setNewPppoePass("");
+                    setShowNewPppoePass(false);
                     setEditNotes(String(data.client.notes ?? ""));
                     setErr(null);
                     setActiveModal("edit");
@@ -1670,9 +1677,15 @@ export default function ClientProfilePage() {
                   method: "PATCH",
                   json: {
                     name: editFullName.trim(),
-                    phone: editPhone.trim(),
+                    ...(editPhone.trim() ? { phone: editPhone.trim() } : {}),
                     altPhone: editAltPhone.trim() || null,
                     email: editEmail.trim() || null,
+                    ...(data.client.isMacUser
+                      ? { macAddress: editPppoeOrMac.trim() || null }
+                      : {
+                          pppoeUsername: editPppoeOrMac.trim(),
+                          ...(newPppoePass.trim() ? { pppoePassword: newPppoePass.trim() } : {}),
+                        }),
                     notes: editNotes.trim() || null,
                   },
                 });
@@ -1686,9 +1699,42 @@ export default function ClientProfilePage() {
                 <input required value={editFullName} onChange={(e) => setEditFullName(e.target.value)} />
               </label>
               <label className="wiz-field">
-                <span>{t(lang, "phone")} *</span>
-                <input required value={editPhone} onChange={(e) => setEditPhone(e.target.value)} />
+                <span>{t(lang, "phone")}</span>
+                <input value={editPhone} placeholder="01XXXXXXXXX" onChange={(e) => setEditPhone(e.target.value)} />
               </label>
+              {data.client.isMacUser ? (
+                <label className="wiz-field">
+                  <span>{t(lang, "macAddress")} *</span>
+                  <input required value={editPppoeOrMac} placeholder="AA:BB:CC:DD:EE:FF" onChange={(e) => setEditPppoeOrMac(e.target.value)} />
+                </label>
+              ) : (
+                <>
+                  <label className="wiz-field">
+                    <span>{t(lang, "pppoeUsername")} *</span>
+                    <input required value={editPppoeOrMac} onChange={(e) => setEditPppoeOrMac(e.target.value)} />
+                  </label>
+                  <label className="wiz-field">
+                    <span>{t(lang, "pppoePassword")}</span>
+                    <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                      <input
+                        type={showNewPppoePass ? "text" : "password"}
+                        minLength={6}
+                        placeholder={t(lang, "optionalKeepPassPlaceholder")}
+                        value={newPppoePass}
+                        onChange={(e) => setNewPppoePass(e.target.value)}
+                        style={{ width: "100%", paddingRight: 32 }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPppoePass((v) => !v)}
+                        style={{ position: "absolute", right: 8, background: "none", border: 0, cursor: "pointer", padding: 0 }}
+                      >
+                        {showNewPppoePass ? "🙈" : "👁"}
+                      </button>
+                    </div>
+                  </label>
+                </>
+              )}
               <label className="wiz-field">
                 <span>{t(lang, "altPhoneLabel")}</span>
                 <input value={editAltPhone} onChange={(e) => setEditAltPhone(e.target.value)} />
