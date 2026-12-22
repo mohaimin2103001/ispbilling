@@ -196,7 +196,7 @@ export function RechargeModal({
       })
       .catch(() => {});
 
-    api<{ client: Record<string, unknown>; payments?: { billingMonth?: string | null; isReversed?: boolean }[] }>(
+    api<{ client: Record<string, unknown>; money?: { billPaisa?: number }; payments?: { billingMonth?: string | null; isReversed?: boolean }[] }>(
       `/v1/merchant/clients/${client.id}/profile`,
     )
       .then((p) => {
@@ -217,6 +217,12 @@ export function RechargeModal({
           status: String(cl.status ?? prev.status ?? ""),
           billDay: Number(cl.billDay ?? prev.billDay ?? 5),
           billingSystem: cl.billingSystem === "date_to_date" ? "date_to_date" : "fixed_date",
+          monthlyBillPaisa:
+            p.money?.billPaisa != null
+              ? Number(p.money.billPaisa)
+              : cl.packagePricePaisa != null
+                ? Math.max(0, Number(cl.packagePricePaisa) - Number(cl.discountPaisa ?? 0))
+                : prev.monthlyBillPaisa,
           duePaisa: Number(cl.due_paisa ?? cl.duePaisa ?? prev.duePaisa ?? 0),
           advancePaisa: Number(cl.advance_paisa ?? cl.advancePaisa ?? prev.advancePaisa ?? 0),
           expiresOn: cl.expiresOn ? String(cl.expiresOn) : prev.expiresOn ?? null,
@@ -603,7 +609,8 @@ export function RechargeModal({
               <div style={{ fontSize: 12, color: "var(--muted)" }}>
                 {t(lang, "subtotalAfterDiscLabel")}: <strong>{formatMoney(afterDiscountPaisa, lang)}</strong>
                 {vatPaisa > 0 ? ` · VAT (${formatNum(vatCfg.vatPercent, lang)}%): ${formatMoney(vatPaisa, lang)}` : ""}
-                {` · ${t(lang, "payableTotalLabel")}: `}<strong>{formatMoney(payableForMonthsPaisa, lang)}</strong>
+                {existingAdvPaisa > 0 ? ` · ${t(lang, "advanceBucketLabel")}: -${formatMoney(Math.min(existingAdvPaisa, payableForMonthsPaisa), lang)}` : ""}
+                {` · ${t(lang, "payableTotalLabel")}: `}<strong>{formatMoney(Math.max(0, payableForMonthsPaisa - existingAdvPaisa), lang)}</strong>
               </div>
             </div>
 

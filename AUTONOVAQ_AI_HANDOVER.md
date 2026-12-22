@@ -195,3 +195,11 @@
   - MAC clients default to `No MikroTik` (`Unknown`) on Add/Edit so they appear in `/mikrotik/` -> `Unknown Client` and can be Bulk Pushed (`/ip/dhcp-server/lease` + `/queue/simple`) to a MikroTik router later.
   - Lock/Unlock/Inactive/Expire toggles disable/enable the DHCP lease & Simple Queue on the assigned MikroTik; `pollRouterActiveSessions` updates MAC online status from `/ip/dhcp-server/lease/print`.
 - **Clients Table Compact Bulk Actions (`clients/page.tsx`):** Replaced the full-width bulk banner with a highlighted circular action button next to `+ Add Client` so row selection never shifts the table layout.
+
+### Client Profile Fix Pass (22 December 2026)
+- **Header PPPoE + Masked Password:** Added `Pass: ••••••` with Eye reveal (`password:reveal` -> Activity Log `client.password.revealed`) & Copy button in top profile header; kept Edit Client password masked (`type="password"`) by default.
+- **Confirmations & Trash:** Added in-app confirmation modal showing client name & PPPoE/MAC for **Move to Trash**, **Lock**, **Inactive**, **Line Off**, and **Session Clear**.
+- **Discount Cap & Payable Math:** Merchant discount cap uses client's package price (not `৳0`); `RechargeModal` shows `Payable = (Bill - Discount) + VAT - Advance`.
+- **Ticket Topics & Call End:** `GET /v1/merchant/tickets/topics` auto-seeds default SLA topics when empty; CTI Screen Pop adds `End Call` and auto-expires stale `ringing` calls after 45s.
+- **Bind MAC, MikroTik Re-sync, Outbox Queue Worker & Packages:** `POST /mac-bind` & `POST /push-secret` log results and report honest `pushed` / `queued_unreachable` / `no_router` status; added 8s background outbox worker loop (`processCommandQueueBatch`); added `speedPriceWarning` in `packages.ts` and fixed `50Mbps` (`৳750`) > `30Mbps` (`৳630`).
+- **Labels, Empty States & IP Log:** Humanized `Missing fields` (`Full Address, POP, Area, Location`), clean Connection Path labels, single `No live data` empty state, `open_sessions` included in `GET /ip-logs/client/:clientId`, consistent `Days (1–3)` and `Monthly Bill Day (1–31)`.

@@ -1679,6 +1679,12 @@ network.get("/ip-logs/client/:clientId", requirePermission("iplog.view"), async 
     SELECT id::text, host(assigned_ip) AS "assignedIp", host(public_ip) AS "publicIp",
            public_ip_mode AS "publicIpMode", mac_address AS "macAddress",
            router_name AS "routerName", olt_name AS "oltName", pon_port AS "ponPort",
+           started_at AS "startedAt", NULL::timestamptz AS "endedAt", 'active' AS "terminateCause", false AS archived
+    FROM open_sessions WHERE client_id = ${clientId}
+    UNION ALL
+    SELECT id::text, host(assigned_ip) AS "assignedIp", host(public_ip) AS "publicIp",
+           public_ip_mode AS "publicIpMode", mac_address AS "macAddress",
+           router_name AS "routerName", olt_name AS "oltName", pon_port AS "ponPort",
            started_at AS "startedAt", ended_at AS "endedAt", terminate_cause AS "terminateCause", false AS archived
     FROM ip_sessions WHERE client_id = ${clientId} AND ended_at IS NOT NULL
     UNION ALL

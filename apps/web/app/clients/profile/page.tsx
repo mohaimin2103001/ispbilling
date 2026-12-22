@@ -170,6 +170,14 @@ export default function ClientProfilePage() {
   const [profMenuUp, setProfMenuUp] = useState(false);
   const profMenuRef = useRef<HTMLDivElement | null>(null);
   const [callingNow, setCallingNow] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string;
+    detail: string;
+    url: string;
+    label: string;
+    body?: unknown;
+    method?: "POST" | "DELETE";
+  } | null>(null);
   const [subForm, setSubForm] = useState<{
     code: string; name: string; phone: string; address: string | null;
     pppoeUsername: string; packageName: string; displaySpeedMbps: number | null; pricePaisa: string;
@@ -331,7 +339,9 @@ export default function ClientProfilePage() {
     return () => document.removeEventListener("mousedown", onDown);
   }, [profMenuOpen]);
 
-  const maxDiscCap = Number((me as { maxDiscountPaisa?: number } | null)?.maxDiscountPaisa ?? 0);
+  const maxDiscCap = me?.role === "merchant"
+    ? Number(data?.client?.packagePricePaisa ?? 0)
+    : Number((me as { maxDiscountPaisa?: number } | null)?.maxDiscountPaisa ?? 0);
   const totalUsage = data ? data.usage.lifetimeBytes : 0;
   const dhakaToday = new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
   const dayLeft = data?.client?.expiresOn
@@ -367,11 +377,28 @@ export default function ClientProfilePage() {
 
   const quickPost = async (url: string, label: string, body?: unknown, method: "POST" | "DELETE" = "POST") => {
     try {
-      await api(url, { method, ...(body !== undefined ? { json: body } : {}) });
-      setNotice(`${label} ✓`);
+      const res = await api<{ pushStatus?: string; reasonKey?: string }>(url, {
+        method,
+        ...(body !== undefined ? { json: body } : {}),
+      });
+      if (res?.pushStatus === "queued_unreachable") {
+        setNotice(`${label}: ${lang === "bn" ? "MikroTik সংযোগ নেই — কিউতে রাখা হয়েছে (Unknown)" : "MikroTik unreachable — queued (Unknown)"}`);
+      } else if (res?.pushStatus === "no_router") {
+        setNotice(`${label}: ${lang === "bn" ? "সংরক্ষিত (কোনো MikroTik নেই)" : "Saved (No MikroTik assigned)"}`);
+      } else {
+        setNotice(`${label} ✓`);
+      }
       if (method === "DELETE") { router.push("/clients/"); return; }
       if (clientId) load(clientId);
     } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+  };
+
+  const formatMissingFieldLabel = (key: string) => {
+    if (key === "address") return t(lang, "addressLabel");
+    if (key === "popId") return t(lang, "popLabel");
+    if (key === "areaId") return t(lang, "areaLabel");
+    if (key === "location") return t(lang, "locationTitle");
+    return key;
   };
 
   const [backUrl, setBackUrl] = useState("/clients/");
@@ -443,7 +470,40 @@ export default function ClientProfilePage() {
                 <span>
                   {data.client.isMacUser
                     ? <>MAC: <code>{data.client.macAddress || "—"}</code></>
-                    : <>PPPoE: <code>{data.client.pppoeUsername}</code></>}
+                    : (
+                      <>
+                        PPPoE: <code>{data.client.pppoeUsername}</code>{" · "}
+                        Pass: <code>{revealedPass ?? "••••••"}</code>{" "}
+                        <button
+                          type="button"
+                          style={{ background: "none", border: 0, cursor: "pointer", padding: 0 }}
+                          title={t(lang, "revealPassBtn")}
+                          onClick={async () => {
+                            if (revealedPass) { setRevealedPass(null); return; }
+                            try {
+                              const res = await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" });
+                              setRevealedPass(res.password);
+                            } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                          }}
+                        >
+                          👁
+                        </button>{" "}
+                        <button
+                          type="button"
+                          style={{ background: "none", border: 0, cursor: "pointer", padding: 0 }}
+                          title={lang === "bn" ? "কপি" : "Copy"}
+                          onClick={async () => {
+                            try {
+                              const pw = revealedPass ?? (await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" })).password;
+                              await navigator.clipboard.writeText(pw);
+                              setNotice(`${t(lang, "pppoePassword")}: ${lang === "bn" ? "কপি হয়েছে" : "Copied"}`);
+                            } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                          }}
+                        >
+                          📋
+                        </button>
+                      </>
+                    )}
                 </span>
                 <span>· {t(lang, "phone")}: <strong>{data.client.phone}</strong></span>
                 {(() => {
@@ -483,7 +543,7 @@ export default function ClientProfilePage() {
               </div>
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
                 {t(lang, "completenessLabel")}: {formatNum(data.completeness.completenessPercent, lang)}%
-                {data.completeness.missingFields.length > 0 && ` · ${t(lang, "missingLabel")}: ${data.completeness.missingFields.join(", ")}`}
+                {data.completeness.missingFields.length > 0 && ` · ${t(lang, "missingLabel")}: ${data.completeness.missingFields.map(formatMissingFieldLabel).join(", ")}`}
               </div>
             </div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -501,16 +561,11 @@ export default function ClientProfilePage() {
                         ? String(data.client.macAddress ?? "")
                         : String(data.client.pppoeUsername ?? ""),
                     );
-                    setNewPppoePass(revealedPass ?? "");
-                    setShowNewPppoePass(true);
+                    setNewPppoePass("");
+                    setShowNewPppoePass(false);
                     setEditNotes(String(data.client.notes ?? ""));
                     setErr(null);
                     setActiveModal("edit");
-                    if (!data.client.isMacUser && !revealedPass) {
-                      api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" })
-                        .then((r) => setNewPppoePass(r.password ?? ""))
-                        .catch(() => {});
-                    }
                   }}
                 >
                   ✎ {t(lang, "editBtn")}
@@ -626,7 +681,13 @@ export default function ClientProfilePage() {
             }}>{t(lang, "advanceBucketLabel")}</button>
             <button type="button" className="sc-btn" onClick={() => { setAmt(""); setErr(null); setActiveModal("discount"); }}>{t(lang, "discountTitle")}</button>
             <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOnBtn"), { enabled: true })}>{t(lang, "lineOnBtn")}</button>
-            <button type="button" className="sc-btn" onClick={() => quickPost(`/v1/merchant/clients/${clientId}/line`, t(lang, "lineOffBtn"), { enabled: false })}>{t(lang, "lineOffBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => setConfirmAction({
+              title: t(lang, "lineOffBtn"),
+              detail: `${data.client.name} (${data.client.isMacUser ? data.client.macAddress : data.client.pppoeUsername}) — ${lang === "bn" ? "লাইনটি বন্ধ করা হবে এবং সক্রিয় সেশন ডিসকানেক্ট হবে।" : "This will turn the line OFF and disconnect active sessions."}`,
+              url: `/v1/merchant/clients/${clientId}/line`,
+              label: t(lang, "lineOffBtn"),
+              body: { enabled: false },
+            })}>{t(lang, "lineOffBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${clientId}&clientName=${encodeURIComponent(data.client.name)}&pppoe=${encodeURIComponent(data.client.pppoeUsername)}`)}>{t(lang, "createTicketBtn")}</button>
             <button type="button" className="sc-btn" onClick={openSubscriberForm}>{t(lang, "subscriberFormPrintBtn")}</button>
 
@@ -653,10 +714,36 @@ export default function ClientProfilePage() {
                   className={`action-menu-dropdown ${profMenuUp ? "open-up" : "open-down"}`}
                   style={{ display: "grid", gap: 4, padding: 10 }}
                 >
-                  <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); quickPost(`/v1/merchant/clients/${clientId}/${data.client.status === "blocked" ? "unlock" : "lock"}`, data.client.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")); }}>
+                  <button type="button" className="sc-btn" onClick={() => {
+                    setProfMenuOpen(false);
+                    const isBlocked = data.client.status === "blocked";
+                    if (isBlocked) {
+                      quickPost(`/v1/merchant/clients/${clientId}/unlock`, t(lang, "unlockBtn"));
+                    } else {
+                      setConfirmAction({
+                        title: t(lang, "lockBtn"),
+                        detail: `${data.client.name} (${data.client.isMacUser ? data.client.macAddress : data.client.pppoeUsername}) — ${lang === "bn" ? "ক্লায়েন্ট লক হবে (রিচার্জ ও ইন্টারনেট বন্ধ)।" : "Client will be Locked (recharge & internet blocked until unlocked)."}`,
+                        url: `/v1/merchant/clients/${clientId}/lock`,
+                        label: t(lang, "lockBtn"),
+                      });
+                    }
+                  }}>
                     {data.client.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")}
                   </button>
-                  <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); quickPost(`/v1/merchant/clients/${clientId}/${data.client.status === "inactive" ? "reactivate" : "inactive"}`, data.client.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")); }}>
+                  <button type="button" className="sc-btn" onClick={() => {
+                    setProfMenuOpen(false);
+                    const isInactive = data.client.status === "inactive";
+                    if (isInactive) {
+                      quickPost(`/v1/merchant/clients/${clientId}/reactivate`, t(lang, "reactivateBtn"));
+                    } else {
+                      setConfirmAction({
+                        title: t(lang, "inactiveBtn"),
+                        detail: `${data.client.name} (${data.client.isMacUser ? data.client.macAddress : data.client.pppoeUsername}) — ${lang === "bn" ? "ক্লায়েন্ট নিষ্ক্রিয় হবে এবং অটো-বিলিং বন্ধ থাকবে।" : "Client will be set Inactive and disabled on MikroTik."}`,
+                        url: `/v1/merchant/clients/${clientId}/inactive`,
+                        label: t(lang, "inactiveBtn"),
+                      });
+                    }
+                  }}>
                     {data.client.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")}
                   </button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setErr(null); setActiveModal("extend"); }}>{t(lang, "extendExpireBtn")}</button>
@@ -671,7 +758,16 @@ export default function ClientProfilePage() {
                       setActiveModal("package");
                     }}>{t(lang, "packageChangeBtn")}</button>
                   )}
-                  <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); quickPost("/v1/merchant/online/session-clear", t(lang, "sessionClearBtn"), { clientId }); }}>{t(lang, "sessionClearBtn")}</button>
+                  <button type="button" className="sc-btn" onClick={() => {
+                    setProfMenuOpen(false);
+                    setConfirmAction({
+                      title: t(lang, "sessionClearBtn"),
+                      detail: `${data.client.name} (${data.client.isMacUser ? data.client.macAddress : data.client.pppoeUsername}) — ${lang === "bn" ? "বর্তমান সেশন রিসেট/ডিসকানেক্ট করা হবে।" : "This will clear the active PPPoE session and reconnect the client."}`,
+                      url: "/v1/merchant/online/session-clear",
+                      label: t(lang, "sessionClearBtn"),
+                      body: { clientId },
+                    });
+                  }}>{t(lang, "sessionClearBtn")}</button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); quickPost(`/v1/merchant/clients/${clientId}/push-secret`, t(lang, "mikrotikResyncBtn")); }}>{t(lang, "mikrotikResyncBtn")}</button>
                   {canPerm("clients.edit.password") && (
                     <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setRevealedPass(null); setNewPppoePass(""); setErr(null); setActiveModal("password"); }}>{t(lang, "pppoePassBtn")}</button>
@@ -712,7 +808,16 @@ export default function ClientProfilePage() {
                     setActiveModal("hardware");
                   }}>{t(lang, "hardwareFiberBtnLabel")}</button>
                   <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setSmsBody(""); setErr(null); setActiveModal("sms"); }}>{t(lang, "sendSmsTitle")}</button>
-                  <button type="button" className="sc-btn" style={{ color: "var(--red)" }} onClick={() => { setProfMenuOpen(false); if (window.confirm(t(lang, "confirmTrashMsg"))) quickPost(`/v1/merchant/clients/${clientId}`, t(lang, "trashBtn"), undefined, "DELETE"); }}>{t(lang, "trashBtn")}</button>
+                  <button type="button" className="sc-btn" style={{ color: "var(--red)" }} onClick={() => {
+                    setProfMenuOpen(false);
+                    setConfirmAction({
+                      title: t(lang, "trashBtn"),
+                      detail: `${data.client.name} (${data.client.isMacUser ? data.client.macAddress : data.client.pppoeUsername}) — ${t(lang, "confirmTrashMsg")}`,
+                      url: `/v1/merchant/clients/${clientId}`,
+                      label: t(lang, "trashBtn"),
+                      method: "DELETE",
+                    });
+                  }}>{t(lang, "trashBtn")}</button>
                 </div>
               )}
             </div>
@@ -733,14 +838,9 @@ export default function ClientProfilePage() {
                         ? String(data.client.macAddress ?? "")
                         : String(data.client.pppoeUsername ?? ""),
                     );
-                    setNewPppoePass(revealedPass ?? "");
-                    setShowNewPppoePass(true);
+                    setNewPppoePass("");
+                    setShowNewPppoePass(false);
                     setHwFiber(data.client.fiberMetersUsed != null ? String(data.client.fiberMetersUsed) : "");
-                    if (!data.client.isMacUser && !revealedPass) {
-                      api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" })
-                        .then((r) => setNewPppoePass(r.password ?? ""))
-                        .catch(() => {});
-                    }
                     setHwOnuVendor(String(data.client.onuVendor ?? ""));
                     setHwOnuMac(String(data.client.onuMac ?? ""));
                     setHwRouterVendor(String(data.client.homeRouterVendor ?? ""));
@@ -755,15 +855,12 @@ export default function ClientProfilePage() {
                   {t(lang, "editBtn")}
                 </button>
               </div>
-              <p style={{ marginTop: 8 }}>
-                <strong>
-                  {data.client.isMacNoRouter
-                    ? "MAC"
-                    : data.connectionPath.routerName ?? t(lang, "noMikrotikBadge")}
-                </strong>{" "}
-                → <strong>{data.connectionPath.oltName ?? "—"}</strong> →{" "}
-                <strong>{data.connectionPath.ponPort ?? "—"}</strong> → <strong>{data.connectionPath.onuSerial ?? "—"}</strong>
-              </p>
+              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 13, marginTop: 8, marginBottom: 6 }}>
+                <span>MikroTik: <strong>{data.client.isMacNoRouter ? "MAC" : (data.connectionPath.routerName ?? t(lang, "noMikrotikBadge"))}</strong></span>
+                <span>OLT: <strong>{data.connectionPath.oltName ?? (lang === "bn" ? "সেট করা নেই" : "Not set")}</strong></span>
+                <span>PON: <strong>{data.connectionPath.ponPort ?? (lang === "bn" ? "সেট করা নেই" : "Not set")}</strong></span>
+                <span>ONU: <strong>{data.connectionPath.onuSerial ?? (lang === "bn" ? "সেট করা নেই" : "Not set")}</strong></span>
+              </div>
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 13, marginBottom: 6 }}>
                 {data.client.isMacUser ? (
                   <span>MAC: <code>{data.client.macAddress || "—"}</code></span>
@@ -928,7 +1025,7 @@ export default function ClientProfilePage() {
               <h3>{t(lang, "bandwidthUsageTitle")}</h3>
               {clientId && <div style={{ marginTop: 8 }}><LiveBandwidthChart clientId={clientId} lang={lang} /></div>}
               {totalUsage === 0 && (data.usage.lifetimeSessions ?? 0) === 0 && data.usage.liveRxBps == null && data.usage.liveTxBps == null ? (
-                <p style={{ color: "var(--muted)", marginTop: 10 }}>{t(lang, "noLiveDataMsg")}</p>
+                clientId ? null : <p style={{ color: "var(--muted)", marginTop: 10 }}>{t(lang, "noLiveDataMsg")}</p>
               ) : (
                 <>
                   <div style={{ display: "grid", gap: 6, marginTop: 10, fontSize: 13.5 }}>
@@ -1716,7 +1813,7 @@ export default function ClientProfilePage() {
               await quickPost("/v1/merchant/billing/cycle-change", t(lang, "billCycleBtn"), { clientId, newBillDay: Number(cycleDay), waiveGapCharge: waiveDiff });
               setActiveModal(null);
             }}>
-              <label>{t(lang, "dayOfMonthLabel")}<input type="number" min={1} max={28} required value={cycleDay} onChange={(e) => setCycleDay(e.target.value)} /></label>
+              <label>{t(lang, "dayOfMonthLabel")}<input type="number" min={1} max={31} required value={cycleDay} onChange={(e) => setCycleDay(e.target.value)} /></label>
               {me?.role === "merchant" && (
                 <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <input type="checkbox" checked={waiveDiff} onChange={(e) => setWaiveDiff(e.target.checked)} />
@@ -2109,6 +2206,32 @@ export default function ClientProfilePage() {
               <button type="button" className="sc-btn" onClick={() => setSubForm(null)}>{t(lang, "closeBtn")}</button>
               <button type="button" className="sc-btn primary" onClick={() => { if (typeof window !== "undefined") window.print(); }}>
                 {t(lang, "subscriberFormPrintBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {confirmAction && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(440px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>{confirmAction.title}</h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setConfirmAction(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <p style={{ fontSize: 13.5, lineHeight: 1.5, margin: "8px 0 16px" }}>{confirmAction.detail}</p>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              <button type="button" className="sc-btn" onClick={() => setConfirmAction(null)}>{t(lang, "cancel")}</button>
+              <button
+                type="button"
+                className="sc-btn primary"
+                style={confirmAction.method === "DELETE" ? { background: "var(--red)", borderColor: "var(--red)" } : undefined}
+                onClick={async () => {
+                  const act = confirmAction;
+                  setConfirmAction(null);
+                  await quickPost(act.url, act.label, act.body, act.method);
+                }}
+              >
+                {lang === "bn" ? "নিশ্চিত করুন" : "Confirm"}
               </button>
             </div>
           </div>

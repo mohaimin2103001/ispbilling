@@ -5,6 +5,7 @@ import {
   bulkPushClientsLive,
   classifyRouterErrorReason,
   createProfileOnRouterLive,
+  enqueue,
   fetchRouterProfilesLive,
   fetchRouterSyncPreviewLive,
   importSelectedRouterUsersLive,
@@ -336,11 +337,32 @@ mikrotik.post(
     const user = c.get("user");
     const clientId = c.req.param("id");
     const body = c.req.valid("json");
-    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
-      pushClientSecretLive(tx, user.tenantId, clientId, c.get("deps").kek, {
-        clearActiveSession: body?.clearActiveSession ?? false,
-      }),
-    ).catch(mapRouterOsHttpError);
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      let pushed = false;
+      let reasonKey: string | undefined;
+      let pushStatus: "pushed" | "queued_unreachable" | "no_router" = "no_router";
+      try {
+        const out = await pushClientSecretLive(tx, user.tenantId, clientId, c.get("deps").kek, {
+          clearActiveSession: body?.clearActiveSession ?? false,
+        });
+        pushed = out.pushed;
+        reasonKey = out.reasonKey;
+        pushStatus = out.pushed ? "pushed" : (out.reasonKey === "no_router_assigned" ? "no_router" : "queued_unreachable");
+      } catch (err) {
+        pushed = false;
+        reasonKey = err instanceof Error ? err.message : "router_unreachable";
+        pushStatus = "queued_unreachable";
+        await enqueue(tx, user.tenantId, "net.recreate_secret", { clientId, reason: "manual_resync_retry" });
+      }
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.mikrotik_resync",
+        entity: "client",
+        entityId: clientId,
+        diff: { pushed, pushStatus, reasonKey: reasonKey ?? null },
+      });
+      return { ok: true, pushed, pushStatus, reasonKey };
+    });
     return c.json(res);
   },
 );

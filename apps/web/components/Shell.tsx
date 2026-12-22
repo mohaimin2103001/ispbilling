@@ -1035,7 +1035,42 @@ function ShellInner({ children }: { children: ReactNode }) {
               <span className="pill green">📞 {screenPop.activeCall.status.toUpperCase()}</span>
               <strong>{formatNum(screenPop.activeCall.callerNumber, lang)}</strong>
             </div>
-            <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setDismissedCallId(screenPop.activeCall!.callId)}>×</button>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className="sc-btn"
+                style={{ padding: "2px 8px", fontSize: 11.5, color: "var(--red)", borderColor: "var(--red)" }}
+                onClick={async () => {
+                  const cid = screenPop.activeCall!.id;
+                  const cCallId = screenPop.activeCall!.callId;
+                  try {
+                    await api(`/v1/merchant/cti/calls/${cid}`, { method: "PATCH", json: { status: "completed" } });
+                  } catch { /* ignore */ }
+                  setDismissedCallId(cCallId);
+                  setScreenPop((prev) => (prev ? { ...prev, activeCall: null } : null));
+                }}
+              >
+                {lang === "bn" ? "কল শেষ" : "End Call"}
+              </button>
+              <button
+                type="button"
+                className="sc-btn"
+                style={{ padding: "2px 8px" }}
+                onClick={async () => {
+                  const cid = screenPop.activeCall!.id;
+                  const cCallId = screenPop.activeCall!.callId;
+                  if (screenPop.activeCall!.status === "ringing") {
+                    try {
+                      await api(`/v1/merchant/cti/calls/${cid}`, { method: "PATCH", json: { status: "no_answer" } });
+                    } catch { /* ignore */ }
+                  }
+                  setDismissedCallId(cCallId);
+                  setScreenPop((prev) => (prev ? { ...prev, activeCall: null } : null));
+                }}
+              >
+                ×
+              </button>
+            </div>
           </div>
           {screenPop.matches.length > 0 ? (
             <div style={{ display: "grid", gap: 6, fontSize: 13 }}>

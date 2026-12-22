@@ -1006,15 +1006,22 @@ clientsV2.post(
             router_mac_vendor = COALESCE(${vendor}, router_mac_vendor),
             version = version + 1
         WHERE id = ${id}`;
-      try { await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek); } catch { /* outbox */ }
+      let pushStatus: "pushed" | "queued_unreachable" | "no_router" = "no_router";
+      try {
+        const pushRes = await pushClientSecretLive(tx, user.tenantId, id, c.get("deps").kek);
+        pushStatus = pushRes.pushed ? "pushed" : (pushRes.reasonKey === "no_router_assigned" ? "no_router" : "queued_unreachable");
+      } catch {
+        pushStatus = "queued_unreachable";
+        await enqueue(tx, user.tenantId, "net.recreate_secret", { clientId: id, reason: "mac_bind_retry" });
+      }
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: b.bind ? "client.mac_bound" : "client.mac_unbound",
         entity: "client",
         entityId: id,
-        diff: { bind: b.bind, macAddress: targetMac, mode: nextMode },
+        diff: { bind: b.bind, macAddress: targetMac, mode: nextMode, pushStatus },
       });
-      return { ok: true, macBound: b.bind, macAddress: targetMac, macBindMode: nextMode };
+      return { ok: true, macBound: b.bind, macAddress: targetMac, macBindMode: nextMode, pushStatus };
     });
     return c.json(out);
   },

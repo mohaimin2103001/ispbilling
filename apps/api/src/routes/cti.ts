@@ -196,6 +196,13 @@ cti.get("/screen-pop/active", async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
   const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    // Auto-close stale ringing calls older than 45 seconds so RINGING popups never get stuck
+    await tx`
+      UPDATE call_logs
+      SET status = 'no_answer', ended_at = now()
+      WHERE tenant_id = ${user.tenantId}
+        AND status = 'ringing'
+        AND started_at < now() - interval '45 seconds'`;
     const { ownerIds } = await getResellerScopeIds(tx, user);
     const [activeCall] = await tx<{
       id: string;

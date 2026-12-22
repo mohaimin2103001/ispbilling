@@ -97,8 +97,22 @@ packages.post("/", requirePermission("packages.manage"), zValidator("json", pack
         ${b.burstConfig ? tx.json(b.burstConfig as unknown as never) : null}
       )
       RETURNING id`;
+    const [conflict] = await tx<{ name: string; real_speed_mbps: number; price_paisa: string }[]>`
+      SELECT name, real_speed_mbps, price_paisa::text
+      FROM packages
+      WHERE active = true
+        AND (
+          (real_speed_mbps < ${b.realSpeedMbps} AND price_paisa > ${takaToPaisa(b.priceTaka)})
+          OR (real_speed_mbps > ${b.realSpeedMbps} AND price_paisa < ${takaToPaisa(b.priceTaka)})
+        )
+      LIMIT 1`;
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "package.created", entity: "package", entityId: r!.id, diff: b });
-    return r!;
+    return {
+      ...r!,
+      ...(conflict ? {
+        speedPriceWarning: `Price sanity check: "${b.name}" (${b.realSpeedMbps} Mbps, ৳${b.priceTaka}) conflicts with "${conflict.name}" (${conflict.real_speed_mbps} Mbps, ৳${Math.round(Number(conflict.price_paisa) / 100)}). Higher speed should not be cheaper.`,
+      } : {}),
+    };
   }).catch((e: unknown) => {
     if (e && typeof e === "object" && "code" in e && e.code === "23505") throw new HTTPException(409, { message: "package name already exists" });
     throw e;
@@ -145,7 +159,22 @@ packages.patch("/:id", requirePermission("packages.manage"), zValidator("json", 
       entityId: id,
       diff: { ...b, appliedClients },
     });
-    return { ...(r as Record<string, unknown>), appliedClients };
+    const [conflict] = await tx<{ name: string; real_speed_mbps: number; price_paisa: string }[]>`
+      SELECT name, real_speed_mbps, price_paisa::text
+      FROM packages
+      WHERE active = true AND id <> ${id}
+        AND (
+          (real_speed_mbps < ${b.realSpeedMbps ?? (cur as any).real_speed_mbps} AND price_paisa > ${b.priceTaka !== undefined ? takaToPaisa(b.priceTaka) : Number((cur as any).price_paisa)})
+          OR (real_speed_mbps > ${b.realSpeedMbps ?? (cur as any).real_speed_mbps} AND price_paisa < ${b.priceTaka !== undefined ? takaToPaisa(b.priceTaka) : Number((cur as any).price_paisa)})
+        )
+      LIMIT 1`;
+    return {
+      ...(r as Record<string, unknown>),
+      appliedClients,
+      ...(conflict ? {
+        speedPriceWarning: `Price sanity check: higher speed should not be cheaper than "${conflict.name}" (${conflict.real_speed_mbps} Mbps, ৳${Math.round(Number(conflict.price_paisa) / 100)}).`,
+      } : {}),
+    };
   });
   return c.json(updated);
 });

@@ -130,7 +130,7 @@ export default function PackagesPage() {
     setSaving(true);
     setErr(null);
     try {
-      const res = await api<{ appliedClients?: number }>(`/v1/merchant/packages/${editPkg.id}`, {
+      const res = await api<{ appliedClients?: number; speedPriceWarning?: string }>(`/v1/merchant/packages/${editPkg.id}`, {
         method: "PATCH",
         json: {
           name: name.trim(),
@@ -143,11 +143,11 @@ export default function PackagesPage() {
           applyToExistingClients: applyToAllClients,
         },
       });
-      setMsg(
+      const baseMsg =
         applyToAllClients && (res.appliedClients ?? 0) > 0
           ? `${name} ✓ (${formatNum(res.appliedClients ?? 0, lang)} ${t(lang, "clients")})`
-          : `${name} ✓`,
-      );
+          : `${name} ✓`;
+      setMsg(res.speedPriceWarning ? `${baseMsg} — ⚠ ${res.speedPriceWarning}` : baseMsg);
       setEditPkg(null);
       load(routerFilter);
     } catch (ex) {

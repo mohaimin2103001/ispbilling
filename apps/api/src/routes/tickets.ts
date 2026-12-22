@@ -17,8 +17,36 @@ const mapErr = (e: Error) => {
 };
 
 tickets.get("/topics", requirePermission("tickets.view"), async (c) => {
-  const rows = await tenantTx(c.get("deps").sql, c.get("user"), (tx) =>
-    tx`SELECT id, name, team, sla_hours AS "slaHours", checklist_steps AS "checklistSteps", COALESCE(is_new_connection, false) AS "isNewConnection" FROM ticket_topics ORDER BY is_new_connection DESC, name`);
+  const user = c.get("user");
+  const rows = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    let existing = await tx`
+      SELECT id, name, team, sla_hours AS "slaHours", checklist_steps AS "checklistSteps",
+             COALESCE(is_new_connection, false) AS "isNewConnection"
+      FROM ticket_topics
+      ORDER BY is_new_connection DESC, name`;
+    if (existing.length === 0) {
+      const defaults = [
+        { name: "Line Down", team: "support", sla: 8, newConn: false },
+        { name: "Slow Speed", team: "support", sla: 24, newConn: false },
+        { name: "ONU/Router Problem", team: "support", sla: 12, newConn: false },
+        { name: "Billing", team: "support", sla: 48, newConn: false },
+        { name: "New Connection", team: "field", sla: 72, newConn: true },
+        { name: "Others", team: "support", sla: 24, newConn: false },
+      ];
+      for (const d of defaults) {
+        await tx`
+          INSERT INTO ticket_topics (tenant_id, name, team, sla_hours, checklist_steps, is_new_connection)
+          VALUES (${user.tenantId}, ${d.name}, ${d.team}, ${d.sla}, '[]'::jsonb, ${d.newConn})
+          ON CONFLICT DO NOTHING`;
+      }
+      existing = await tx`
+        SELECT id, name, team, sla_hours AS "slaHours", checklist_steps AS "checklistSteps",
+               COALESCE(is_new_connection, false) AS "isNewConnection"
+        FROM ticket_topics
+        ORDER BY is_new_connection DESC, name`;
+    }
+    return existing;
+  });
   return c.json({ items: rows });
 });
 

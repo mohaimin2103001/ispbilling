@@ -165,12 +165,9 @@ export function LiveBandwidthChart({ clientId, lang }: { clientId?: string | nul
 
   if (!latest || !latest.hasLiveData) {
     return (
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-          <h3 style={{ margin: 0 }}>{t(lang, "liveSseTitle")}</h3>
-          <span className="pill gray">{t(lang, "bwNoLiveData")}</span>
-        </div>
-        <p style={{ color: "var(--muted)", marginTop: 8, marginBottom: 0 }}>{t(lang, "bwNoLiveData")}</p>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "10px 12px", border: "1px solid var(--line)", borderRadius: 10, background: "var(--surface2)", marginBottom: 8 }}>
+        <span style={{ fontWeight: 600, fontSize: 13 }}>{t(lang, "liveSseTitle")}</span>
+        <span className="pill gray">{t(lang, "bwNoLiveData")}</span>
       </div>
     );
   }
