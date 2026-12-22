@@ -233,6 +233,7 @@ export async function pollRouterActiveSessions(
   let actives: Record<string, string>[];
   let pppLogs: Record<string, string>[] = [];
   let dhcpLeases: Record<string, string>[] = [];
+  let pppIfaces: Record<string, string>[] = [];
   const clients = await tx<{
     id: string;
     name: string;
@@ -286,6 +287,12 @@ export async function pollRouterActiveSessions(
       } catch {
         leases = [];
       }
+      let ifaces: Record<string, string>[] = [];
+      try {
+        ifaces = await api.command(["/interface/print", "?type=pppoe-in"]);
+      } catch {
+        ifaces = [];
+      }
       // Best-effort §6.3 CPU/RAM & §6.4 WAN ping telemetry
       try {
         const sysRes = await api.command(["/system/resource/print"]);
@@ -324,11 +331,12 @@ export async function pollRouterActiveSessions(
           }
         }
       } catch { /* ignore if ping restricted */ }
-      return { list: list.filter((a) => !kickIds.includes(a[".id"] ?? "")), logs, leases };
+      return { list: list.filter((a) => !kickIds.includes(a[".id"] ?? "")), logs, leases, ifaces };
     });
     actives = res.list;
     pppLogs = res.logs;
     dhcpLeases = res.leases;
+    pppIfaces = res.ifaces;
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const classified = classifyRouterErrorReason(e instanceof RouterOsError ? e.reasonKey : "unreachable", msg);
@@ -419,6 +427,16 @@ export async function pollRouterActiveSessions(
   let closed = 0;
   const today = dhakaToday(now);
 
+  const ifaceByUname = new Map<string, { rx: string; tx: string }>();
+  for (const inf of pppIfaces) {
+    const rawName = (inf["name"] ?? "").trim();
+    const m = rawName.match(/^<pppoe-(.+)>$/i);
+    const unameKey = (m ? m[1]! : rawName).toLowerCase();
+    const rx = (inf["rx-byte"] ?? "0").replace(/[^\d]/g, "") || "0";
+    const txB = (inf["tx-byte"] ?? "0").replace(/[^\d]/g, "") || "0";
+    if (unameKey) ifaceByUname.set(unameKey, { rx, tx: txB });
+  }
+
   for (const a of actives) {
     const uname = (a["name"] ?? "").trim();
     const ip = (a["address"] ?? "").trim();
@@ -429,8 +447,11 @@ export async function pollRouterActiveSessions(
     const cl = clientByName.get(uname.toLowerCase());
     const mac = a["caller-id"] ?? null;
     const routerSessionId = a[".id"] ?? null;
-    const upBytesStr = parseExactBytes(a, ["bytes-in", "rx-byte", "upload-bytes"]);
-    const downBytesStr = parseExactBytes(a, ["bytes-out", "tx-byte", "download-bytes"]);
+    const infCounters = ifaceByUname.get(uname.toLowerCase());
+    let upBytesStr = parseExactBytes(a, ["bytes-in", "rx-byte", "upload-bytes"]);
+    let downBytesStr = parseExactBytes(a, ["bytes-out", "tx-byte", "download-bytes"]);
+    if (upBytesStr === "0" && infCounters?.rx) upBytesStr = infCounters.rx;
+    if (downBytesStr === "0" && infCounters?.tx) downBytesStr = infCounters.tx;
     const upNum = Number(upBytesStr);
     const downNum = Number(downBytesStr);
 
@@ -690,4 +711,58 @@ export async function disconnectClientSession(
   }
 
   return { ok: true, closedCount: rows.length };
+}
+
+/**
+ * Sample live traffic directly from MikroTik `/interface/monitor-traffic` + `/interface/print`
+ * for an active client session and persist into `open_sessions` so SSE live-stream has real bps & bytes.
+ */
+export async function sampleClientLiveTraffic(
+  tx: Tx,
+  tenantId: string,
+  clientId: string,
+  kek: Buffer,
+): Promise<void> {
+  const rows = await tx<{
+    id: string;
+    router_id: string;
+    pppoe_username: string;
+    upload_bytes: string;
+    download_bytes: string;
+  }[]>`
+    SELECT os.id::text, os.router_id, os.pppoe_username,
+           os.upload_bytes::text, os.download_bytes::text
+    FROM open_sessions os
+    JOIN routers r ON r.id = os.router_id
+    WHERE os.tenant_id = ${tenantId}
+      AND os.client_id = ${clientId}::uuid
+      AND r.poll_reachable IS DISTINCT FROM FALSE`;
+  if (rows.length === 0) return;
+
+  for (const row of rows) {
+    try {
+      const conn = await getRouterConnectOpts(tx, tenantId, row.router_id, kek);
+      const ifaceName = `<pppoe-${row.pppoe_username}>`;
+      const sample = await withRouterOs(conn, async (api) => {
+        const mon = await api.command(["/interface/monitor-traffic", `=interface=${ifaceName}`, "=once="]).catch(() => []);
+        const inf = await api.command(["/interface/print", `?name=${ifaceName}`]).catch(() => []);
+        return { mon: mon[0] ?? null, inf: inf[0] ?? null };
+      });
+      const txBps = sample.mon ? Math.round(Number(sample.mon["rx-bits-per-second"] ?? 0)) : null;
+      const rxBps = sample.mon ? Math.round(Number(sample.mon["tx-bits-per-second"] ?? 0)) : null;
+      const upBytesStr = sample.inf ? ((sample.inf["rx-byte"] ?? "0").replace(/[^\d]/g, "") || "0") : null;
+      const downBytesStr = sample.inf ? ((sample.inf["tx-byte"] ?? "0").replace(/[^\d]/g, "") || "0") : null;
+
+      await tx`
+        UPDATE open_sessions
+        SET last_seen_at = now(),
+            rx_bps = COALESCE(${rxBps !== null && Number.isFinite(rxBps) ? rxBps : null}::bigint, rx_bps),
+            tx_bps = COALESCE(${txBps !== null && Number.isFinite(txBps) ? txBps : null}::bigint, tx_bps),
+            upload_bytes = CASE WHEN ${upBytesStr !== null} THEN GREATEST(upload_bytes, ${upBytesStr ?? "0"}::bigint) ELSE upload_bytes END,
+            download_bytes = CASE WHEN ${downBytesStr !== null} THEN GREATEST(download_bytes, ${downBytesStr ?? "0"}::bigint) ELSE download_bytes END
+        WHERE id = ${row.id}::bigint`;
+    } catch {
+      // Ignore transient router poll errors during SSE stream
+    }
+  }
 }

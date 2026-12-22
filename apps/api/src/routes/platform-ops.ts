@@ -1,4 +1,4 @@
-import { appendActivity, collectPaymentV2, enqueue, getEligiblePackagesForClient, tenantTx, type PaymentMethodV2 } from "@isp/db";
+import { appendActivity, collectPaymentV2, enqueue, getEligiblePackagesForClient, sampleClientLiveTraffic, tenantTx, type PaymentMethodV2 } from "@isp/db";
 import { dhakaToday, matchTransfer, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -811,6 +811,9 @@ platformOps.get("/bandwidth/live-stream", requirePermission("bandwidth.view"), a
     });
 
     for (let tick = 0; tick < 20 && !aborted; tick++) {
+      if (clientId) {
+        await tenantTx(sql, user, (tx) => sampleClientLiveTraffic(tx, user.tenantId, clientId, c.get("deps").kek)).catch(() => {});
+      }
       const rows = await tenantTx(sql, user, (tx) => tx<{
         id: string;
         clientId: string | null;
