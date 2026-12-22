@@ -93,6 +93,7 @@ interface ProfileResponse {
     lifetimeSessions?: number;
     liveRxBps?: number | null;
     liveTxBps?: number | null;
+    dailyUsage?: { day: string; uploadBytes: number; downloadBytes: number }[];
   };
   clientNotes: NoteItem[];
   eligiblePackages?: { id: string; name: string; pricePaisa: string | number; realSpeedMbps?: number; displaySpeedMbps?: number }[];
@@ -100,9 +101,20 @@ interface ProfileResponse {
   opticalHistory?: { granularity: string; rxPowerDbm: number | null; txPowerDbm: number | null; recordedAt: string }[];
   money: { billPaisa: number; duePaisa: number; advancePaisa: number };
   googleMapsUrl: string | null;
-  sessionState: { state: string; lastLogoutAt?: string | null; terminateCause?: string | null; probableReasonKey?: string };
-  onu?: { disabledOnOlt?: boolean; oltName?: string | null; ponPort?: string | null } | null;
+  sessionState: { state: string; lastLogoutAt?: string | null; terminateCause?: string | null; probableReasonKey?: string; assignedIp?: string | null };
+  onu?: {
+    disabledOnOlt?: boolean;
+    oltName?: string | null;
+    ponPort?: string | null;
+    onuIndex?: number | null;
+    macAddress?: string | null;
+    serialNumber?: string | null;
+    status?: string;
+    rxPowerDbm?: number | null;
+    txPowerDbm?: number | null;
+  } | null;
   payments: PaymentItem[];
+  ledger?: { id: string; kind: string; title: string; amountPaisa: number; direction: string; methodOrRef: string | null; ts: string }[];
   rechargedMonths?: string[];
   tickets?: ClientTicketItem[];
   navigation: { prevId: string | null; nextId: string | null };
@@ -179,9 +191,14 @@ export default function ClientProfilePage() {
     method?: "POST" | "DELETE";
   } | null>(null);
   const [subForm, setSubForm] = useState<{
-    code: string; name: string; phone: string; address: string | null;
-    pppoeUsername: string; packageName: string; displaySpeedMbps: number | null; pricePaisa: string;
+    code: string; name: string; phone: string; altPhone?: string | null; email?: string | null;
+    address: string | null; division?: string | null; district?: string | null; thana?: string | null;
+    pppoeUsername: string; isMacUser?: boolean; macAddress?: string | null; staticIp?: string | null;
+    nidLast4?: string | null; connectionDate?: string | null; popName?: string | null;
+    zoneName?: string | null; areaName?: string | null; ispName?: string | null;
+    packageName: string; displaySpeedMbps: number | null; pricePaisa: string;
   } | null>(null);
+  const [formKind, setFormKind] = useState<"subscriber" | "btrc">("subscriber");
 
   // Hardware / Fiber / Identity Edit Modal (Part 8, 12, 14)
   const [hwFiber, setHwFiber] = useState("");
@@ -364,11 +381,12 @@ export default function ClientProfilePage() {
       setCallingNow(false);
     }
   };
-  const openSubscriberForm = async () => {
+  const openSubscriberForm = async (kind: "subscriber" | "btrc" = "subscriber") => {
     if (!clientId) return;
     setErr(null);
     try {
       const r = await api<{ formType: string; subscriber: NonNullable<typeof subForm> }>(`/v1/merchant/clients/${clientId}/subscriber-form`);
+      setFormKind(kind);
       setSubForm(r.subscriber);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
@@ -525,6 +543,22 @@ export default function ClientProfilePage() {
                 <button type="button" className="sc-btn" style={{ padding: "3px 10px", minHeight: 28, fontSize: 12 }} disabled={callingNow} onClick={triggerClickToCall}>
                   📞 {callingNow ? "..." : t(lang, "clickToCallBtn")}
                 </button>
+                {(() => {
+                  const rawDigits = String(data.client.phone ?? "").replace(/\D/g, "");
+                  if (!rawDigits) return null;
+                  const waNum = rawDigits.startsWith("880") ? rawDigits : rawDigits.startsWith("0") ? `88${rawDigits}` : `880${rawDigits}`;
+                  return (
+                    <a
+                      className="sc-btn"
+                      style={{ padding: "3px 10px", minHeight: 28, fontSize: 12, textDecoration: "none", background: "#16a34a", color: "#fff", borderColor: "#16a34a" }}
+                      href={`https://wa.me/${waNum}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      💬 WhatsApp
+                    </a>
+                  );
+                })()}
                 {(data.client.latitude != null && data.client.longitude != null) || data.client.googleMapsLink || data.googleMapsUrl ? (
                   <a
                     className="sc-btn"
@@ -689,7 +723,13 @@ export default function ClientProfilePage() {
               body: { enabled: false },
             })}>{t(lang, "lineOffBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${clientId}&clientName=${encodeURIComponent(data.client.name)}&pppoe=${encodeURIComponent(data.client.pppoeUsername)}`)}>{t(lang, "createTicketBtn")}</button>
-            <button type="button" className="sc-btn" onClick={openSubscriberForm}>{t(lang, "subscriberFormPrintBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => openSubscriberForm("subscriber")}>{t(lang, "subscriberFormPrintBtn")}</button>
+            <button type="button" className="sc-btn" onClick={() => openSubscriberForm("btrc")}>
+              📄 {lang === "bn" ? "BTRC ফর্ম (প্রিন্ট PDF)" : "BTRC Form (Print PDF)"}
+            </button>
+            <button type="button" className="sc-btn" onClick={() => document.getElementById("section-ledger")?.scrollIntoView({ behavior: "smooth" })}>
+              📒 {lang === "bn" ? "লেজার" : "Ledger"}
+            </button>
 
             <div style={{ position: "relative", marginLeft: "auto" }}>
               <button
@@ -894,8 +934,52 @@ export default function ClientProfilePage() {
                 <div>{t(lang, "homeRouterVendorLabel")}: <strong>{data.client.routerMacVendor || data.client.homeRouterVendor || "—"}</strong></div>
                 <div>{t(lang, "routerMacCol")}: <code>{data.client.lastCallerIdMac || "—"}</code></div>
                 <div>{t(lang, "homeRouterRemoteIpLabel")}: <code>{data.client.homeRouterRemoteIp || "—"}</code></div>
+                {data.sessionState?.assignedIp && (
+                  <div>{lang === "bn" ? "সক্রিয় IP" : "Session IP"}: <code>{data.sessionState.assignedIp}</code></div>
+                )}
                 <div>{t(lang, "fiberMetersLabel")}: <strong>{data.client.fiberMetersUsed != null ? `${formatNum(Number(data.client.fiberMetersUsed), lang)} m` : "—"}</strong></div>
+                <div>{lang === "bn" ? "TX পাওয়ার (dBm)" : "Tx Power (dBm)"}: <strong>{data.onu?.txPowerDbm != null ? `${formatNum(data.onu.txPowerDbm, lang)} dBm` : "—"}</strong></div>
               </div>
+              {/* EPON / OLT Hardware Details */}
+              <div style={{ marginTop: 8, marginBottom: 10, padding: "8px 10px", borderRadius: 8, background: "var(--bg)", border: "1px solid var(--line)", fontSize: 12.5 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                  <strong>{lang === "bn" ? "EPON / OLT তথ্য" : "EPON / OLT Info"}</strong>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    {data.onu?.disabledOnOlt && <span className="pill red">{t(lang, "disabledOnOltBadge")}</span>}
+                    <Link href="/olt/" style={{ fontSize: 12 }}>{lang === "bn" ? "OLT পেজে যান →" : "Open OLT →"}</Link>
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", color: "var(--muted)" }}>
+                  <span>OLT: <strong style={{ color: "var(--fg)" }}>{data.onu?.oltName ?? data.connectionPath.oltName ?? "—"}</strong></span>
+                  <span>PON: <strong style={{ color: "var(--fg)" }}>{data.onu?.ponPort ?? data.connectionPath.ponPort ?? "—"}</strong></span>
+                  <span>ONU: <strong style={{ color: "var(--fg)" }}>{data.onu?.onuIndex != null ? `#${data.onu.onuIndex}` : "—"}</strong></span>
+                  <span>Serial/MAC: <code style={{ color: "var(--fg)" }}>{data.onu?.serialNumber || data.onu?.macAddress || data.client.onuMac || "—"}</code></span>
+                  {data.onu?.status && <span>Status: <strong style={{ color: "var(--fg)" }}>{data.onu.status}</strong></span>}
+                </div>
+              </div>
+              {/* One-Click Client Router Login */}
+              {(() => {
+                const targetIp = data.client.homeRouterRemoteIp || data.sessionState?.assignedIp;
+                return (
+                  <div style={{ marginBottom: 10, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    {targetIp ? (
+                      <a
+                        className="sc-btn primary"
+                        style={{ fontSize: 12, textDecoration: "none" }}
+                        href={String(targetIp).startsWith("http") ? String(targetIp) : `http://${targetIp}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        🌐 {lang === "bn" ? `রাউটার লগইন (${targetIp})` : `Router Login (${targetIp})`}
+                      </a>
+                    ) : (
+                      <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                        🌐 {lang === "bn" ? "রাউটার লগইন: রিমোট বা সেশন IP পাওয়া যায়নি" : "Router Login: No remote or active session IP"}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
               {(() => {
                 const rawRx = data.connectionPath.rxPowerDbm;
                 const validRx = rawRx != null && Number.isFinite(rawRx) && rawRx <= 0 && rawRx >= -50;
@@ -1020,41 +1104,71 @@ export default function ClientProfilePage() {
           </div>
 
           <div className="grid-2" style={{ marginTop: 16 }}>
-            {/* Bandwidth Usage (Real-Time SSE + Monthly Totals using unified 1024^3 GB conversion) */}
+            {/* Bandwidth Usage (Real-Time SSE + 14-Day SVG Graph + Monthly Totals) */}
             <div className="card">
               <h3>{t(lang, "bandwidthUsageTitle")}</h3>
               {clientId && <div style={{ marginTop: 8 }}><LiveBandwidthChart clientId={clientId} lang={lang} /></div>}
-              {totalUsage === 0 && (data.usage.lifetimeSessions ?? 0) === 0 && data.usage.liveRxBps == null && data.usage.liveTxBps == null ? (
-                clientId ? null : <p style={{ color: "var(--muted)", marginTop: 10 }}>{t(lang, "noLiveDataMsg")}</p>
-              ) : (
-                <>
-                  <div style={{ display: "grid", gap: 6, marginTop: 10, fontSize: 13.5 }}>
-                    {(data.usage.liveRxBps != null || data.usage.liveTxBps != null) && (
-                      <div>
-                        <strong>{t(lang, "bwLiveTrafficTitle")}:</strong>{" "}
-                        Download {data.usage.liveRxBps != null ? `${formatNum(Math.round(data.usage.liveRxBps / 1000), lang)} Kbps` : "—"} ·{" "}
-                        Upload {data.usage.liveTxBps != null ? `${formatNum(Math.round(data.usage.liveTxBps / 1000), lang)} Kbps` : "—"}
-                      </div>
-                    )}
-                    <div><strong>{t(lang, "thisMonthLabel")}:</strong> Upload {formatBytes(data.usage.thisMonthUploadBytes, lang)} · Download {formatBytes(data.usage.thisMonthDownloadBytes, lang)}</div>
-                    <div><strong>{t(lang, "lastMonthLabel")}:</strong> Upload {formatBytes(data.usage.lastMonthUploadBytes, lang)} · Download {formatBytes(data.usage.lastMonthDownloadBytes, lang)}</div>
-                    <div><strong>{t(lang, "lifetimeLabel")}:</strong> Upload {formatBytes(data.usage.lifetimeUploadBytes, lang)} · Download {formatBytes(data.usage.lifetimeDownloadBytes, lang)}</div>
-                  </div>
-                  {totalUsage > 0 && (
-                    <div className="bars" style={{ marginTop: 12, height: 80 }}>
-                      {[
-                        { lbl: t(lang, "thisMonthLabel"), v: data.usage.thisMonthBytes },
-                        { lbl: t(lang, "lastMonthLabel"), v: data.usage.lastMonthBytes },
-                        { lbl: t(lang, "lifetimeLabel"), v: data.usage.lifetimeBytes },
-                      ].map((b) => (
-                        <div key={b.lbl} style={{ flex: 1 }}>
-                          <div className="bar" style={{ height: `${Math.max(8, (b.v / totalUsage) * 70)}px` }} />
-                          <div className="bar-label">{b.lbl}</div>
-                        </div>
-                      ))}
+              {/* 14-Day Daily Usage Bar Chart */}
+              {(() => {
+                const days = data.usage.dailyUsage ?? [];
+                const maxDayBytes = Math.max(1, ...days.map((d) => (d.downloadBytes || 0) + (d.uploadBytes || 0)));
+                if (days.length === 0) return null;
+                return (
+                  <div style={{ marginTop: 12, padding: "10px 12px", borderRadius: 8, background: "var(--bg)", border: "1px solid var(--line)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, marginBottom: 6 }}>
+                      <strong>{lang === "bn" ? "দৈনিক ব্যবহার (শেষ ১৪ দিন)" : "Daily Usage (Last 14 Days)"}</strong>
+                      <span style={{ color: "var(--muted)" }}>
+                        <span style={{ color: "#2563eb" }}>■</span> {lang === "bn" ? "ডাউনলোড" : "Down"}{" "}
+                        <span style={{ color: "#16a34a" }}>■</span> {lang === "bn" ? "আপলোড" : "Up"}
+                      </span>
                     </div>
-                  )}
-                </>
+                    <div style={{ display: "flex", alignItems: "flex-end", gap: 4, height: 84, paddingTop: 6 }}>
+                      {days.map((d) => {
+                        const dlH = Math.round(((d.downloadBytes || 0) / maxDayBytes) * 62);
+                        const ulH = Math.round(((d.uploadBytes || 0) / maxDayBytes) * 62);
+                        return (
+                          <div
+                            key={d.day}
+                            style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 2 }}
+                            title={`${d.day} · ↓ ${formatBytes(d.downloadBytes, lang)} · ↑ ${formatBytes(d.uploadBytes, lang)}`}
+                          >
+                            <div style={{ display: "flex", alignItems: "flex-end", gap: 1, height: 64, width: "100%", justifyContent: "center" }}>
+                              <div style={{ width: "42%", minHeight: 2, height: `${Math.max(2, dlH)}px`, background: "#2563eb", borderRadius: "2px 2px 0 0" }} />
+                              <div style={{ width: "42%", minHeight: 2, height: `${Math.max(2, ulH)}px`, background: "#16a34a", borderRadius: "2px 2px 0 0" }} />
+                            </div>
+                            <span style={{ fontSize: 9, color: "var(--muted)" }}>{d.day.slice(8, 10)}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+              <div style={{ display: "grid", gap: 6, marginTop: 10, fontSize: 13.5 }}>
+                {(data.usage.liveRxBps != null || data.usage.liveTxBps != null) && (
+                  <div>
+                    <strong>{t(lang, "bwLiveTrafficTitle")}:</strong>{" "}
+                    Download {data.usage.liveRxBps != null ? `${formatNum(Math.round(data.usage.liveRxBps / 1000), lang)} Kbps` : "—"} ·{" "}
+                    Upload {data.usage.liveTxBps != null ? `${formatNum(Math.round(data.usage.liveTxBps / 1000), lang)} Kbps` : "—"}
+                  </div>
+                )}
+                <div><strong>{t(lang, "thisMonthLabel")}:</strong> Upload {formatBytes(data.usage.thisMonthUploadBytes, lang)} · Download {formatBytes(data.usage.thisMonthDownloadBytes, lang)}</div>
+                <div><strong>{t(lang, "lastMonthLabel")}:</strong> Upload {formatBytes(data.usage.lastMonthUploadBytes, lang)} · Download {formatBytes(data.usage.lastMonthDownloadBytes, lang)}</div>
+                <div><strong>{t(lang, "lifetimeLabel")}:</strong> Upload {formatBytes(data.usage.lifetimeUploadBytes, lang)} · Download {formatBytes(data.usage.lifetimeDownloadBytes, lang)}</div>
+              </div>
+              {totalUsage > 0 && (
+                <div className="bars" style={{ marginTop: 12, height: 80 }}>
+                  {[
+                    { lbl: t(lang, "thisMonthLabel"), v: data.usage.thisMonthBytes },
+                    { lbl: t(lang, "lastMonthLabel"), v: data.usage.lastMonthBytes },
+                    { lbl: t(lang, "lifetimeLabel"), v: data.usage.lifetimeBytes },
+                  ].map((b) => (
+                    <div key={b.lbl} style={{ flex: 1 }}>
+                      <div className="bar" style={{ height: `${Math.max(8, (b.v / totalUsage) * 70)}px` }} />
+                      <div className="bar-label">{b.lbl}</div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
 
@@ -1219,6 +1333,58 @@ export default function ClientProfilePage() {
                     );
                   })}
                   {data.payments.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Client Financial Ledger (Bill / Due / Advance only — no Balance column) */}
+          <div className="card" id="section-ledger" style={{ marginTop: 16 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <h3 style={{ margin: 0 }}>{lang === "bn" ? "ক্লায়েন্ট লেজার (সম্পূর্ণ হিসাব)" : "Client Ledger"}</h3>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12.5 }}>
+                <span className="pill gray">{t(lang, "billBucketLabel")}: <strong>{formatMoney(data.money.billPaisa, lang)}</strong></span>
+                <span className="pill red">{t(lang, "dueBucketLabel")}: <strong>{formatMoney(data.money.duePaisa, lang)}</strong></span>
+                <span className="pill green">{t(lang, "advanceBucketLabel")}: <strong>{formatMoney(data.money.advancePaisa, lang)}</strong></span>
+              </div>
+            </div>
+            <div className="table-wrap" style={{ marginTop: 10 }}>
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>{t(lang, "dateCol")}</th>
+                    <th>{lang === "bn" ? "ধরন" : "Type"}</th>
+                    <th>{lang === "bn" ? "বিবরণ" : "Description"}</th>
+                    <th>{lang === "bn" ? "মাধ্যম / রেফারেন্স" : "Method / Ref"}</th>
+                    <th>{lang === "bn" ? "বিল / ডেবিট" : "Charge (Debit)"}</th>
+                    <th>{lang === "bn" ? "জমা / ক্রেডিট" : "Paid / Discount (Credit)"}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(data.ledger ?? []).length === 0 ? (
+                    <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>
+                  ) : (data.ledger ?? []).map((entry) => (
+                    <tr key={`${entry.kind}-${entry.id}`}>
+                      <td>{formatDateTime(entry.ts, lang)}</td>
+                      <td>
+                        <span className={`pill ${entry.kind === "invoice" ? "amber" : entry.kind === "discount" ? "blue" : "green"}`}>
+                          {entry.kind === "invoice"
+                            ? (lang === "bn" ? "ইনভয়েস" : "Invoice")
+                            : entry.kind === "discount"
+                              ? (lang === "bn" ? "ডিসকাউন্ট" : "Discount")
+                              : (lang === "bn" ? "পেমেন্ট" : "Payment")}
+                        </span>
+                      </td>
+                      <td>{entry.title}</td>
+                      <td>{entry.methodOrRef || "—"}</td>
+                      <td style={{ color: entry.direction === "debit" ? "var(--red)" : undefined }}>
+                        {entry.direction === "debit" ? formatMoney(entry.amountPaisa, lang) : "—"}
+                      </td>
+                      <td style={{ color: entry.direction === "credit" ? "var(--green-600)" : undefined }}>
+                        {entry.direction === "credit" ? formatMoney(entry.amountPaisa, lang) : "—"}
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -2183,29 +2349,67 @@ export default function ClientProfilePage() {
 
       {subForm && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(640px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" style={{ width: "min(680px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "subscriberFormTitle")}</h3>
+              <h3 style={{ margin: 0 }}>
+                {formKind === "btrc"
+                  ? (lang === "bn" ? "BTRC গ্রাহক নিবন্ধন ফর্ম (KYC)" : "BTRC Subscriber Registration Form (KYC)")
+                  : t(lang, "subscriberFormTitle")}
+              </h3>
               <button type="button" className="sc-btn" onClick={() => setSubForm(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
             <div id="subscriber-form-printable" style={{ border: "1px solid var(--line)", borderRadius: 10, padding: 16, display: "grid", gap: 8, background: "var(--surface2)" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--line)", paddingBottom: 8 }}>
-                <strong>AutoNovaQ ISP — {t(lang, "subscriberFormTitle")}</strong>
+                <div>
+                  <strong>
+                    {formKind === "btrc"
+                      ? `${subForm.ispName || "AutoNovaQ ISP"} — ${lang === "bn" ? "BTRC গ্রাহক নিবন্ধন (KYC)" : "BTRC Subscriber Registration (KYC)"}`
+                      : `AutoNovaQ ISP — ${t(lang, "subscriberFormTitle")}`}
+                  </strong>
+                  {formKind === "btrc" && (
+                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                      {lang === "bn" ? "বাংলাদেশ টেলিযোগাযোগ নিয়ন্ত্রণ কমিশন নির্দেশিকা অনুযায়ী" : "As per Bangladesh Telecommunication Regulatory Commission (BTRC) Guidelines"}
+                    </div>
+                  )}
+                </div>
                 <code>{formatNum(subForm.code, lang)}</code>
               </div>
               <div className="wiz-grid">
                 <div>{t(lang, "nameCol")}: <strong>{subForm.name}</strong></div>
                 <div>{t(lang, "phone")}: <strong>{formatNum(subForm.phone, lang)}</strong></div>
-                <div>PPPoE: <code>{subForm.pppoeUsername}</code></div>
+                {formKind === "btrc" && (
+                  <>
+                    <div>{lang === "bn" ? "বিকল্প মোবাইল" : "Alt Phone"}: <strong>{subForm.altPhone ? formatNum(subForm.altPhone, lang) : "—"}</strong></div>
+                    <div>{lang === "bn" ? "ইমেইল" : "Email"}: <strong>{subForm.email ?? "—"}</strong></div>
+                    <div>{lang === "bn" ? "সংযোগের তারিখ" : "Connection Date"}: <strong>{subForm.connectionDate ? formatDisplayDate(subForm.connectionDate, lang) : "—"}</strong></div>
+                    <div>{lang === "bn" ? "NID (শেষ ৪ সংখ্যা)" : "NID (Last 4)"}: <strong>{subForm.nidLast4 ? `****${subForm.nidLast4}` : "—"}</strong></div>
+                  </>
+                )}
+                <div>{subForm.isMacUser ? "MAC" : "PPPoE"}: <code>{subForm.isMacUser ? (subForm.macAddress || "—") : subForm.pppoeUsername}</code></div>
+                {formKind === "btrc" && (
+                  <div>{lang === "bn" ? "স্ট্যাটিক IP" : "Static IP"}: <code>{subForm.staticIp || "Dynamic / PPPoE"}</code></div>
+                )}
                 <div>{t(lang, "packageLabel")}: <strong>{subForm.packageName} ({subForm.displaySpeedMbps ? `${formatNum(subForm.displaySpeedMbps, lang)} Mbps` : "—"})</strong></div>
                 <div>{t(lang, "monthlyBillLabel")}: <strong>{formatMoney(subForm.pricePaisa, lang)}</strong></div>
+                {formKind === "btrc" && (
+                  <>
+                    <div>POP / Zone / Area: <strong>{[subForm.popName, subForm.zoneName, subForm.areaName].filter(Boolean).join(" / ") || "—"}</strong></div>
+                    <div>{lang === "bn" ? "বিভাগ / জেলা / থানা" : "Division / District / Thana"}: <strong>{[subForm.division, subForm.district, subForm.thana].filter(Boolean).join(" / ") || "—"}</strong></div>
+                  </>
+                )}
                 <div>{t(lang, "addressLabel")}: <strong>{subForm.address ?? "—"}</strong></div>
               </div>
+              {formKind === "btrc" && (
+                <div style={{ display: "flex", justifyContent: "space-between", marginTop: 18, paddingTop: 12, borderTop: "1px dashed var(--line)", fontSize: 12 }}>
+                  <span>{lang === "bn" ? "গ্রাহকের স্বাক্ষর: ____________________" : "Subscriber Signature: ____________________"}</span>
+                  <span>{lang === "bn" ? "অনুমোদিত স্বাক্ষর: ____________________" : "Authorized Signature: ____________________"}</span>
+                </div>
+              )}
             </div>
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
               <button type="button" className="sc-btn" onClick={() => setSubForm(null)}>{t(lang, "closeBtn")}</button>
               <button type="button" className="sc-btn primary" onClick={() => { if (typeof window !== "undefined") window.print(); }}>
-                {t(lang, "subscriberFormPrintBtn")}
+                {formKind === "btrc" ? (lang === "bn" ? "BTRC ফর্ম (প্রিন্ট PDF)" : "BTRC Form (Print PDF)") : t(lang, "subscriberFormPrintBtn")}
               </button>
             </div>
           </div>

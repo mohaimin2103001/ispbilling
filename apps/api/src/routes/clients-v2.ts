@@ -692,9 +692,45 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       FROM bandwidth_daily_aggregates
       WHERE client_id = ${id}`;
 
-    const [liveSess] = await tx<{ rxBps: string | null; txBps: string | null }[]>`
-      SELECT rx_bps::text AS "rxBps", tx_bps::text AS "txBps"
+    const [liveSess] = await tx<{ rxBps: string | null; txBps: string | null; assignedIp: string | null }[]>`
+      SELECT rx_bps::text AS "rxBps", tx_bps::text AS "txBps", host(assigned_ip) AS "assignedIp"
       FROM open_sessions WHERE client_id = ${id} ORDER BY last_seen_at DESC LIMIT 1`;
+
+    const dailyUsage = (await tx<{ day: string; uploadBytes: string; downloadBytes: string }[]>`
+      SELECT to_char(day, 'YYYY-MM-DD') AS day,
+             COALESCE(upload_bytes, 0)::text AS "uploadBytes",
+             COALESCE(download_bytes, 0)::text AS "downloadBytes"
+      FROM bandwidth_daily_aggregates
+      WHERE client_id = ${id}
+      ORDER BY day DESC LIMIT 14`).reverse();
+
+    const ledger = await tx<{
+      id: string;
+      kind: string;
+      title: string;
+      amountPaisa: string;
+      direction: string;
+      methodOrRef: string | null;
+      ts: string;
+    }[]>`
+      SELECT ('inv:' || i.id::text) AS id, 'invoice' AS kind,
+             ('Bill ' || to_char(i.period, 'YYYY-MM')) AS title,
+             i.total_paisa::text AS "amountPaisa", 'debit' AS direction,
+             COALESCE(i.invoice_no, i.status) AS "methodOrRef", i.created_at::text AS ts
+      FROM invoices i WHERE i.client_id = ${id} AND i.status <> 'void'
+      UNION ALL
+      SELECT ('pay:' || p.id::text) AS id, 'payment' AS kind,
+             COALESCE('Payment ' || p.billing_month, 'Payment') AS title,
+             p.amount_paisa::text AS "amountPaisa", 'credit' AS direction,
+             COALESCE(p.receipt_no, p.trx_id, p.method::text) AS "methodOrRef", p.received_at::text AS ts
+      FROM payments p WHERE p.client_id = ${id} AND COALESCE(p.is_reversed, false) = false
+      UNION ALL
+      SELECT ('disc:' || d.id::text) AS id, 'discount' AS kind,
+             ('Discount (' || d.discount_type || ')') AS title,
+             d.amount_paisa::text AS "amountPaisa", 'credit' AS direction,
+             d.reason AS "methodOrRef", d.created_at::text AS ts
+      FROM client_discounts d WHERE d.client_id = ${id}
+      ORDER BY ts DESC LIMIT 100`;
 
     const clientNotes = await tx<{
       id: string;
@@ -777,7 +813,14 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         lifetimeSessions: Number(usageRow?.life_sessions ?? 0),
         liveRxBps: liveSess?.rxBps != null ? Number(liveSess.rxBps) : null,
         liveTxBps: liveSess?.txBps != null ? Number(liveSess.txBps) : null,
+        dailyUsage: dailyUsage.map((d) => ({
+          day: d.day,
+          uploadBytes: Number(d.uploadBytes || 0),
+          downloadBytes: Number(d.downloadBytes || 0),
+        })),
       },
+      assignedIp: liveSess?.assignedIp ?? null,
+      ledger: ledger.map((l) => ({ ...l, amountPaisa: Number(l.amountPaisa || 0) })),
       clientNotes,
       billPaisa: String(cl["clientType"]) === "free"
         ? 0
@@ -805,9 +848,10 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
   const isOnline = Boolean(data.cl["isOnline"]);
   const terminateCause = (data.cl["lastTerminateCause"] as string | null) ?? null;
   const sessionState = isOnline
-    ? { state: "online" as const }
+    ? { state: "online" as const, assignedIp: data.assignedIp }
     : {
         state: "offline" as const,
+        assignedIp: data.assignedIp,
         lastLogoutAt: data.cl["lastLogoutAt"],
         terminateCause,
         probableReasonKey: terminateCause ? (TERMINATE_CAUSE_KEY[terminateCause] ?? "unknown") : "unknown",
@@ -849,6 +893,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     payments: data.payments,
     rechargedMonths: data.rechargedMonths,
     tickets: data.tickets,
+    ledger: data.ledger,
     activities: data.activities,
     navigation: data.nav,
   });
@@ -1043,9 +1088,20 @@ clientsV2.get("/:id/subscriber-form", requirePermission("clients.view"), async (
   const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
     await assertClientInScope(tx, user, id);
     const [cl] = await tx`
-      SELECT c.code, c.name, c.phone, c.address, c.pppoe_username AS "pppoeUsername",
-             p.name AS "packageName", p.display_speed_mbps AS "displaySpeedMbps", p.price_paisa AS "pricePaisa"
-      FROM clients c JOIN packages p ON p.id = c.package_id
+      SELECT c.code, c.name, c.phone, c.alt_phone AS "altPhone", c.email, c.address,
+             c.division, c.district, c.thana, c.pppoe_username AS "pppoeUsername",
+             COALESCE(c.is_mac_user, false) AS "isMacUser", c.mac_address AS "macAddress",
+             host(c.static_ip) AS "staticIp", c.nid_last4 AS "nidLast4",
+             to_char(COALESCE(c.connection_date, c.created_at::date), 'YYYY-MM-DD') AS "connectionDate",
+             pop.name AS "popName", z.name AS "zoneName", a.name AS "areaName",
+             p.name AS "packageName", p.display_speed_mbps AS "displaySpeedMbps", p.price_paisa AS "pricePaisa",
+             COALESCE(mp.company_name, 'AutoNovaQ ISP') AS "ispName"
+      FROM clients c
+      JOIN packages p ON p.id = c.package_id
+      LEFT JOIN pops pop ON pop.id = c.pop_id
+      LEFT JOIN zones z ON z.id = c.zone_id
+      LEFT JOIN areas a ON a.id = c.area_id
+      LEFT JOIN merchant_profiles mp ON mp.tenant_id = c.tenant_id
       WHERE c.id = ${id} AND c.deleted_at IS NULL`;
     if (!cl) throw new HTTPException(404, { message: "client not found" });
     return cl;
