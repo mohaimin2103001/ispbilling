@@ -500,11 +500,16 @@ export default function ClientProfilePage() {
                         ? String(data.client.macAddress ?? "")
                         : String(data.client.pppoeUsername ?? ""),
                     );
-                    setNewPppoePass("");
-                    setShowNewPppoePass(false);
+                    setNewPppoePass(revealedPass ?? "");
+                    setShowNewPppoePass(true);
                     setEditNotes(String(data.client.notes ?? ""));
                     setErr(null);
                     setActiveModal("edit");
+                    if (!data.client.isMacUser && !revealedPass) {
+                      api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" })
+                        .then((r) => setNewPppoePass(r.password ?? ""))
+                        .catch(() => {});
+                    }
                   }}
                 >
                   ✎ {t(lang, "editBtn")}
@@ -531,7 +536,26 @@ export default function ClientProfilePage() {
           {/* 3 Separate Money Buckets + Discount ONLY (ZERO "Balance" anywhere) */}
           <div className="stats" style={{ marginBottom: 16 }}>
             <div className="stat">
-              <div className="k">{t(lang, "billBucketLabel")}</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <div className="k">{t(lang, "billBucketLabel")}</div>
+                {canPerm("clients.edit.package_fee") && (
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    style={{ fontSize: 11, padding: "2px 8px", minHeight: 24 }}
+                    onClick={() => {
+                      const curPkgId = String(data.client.packageId ?? "");
+                      const elig = data.eligiblePackages ?? [];
+                      setNewPkgId(elig.some((p) => p.id === curPkgId) ? curPkgId : "");
+                      setWaiveDiff(false);
+                      setErr(null);
+                      setActiveModal("package");
+                    }}
+                  >
+                    ✎ {t(lang, "editBtn")}
+                  </button>
+                )}
+              </div>
               <div className="v">{formatMoney(data.money.billPaisa, lang)}</div>
               <div className="sub">
                 {data.client.packageName} · {t(lang, "expireDate")}:{" "}
@@ -554,7 +578,24 @@ export default function ClientProfilePage() {
               <div className="v" style={{ color: "var(--red)" }}>{formatMoney(data.money.duePaisa, lang)}</div>
             </div>
             <div className="stat">
-              <div className="k">{t(lang, "discountTitle")}</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <div className="k">{t(lang, "discountTitle")}</div>
+                {canPerm("clients.edit") && (
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    style={{ fontSize: 11, padding: "2px 8px", minHeight: 24 }}
+                    onClick={() => {
+                      setAmt(String(Math.round(Number(data.client.discountPaisa ?? 0) / 100)));
+                      setDiscType("permanent");
+                      setErr(null);
+                      setActiveModal("discount");
+                    }}
+                  >
+                    ✎ {t(lang, "editBtn")}
+                  </button>
+                )}
+              </div>
               <div className="v">{formatMoney(Number(data.client.discountPaisa ?? 0), lang)}</div>
               <div className="sub">{t(lang, "promiseDaysLabel")}: {formatNum(Number(data.client.graceDays ?? 0), lang)}</div>
             </div>
@@ -684,9 +725,14 @@ export default function ClientProfilePage() {
                         ? String(data.client.macAddress ?? "")
                         : String(data.client.pppoeUsername ?? ""),
                     );
-                    setNewPppoePass("");
-                    setShowNewPppoePass(false);
+                    setNewPppoePass(revealedPass ?? "");
+                    setShowNewPppoePass(true);
                     setHwFiber(data.client.fiberMetersUsed != null ? String(data.client.fiberMetersUsed) : "");
+                    if (!data.client.isMacUser && !revealedPass) {
+                      api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" })
+                        .then((r) => setNewPppoePass(r.password ?? ""))
+                        .catch(() => {});
+                    }
                     setHwOnuVendor(String(data.client.onuVendor ?? ""));
                     setHwOnuMac(String(data.client.onuMac ?? ""));
                     setHwRouterVendor(String(data.client.homeRouterVendor ?? ""));
