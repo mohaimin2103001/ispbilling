@@ -80,6 +80,10 @@ interface DashboardData {
     advanceCollectedPaisa?: number;
     connectionFeePaisa?: number;
     storeSalesPaisa?: number;
+    resellerCollectedPaisa?: number;
+    resellerDuePaisa?: number;
+    resellerTargetPaisa?: number;
+    resellerPercent?: number;
     remainingPaisa: number;
     percent: number;
   };
@@ -330,7 +334,11 @@ export default function DashboardPage() {
             const advCol = tv.advanceCollectedPaisa ?? 0;
             const connFee = tv.connectionFeePaisa ?? 0;
             const storeSales = tv.storeSalesPaisa ?? 0;
-            const grandTotal = tv.achievedPaisa + connFee + storeSales;
+            const resCol = tv.resellerCollectedPaisa ?? 0;
+            const resDue = tv.resellerDuePaisa ?? 0;
+            const resPool = tv.resellerTargetPaisa ?? (resCol + resDue);
+            const resPct = Math.min(100, Math.max(0, tv.resellerPercent ?? (resPool > 0 ? Math.round((resCol / resPool) * 100) : 0)));
+            const grandTotal = tv.achievedPaisa + resCol + connFee + storeSales;
             return (
               <div className="card" style={{ marginBottom: 14 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
@@ -376,6 +384,21 @@ export default function DashboardPage() {
                       <div className="progress-fill" style={{ width: `${duePct}%`, background: "#d97706" }} />
                     </div>
                   </div>
+
+                  <div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 13, marginBottom: 6 }}>
+                      <strong>{lang === "bn" ? "রিসেলার কালেকশন" : "Reseller Collection"}</strong>
+                      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
+                        <span>{lang === "bn" ? "মোট রিসেলার বিল/বকেয়া" : "Total Reseller"}: <strong>{formatMoney(resPool, lang)}</strong></span>
+                        <span style={{ color: "#7c3aed" }}>{lang === "bn" ? "আদায়" : "Collected"}: <strong>{formatMoney(resCol, lang)}</strong></span>
+                        <span style={{ color: "var(--red)" }}>{t(lang, "remainingLabel")}: <strong>{formatMoney(resDue, lang)}</strong></span>
+                        <span className="pill blue">{formatPercent(resPct, lang)}</span>
+                      </div>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${resPct}%`, background: "#7c3aed" }} />
+                    </div>
+                  </div>
                 </div>
 
                 {/* No-Target Stat Boxes: Advance, Connection Fee, Store / Sales, Total Collection */}
@@ -398,7 +421,7 @@ export default function DashboardPage() {
                   <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--bg)", border: "1px solid var(--line)" }}>
                     <div style={{ fontSize: 12, color: "var(--muted)" }}>{lang === "bn" ? "মোট কালেকশন" : "Total Collection"}</div>
                     <div style={{ fontWeight: 700, fontSize: 16, color: "var(--fg)", marginTop: 4 }}>{formatMoney(grandTotal, lang)}</div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{lang === "bn" ? "বিল + বকেয়া + অগ্রিম + ফি + সেলস" : "Bill + Due + Adv + Fee + Sales"}</div>
+                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{lang === "bn" ? "বিল + বকেয়া + অগ্রিম + রিসেলার + ফি + সেলস" : "Bill + Due + Adv + Reseller + Fee + Sales"}</div>
                   </div>
                 </div>
               </div>

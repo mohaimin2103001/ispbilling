@@ -295,6 +295,8 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       advance_collected_paisa: string;
       connection_fee_paisa: string;
       store_sales_paisa: string;
+      reseller_collected_paisa: string;
+      reseller_due_paisa: string;
     }[]>`
       SELECT
         (SELECT COUNT(*) FROM clients cl
@@ -345,7 +347,23 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
         (SELECT COALESCE(SUM(ROUND(ABS(sl.qty) * COALESCE(sl.sell_price_paisa, 0))), 0)
            FROM stock_ledger sl
            WHERE sl.reason = 'sell'
-             AND to_char(sl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')) AS store_sales_paisa`;
+             AND to_char(sl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')) AS store_sales_paisa,
+        (SELECT COALESCE(SUM(rl.amount_paisa), 0)
+           FROM reseller_ledger rl
+           JOIN users u ON u.id = rl.reseller_id
+           WHERE rl.kind = 'payment'
+             AND to_char(rl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
+             AND (${!isRes} OR u.parent_user_id = ${user.userId})) AS reseller_collected_paisa,
+        (SELECT COALESCE(SUM(GREATEST(0, bal)), 0)
+           FROM (
+             SELECT COALESCE(SUM(CASE WHEN rl.kind = 'invoice' THEN rl.amount_paisa WHEN rl.kind = 'payment' THEN -rl.amount_paisa ELSE rl.amount_paisa END), 0) AS bal
+             FROM users u
+             LEFT JOIN reseller_ledger rl ON rl.reseller_id = u.id
+             WHERE u.role IN ('reseller', 'sub_reseller', 'retailer')
+               AND u.active = true
+               AND (${!isRes} OR u.parent_user_id = ${user.userId})
+             GROUP BY u.id
+           ) sub) AS reseller_due_paisa`;
 
     const [branchRow] = branchScope
       ? await tx<{ id: string; name: string }[]>`SELECT id, name FROM branches WHERE id = ${branchScope} LIMIT 1`
@@ -369,6 +387,10 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
   const duePercent = dueTargetPaisa > 0 ? Math.min(100, Math.round((dueCollectedPaisa / dueTargetPaisa) * 100)) : 0;
   const connectionFeePaisa = Number(stats.targetRow.connection_fee_paisa ?? 0);
   const storeSalesPaisa = Number(stats.targetRow.store_sales_paisa ?? 0);
+  const resellerCollectedPaisa = Number(stats.targetRow.reseller_collected_paisa ?? 0);
+  const resellerDuePaisa = Number(stats.targetRow.reseller_due_paisa ?? 0);
+  const resellerTargetPaisa = resellerCollectedPaisa + resellerDuePaisa;
+  const resellerPercent = resellerTargetPaisa > 0 ? Math.min(100, Math.round((resellerCollectedPaisa / resellerTargetPaisa) * 100)) : 0;
 
   return c.json({
     role: user.role,
@@ -418,6 +440,10 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       advanceCollectedPaisa,
       connectionFeePaisa,
       storeSalesPaisa,
+      resellerCollectedPaisa,
+      resellerDuePaisa,
+      resellerTargetPaisa,
+      resellerPercent,
       remainingPaisa,
       percent: targetPercent,
     },
