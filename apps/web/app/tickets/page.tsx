@@ -633,8 +633,8 @@ export default function TicketsPage() {
       {/* Create Ticket Modal / Drawer (5.4: never sits open in the middle of page) */}
       {createOpen && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(780px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
-            <form className="form" onSubmit={create}>
+          <div className="modal-card" style={{ width: "min(680px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+            <form className="form" style={{ maxWidth: "100%", width: "100%" }} onSubmit={create}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <h3 style={{ margin: 0 }}>{t(lang, "newTicketTitle")}</h3>
                 <button type="button" className="sc-btn" onClick={() => setCreateOpen(false)} aria-label={t(lang, "cancel")}>×</button>
