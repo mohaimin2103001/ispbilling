@@ -464,6 +464,21 @@ export default function ClientProfilePage() {
                 <button type="button" className="sc-btn" style={{ padding: "3px 10px", minHeight: 28, fontSize: 12 }} disabled={callingNow} onClick={triggerClickToCall}>
                   📞 {callingNow ? "..." : t(lang, "clickToCallBtn")}
                 </button>
+                {(data.client.latitude != null && data.client.longitude != null) || data.client.googleMapsLink || data.googleMapsUrl ? (
+                  <a
+                    className="sc-btn"
+                    style={{ padding: "3px 10px", minHeight: 28, fontSize: 12, textDecoration: "none" }}
+                    href={
+                      data.client.latitude != null && data.client.longitude != null
+                        ? `https://www.google.com/maps?q=${data.client.latitude},${data.client.longitude}`
+                        : String(data.client.googleMapsLink || data.googleMapsUrl)
+                    }
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    📍 {t(lang, "locationTitle")}
+                  </a>
+                ) : null}
               </div>
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
                 {t(lang, "completenessLabel")}: {formatNum(data.completeness.completenessPercent, lang)}%
@@ -480,18 +495,6 @@ export default function ClientProfilePage() {
                     setEditPhone(String(data.client.phone ?? ""));
                     setEditAltPhone(String(data.client.altPhone ?? ""));
                     setEditEmail(String(data.client.email ?? ""));
-                    setEditPppoeOrMac(
-                      data.client.isMacUser
-                        ? String(data.client.macAddress ?? "")
-                        : String(data.client.pppoeUsername ?? ""),
-                    );
-                    setEditAddr(String(data.client.address ?? ""));
-                    setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
-                    setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
-                    setEditMapsLink(String(data.client.googleMapsLink ?? ""));
-                    setLocPopId(String(data.client.popId ?? ""));
-                    setLocZoneId(String(data.client.zoneId ?? ""));
-                    setLocAreaId(String(data.client.areaId ?? ""));
                     setEditNotes(String(data.client.notes ?? ""));
                     setErr(null);
                     setActiveModal("edit");
@@ -669,6 +672,13 @@ export default function ClientProfilePage() {
                   className="sc-btn"
                   style={{ fontSize: 12 }}
                   onClick={() => {
+                    setEditPppoeOrMac(
+                      data.client.isMacUser
+                        ? String(data.client.macAddress ?? "")
+                        : String(data.client.pppoeUsername ?? ""),
+                    );
+                    setNewPppoePass("");
+                    setShowNewPppoePass(false);
                     setHwFiber(data.client.fiberMetersUsed != null ? String(data.client.fiberMetersUsed) : "");
                     setHwOnuVendor(String(data.client.onuVendor ?? ""));
                     setHwOnuMac(String(data.client.onuMac ?? ""));
@@ -918,8 +928,19 @@ export default function ClientProfilePage() {
               )}
               <p>{t(lang, "addressLabel")}: {data.client.address || "—"}</p>
               <p>{t(lang, "latitudeLabel")}: {data.client.latitude ?? "—"} · {t(lang, "longitudeLabel")}: {data.client.longitude ?? "—"}</p>
-              {(data.client.googleMapsLink || data.googleMapsUrl) && (
-                <a className="sc-btn" href={String(data.client.googleMapsLink || data.googleMapsUrl)} target="_blank" rel="noreferrer">{t(lang, "openInGoogleMaps")}</a>
+              {((data.client.latitude != null && data.client.longitude != null) || data.client.googleMapsLink || data.googleMapsUrl) && (
+                <a
+                  className="sc-btn"
+                  href={
+                    data.client.latitude != null && data.client.longitude != null
+                      ? `https://www.google.com/maps?q=${data.client.latitude},${data.client.longitude}`
+                      : String(data.client.googleMapsLink || data.googleMapsUrl)
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  📍 {t(lang, "locationTitle")}
+                </a>
               )}
             </div>
           </div>
@@ -1633,10 +1654,10 @@ export default function ClientProfilePage() {
         </div>
       )}
 
-      {/* Full Edit Client Profile Modal */}
+      {/* Basic Profile Edit Modal (Header Section Only) */}
       {activeModal === "edit" && data && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(680px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" style={{ width: "min(540px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
               <h3 style={{ margin: 0 }}>✎ {t(lang, "editBtn")} — {data.client.code} · {data.client.name}</h3>
               <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
@@ -1645,16 +1666,6 @@ export default function ClientProfilePage() {
               e.preventDefault();
               setErr(null);
               try {
-                const parsedFromLink = parseLatLngPair(editMapsLink);
-                const finalLat = editLat.trim() ? Number(editLat.trim()) : parsedFromLink ? Number(parsedFromLink.lat) : null;
-                const finalLng = editLng.trim() ? Number(editLng.trim()) : parsedFromLink ? Number(parsedFromLink.lng) : null;
-                const autoMapLink =
-                  editMapsLink.trim() && !parseLatLngPair(editMapsLink) && editMapsLink.trim().startsWith("http")
-                    ? editMapsLink.trim()
-                    : finalLat != null && finalLng != null
-                      ? `https://www.google.com/maps?q=${finalLat},${finalLng}`
-                      : editMapsLink.trim() || null;
-
                 await api(`/v1/merchant/clients/${clientId}`, {
                   method: "PATCH",
                   json: {
@@ -1662,18 +1673,6 @@ export default function ClientProfilePage() {
                     phone: editPhone.trim(),
                     altPhone: editAltPhone.trim() || null,
                     email: editEmail.trim() || null,
-                    ...(data.client.isMacUser
-                      ? { macAddress: editPppoeOrMac.trim() || null }
-                      : { pppoeUsername: editPppoeOrMac.trim() }),
-                    ...(canPerm("clients.edit.zone") ? {
-                      popId: locPopId || null,
-                      zoneId: locZoneId || null,
-                      areaId: locAreaId || null,
-                    } : {}),
-                    address: editAddr.trim() || null,
-                    latitude: Number.isFinite(finalLat) ? finalLat : null,
-                    longitude: Number.isFinite(finalLng) ? finalLng : null,
-                    googleMapsLink: autoMapLink,
                     notes: editNotes.trim() || null,
                   },
                 });
@@ -1691,87 +1690,12 @@ export default function ClientProfilePage() {
                 <input required value={editPhone} onChange={(e) => setEditPhone(e.target.value)} />
               </label>
               <label className="wiz-field">
-                <span>{data.client.isMacUser ? t(lang, "macAddress") : t(lang, "pppoeUsername")} *</span>
-                <input required value={editPppoeOrMac} onChange={(e) => setEditPppoeOrMac(e.target.value)} />
-              </label>
-              <label className="wiz-field">
                 <span>{t(lang, "altPhoneLabel")}</span>
                 <input value={editAltPhone} onChange={(e) => setEditAltPhone(e.target.value)} />
               </label>
               <label className="wiz-field">
                 <span>{t(lang, "emailLabel")}</span>
                 <input type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} />
-              </label>
-              <label className="wiz-field">
-                <span>{t(lang, "popLabel")}</span>
-                <select value={locPopId} disabled={!canPerm("clients.edit.zone")} onChange={(e) => { setLocPopId(e.target.value); setLocZoneId(""); setLocAreaId(""); }}>
-                  <option value="">—</option>
-                  {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                </select>
-              </label>
-              <label className="wiz-field">
-                <span>{t(lang, "zoneLabel")}</span>
-                <select value={locZoneId} disabled={!canPerm("clients.edit.zone") || !locPopId} onChange={(e) => { setLocZoneId(e.target.value); setLocAreaId(""); }}>
-                  <option value="">—</option>
-                  {zones.filter((z) => z.popId === locPopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-                </select>
-              </label>
-              <label className="wiz-field">
-                <span>{t(lang, "areaLabel")}</span>
-                <select value={locAreaId} disabled={!canPerm("clients.edit.zone") || !locZoneId} onChange={(e) => setLocAreaId(e.target.value)}>
-                  <option value="">—</option>
-                  {areas.filter((a) => a.zoneId === locZoneId).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                </select>
-              </label>
-              <label className="wiz-field full">
-                <span>{t(lang, "addressLabel")}</span>
-                <input value={editAddr} onChange={(e) => setEditAddr(e.target.value)} />
-              </label>
-              <label className="wiz-field full">
-                <span>{t(lang, "mapsLinkLabel")} / Lat, Lng</span>
-                <input
-                  placeholder="24.36258108793081, 88.63885756112069 or https://maps.google.com/..."
-                  value={editMapsLink}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setEditMapsLink(v);
-                    const p = parseLatLngPair(v);
-                    if (p) {
-                      setEditLat(p.lat);
-                      setEditLng(p.lng);
-                    }
-                  }}
-                />
-              </label>
-              <label className="wiz-field">
-                <span>{t(lang, "latitudeLabel")}</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder="24.36258108793081"
-                  value={editLat}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    const p = parseLatLngPair(v);
-                    if (p) {
-                      setEditLat(p.lat);
-                      setEditLng(p.lng);
-                      setEditMapsLink(`https://www.google.com/maps?q=${p.lat},${p.lng}`);
-                    } else {
-                      setEditLat(v);
-                    }
-                  }}
-                />
-              </label>
-              <label className="wiz-field">
-                <span>{t(lang, "longitudeLabel")}</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder="88.63885756112069"
-                  value={editLng}
-                  onChange={(e) => setEditLng(e.target.value)}
-                />
               </label>
               <label className="wiz-field full">
                 <span>{t(lang, "notesLabel")}</span>
@@ -1919,20 +1843,27 @@ export default function ClientProfilePage() {
           </div>
         </div>
       )}
-      {/* Hardware & Fiber Meters Edit Modal (Part 8, 12, 14 — setting 0 returns inventory) */}
+      {/* Connection & Hardware Edit Modal (PPPoE Username/Password or MAC + Hardware & Fiber) */}
       {activeModal === "hardware" && data && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(500px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" style={{ width: "min(540px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "editBtn")} Hardware & Fiber</h3>
+              <h3 style={{ margin: 0 }}>{t(lang, "editBtn")} — {lang === "bn" ? "সংযোগ ও হার্ডওয়্যার" : "Connection Path"}</h3>
               <button type="button" className="sc-btn" onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
             <form className="form" onSubmit={async (e) => {
               e.preventDefault();
+              setErr(null);
               try {
                 await api(`/v1/merchant/clients/${clientId}`, {
                   method: "PATCH",
                   json: {
+                    ...(data.client.isMacUser
+                      ? { macAddress: editPppoeOrMac.trim() || null }
+                      : {
+                          pppoeUsername: editPppoeOrMac.trim(),
+                          ...(newPppoePass.trim() ? { pppoePassword: newPppoePass.trim() } : {}),
+                        }),
                     fiberMetersUsed: hwFiber === "" ? null : Number(hwFiber),
                     onuVendor: hwOnuVendor.trim() || null,
                     onuMac: hwOnuMac.trim() || null,
@@ -1949,6 +1880,32 @@ export default function ClientProfilePage() {
               } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
             }}>
               <div className="wiz-grid">
+                {data.client.isMacUser ? (
+                  <label className="full">{t(lang, "macAddress")} *<input required value={editPppoeOrMac} onChange={(e) => setEditPppoeOrMac(e.target.value)} placeholder="AA:BB:CC:DD:EE:FF" /></label>
+                ) : (
+                  <>
+                    <label>{t(lang, "pppoeUsername")} *<input required value={editPppoeOrMac} onChange={(e) => setEditPppoeOrMac(e.target.value)} /></label>
+                    <label>{t(lang, "pppoePassword")}
+                      <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                        <input
+                          type={showNewPppoePass ? "text" : "password"}
+                          minLength={6}
+                          placeholder={t(lang, "optionalKeepPassPlaceholder")}
+                          value={newPppoePass}
+                          onChange={(e) => setNewPppoePass(e.target.value)}
+                          style={{ width: "100%", paddingRight: 32 }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNewPppoePass((v) => !v)}
+                          style={{ position: "absolute", right: 8, background: "none", border: 0, cursor: "pointer", padding: 0 }}
+                        >
+                          {showNewPppoePass ? "🙈" : "👁"}
+                        </button>
+                      </div>
+                    </label>
+                  </>
+                )}
                 <label>{t(lang, "fiberMetersLabel")} (0 = return)<input type="number" min={0} value={hwFiber} onChange={(e) => setHwFiber(e.target.value)} /></label>
                 <label>{t(lang, "onuVendorLabel")}<input value={hwOnuVendor} onChange={(e) => setHwOnuVendor(e.target.value)} /></label>
                 <label>{t(lang, "onuMacLabel")}<input value={hwOnuMac} onChange={(e) => setHwOnuMac(e.target.value)} placeholder="AA:BB:CC:11:22:33" /></label>
