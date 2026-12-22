@@ -680,9 +680,13 @@ export default function ClientProfilePage() {
                     <button type="button" className="sc-btn" onClick={() => {
                       setProfMenuOpen(false);
                       setEditAddr(String(data.client.address ?? ""));
+                      const existingCoords =
+                        data.client.latitude != null && data.client.longitude != null
+                          ? `${data.client.latitude}, ${data.client.longitude}`
+                          : String(data.client.googleMapsLink ?? "");
                       setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
                       setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
-                      setEditMapsLink(String(data.client.googleMapsLink ?? ""));
+                      setEditMapsLink(existingCoords);
                       setLocPopId(String(data.client.popId ?? ""));
                       setLocZoneId(String(data.client.zoneId ?? ""));
                       setLocAreaId(String(data.client.areaId ?? ""));
@@ -957,9 +961,13 @@ export default function ClientProfilePage() {
                     style={{ fontSize: 12 }}
                     onClick={() => {
                       setEditAddr(String(data.client.address ?? ""));
+                      const existingCoords =
+                        data.client.latitude != null && data.client.longitude != null
+                          ? `${data.client.latitude}, ${data.client.longitude}`
+                          : String(data.client.googleMapsLink ?? "");
                       setEditLat(data.client.latitude != null ? String(data.client.latitude) : "");
                       setEditLng(data.client.longitude != null ? String(data.client.longitude) : "");
-                      setEditMapsLink(String(data.client.googleMapsLink ?? ""));
+                      setEditMapsLink(existingCoords);
                       setLocPopId(String(data.client.popId ?? ""));
                       setLocZoneId(String(data.client.zoneId ?? ""));
                       setLocAreaId(String(data.client.areaId ?? ""));
@@ -1884,36 +1892,11 @@ export default function ClientProfilePage() {
                     if (p) {
                       setEditLat(p.lat);
                       setEditLng(p.lng);
+                    } else if (!v.trim()) {
+                      setEditLat("");
+                      setEditLng("");
                     }
                   }}
-                />
-              </label>
-              <label>{t(lang, "latitudeLabel")}
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder="24.36258108793081"
-                  value={editLat}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    const p = parseLatLngPair(v);
-                    if (p) {
-                      setEditLat(p.lat);
-                      setEditLng(p.lng);
-                      setEditMapsLink(`https://www.google.com/maps?q=${p.lat},${p.lng}`);
-                    } else {
-                      setEditLat(v);
-                    }
-                  }}
-                />
-              </label>
-              <label>{t(lang, "longitudeLabel")}
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder="88.63885756112069"
-                  value={editLng}
-                  onChange={(e) => setEditLng(e.target.value)}
                 />
               </label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
