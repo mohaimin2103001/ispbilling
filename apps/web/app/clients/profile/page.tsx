@@ -8,6 +8,7 @@ import { DateInput } from "../../../components/DateInput";
 import { LiveBandwidthChart } from "../../../components/LiveBandwidthChart";
 import { RechargeModal } from "../../../components/RechargeModal";
 import { Shell, useAppShell } from "../../../components/Shell";
+import { BD_DIVISIONS, getDistrictsForDivision, getThanasForDistrict } from "../../../lib/bdGeo";
 import { api } from "../../../lib/api";
 import { formatBytes, formatDateTime, formatDisplayDate, formatLastOnline, formatMoney, formatNum, formatStatusLabel, isValidTimestamp } from "../../../lib/format";
 import { t, type Lang } from "../../../lib/i18n";
@@ -1878,9 +1879,77 @@ export default function ClientProfilePage() {
                 </select>
               </label>
               <label>{t(lang, "addressLabel")}<input value={editAddr} onChange={(e) => setEditAddr(e.target.value)} /></label>
-              <label>Division<input value={hwDivision} onChange={(e) => setHwDivision(e.target.value)} /></label>
-              <label>District<input value={hwDistrict} onChange={(e) => setHwDistrict(e.target.value)} /></label>
-              <label>Thana<input value={hwThana} onChange={(e) => setHwThana(e.target.value)} /></label>
+              <label>{lang === "bn" ? "বিভাগ" : "Division"}
+                <select
+                  value={hwDivision}
+                  onChange={(e) => {
+                    setHwDivision(e.target.value);
+                    setHwDistrict("");
+                    setHwThana("");
+                  }}
+                >
+                  <option value="">—</option>
+                  {hwDivision && !BD_DIVISIONS.some((d) => d.name.toLowerCase() === hwDivision.toLowerCase()) && (
+                    <option value={hwDivision}>{hwDivision}</option>
+                  )}
+                  {BD_DIVISIONS.map((d) => (
+                    <option key={d.id} value={d.name}>
+                      {lang === "bn" ? d.bn_name : d.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>{lang === "bn" ? "জেলা" : "District"}
+                <select
+                  value={hwDistrict}
+                  disabled={!hwDivision}
+                  onChange={(e) => {
+                    setHwDistrict(e.target.value);
+                    setHwThana("");
+                  }}
+                >
+                  <option value="">—</option>
+                  {(() => {
+                    const list = getDistrictsForDivision(hwDivision);
+                    return (
+                      <>
+                        {hwDistrict && !list.some((d) => d.name.toLowerCase() === hwDistrict.toLowerCase()) && (
+                          <option value={hwDistrict}>{hwDistrict}</option>
+                        )}
+                        {list.map((d) => (
+                          <option key={d.id} value={d.name}>
+                            {lang === "bn" ? d.bn_name : d.name}
+                          </option>
+                        ))}
+                      </>
+                    );
+                  })()}
+                </select>
+              </label>
+              <label>{lang === "bn" ? "থানা / উপজেলা" : "Thana / Upazila"}
+                <select
+                  value={hwThana}
+                  disabled={!hwDistrict}
+                  onChange={(e) => setHwThana(e.target.value)}
+                >
+                  <option value="">—</option>
+                  {(() => {
+                    const list = getThanasForDistrict(hwDistrict, hwDivision);
+                    return (
+                      <>
+                        {hwThana && !list.some((th) => th.name.toLowerCase() === hwThana.toLowerCase()) && (
+                          <option value={hwThana}>{hwThana}</option>
+                        )}
+                        {list.map((th) => (
+                          <option key={th.id} value={th.name}>
+                            {lang === "bn" ? th.bn_name : th.name}
+                          </option>
+                        ))}
+                      </>
+                    );
+                  })()}
+                </select>
+              </label>
               <label>{t(lang, "mapsLinkLabel")} / Lat, Lng
                 <input
                   placeholder="24.36258108793081, 88.63885756112069"
