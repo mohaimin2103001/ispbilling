@@ -2653,3 +2653,43 @@ clientsV2.post(
     return c.json(res);
   },
 );
+
+clientsV2.post(
+  "/:id/adjust-money",
+  requirePermission("clients.edit"),
+  zValidator("json", z.object({
+    dueTaka: z.number().min(0).max(1_000_000).optional(),
+    advanceTaka: z.number().min(0).max(1_000_000).optional(),
+    reason: z.string().trim().min(2).max(200),
+  }).refine((v) => v.dueTaka !== undefined || v.advanceTaka !== undefined, {
+    message: "Provide dueTaka or advanceTaka to update",
+  })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, id);
+      const [cl] = await tx<{ due_paisa: string; advance_paisa: string }[]>`
+        SELECT due_paisa::text, advance_paisa::text FROM clients WHERE id = ${id} AND deleted_at IS NULL`;
+      if (!cl) throw new HTTPException(404, { message: "client not found" });
+      const fromDuePaisa = Number(cl.due_paisa ?? 0);
+      const fromAdvancePaisa = Number(cl.advance_paisa ?? 0);
+      const toDuePaisa = b.dueTaka !== undefined ? takaToPaisa(b.dueTaka) : fromDuePaisa;
+      const toAdvancePaisa = b.advanceTaka !== undefined ? takaToPaisa(b.advanceTaka) : fromAdvancePaisa;
+      await tx`
+        UPDATE clients
+        SET due_paisa = ${toDuePaisa}, advance_paisa = ${toAdvancePaisa}, version = version + 1
+        WHERE id = ${id}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId,
+        action: "client.money_adjusted",
+        entity: "client",
+        entityId: id,
+        diff: { fromDuePaisa, toDuePaisa, fromAdvancePaisa, toAdvancePaisa, reason: b.reason },
+      });
+      return { ok: true, duePaisa: toDuePaisa, advancePaisa: toAdvancePaisa };
+    });
+    return c.json(res);
+  },
+);

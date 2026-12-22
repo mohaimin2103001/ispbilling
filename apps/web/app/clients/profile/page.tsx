@@ -167,8 +167,13 @@ export default function ClientProfilePage() {
   // Modals / Forms
   const [activeModal, setActiveModal] = useState<
     null | "recharge" | "due" | "advance" | "discount" | "transfer" | "replace" | "receipt"
-    | "refund" | "extend" | "package" | "password" | "cycle" | "location" | "sms" | "hardware" | "edit"
+    | "refund" | "extend" | "package" | "password" | "cycle" | "location" | "sms" | "hardware" | "edit" | "adjustMoney"
   >(null);
+  const [liveBwActive, setLiveBwActive] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [adjustKind, setAdjustKind] = useState<"due" | "advance">("due");
+  const [adjustAmt, setAdjustAmt] = useState("");
+  const [adjustReason, setAdjustReason] = useState("");
   const [receiptPay, setReceiptPay] = useState<PaymentItem | null>(null);
   const [replacePay, setReplacePay] = useState<PaymentItem | null>(null);
   const [refundPay, setRefundPay] = useState<PaymentItem | null>(null);
@@ -265,6 +270,7 @@ export default function ClientProfilePage() {
   const [noteBody, setNoteBody] = useState("");
 
   const load = useCallback((id: string) => {
+    setRefreshing(true);
     api<ProfileResponse>(`/v1/merchant/clients/${id}/profile`)
       .then((res) => {
         setData(res);
@@ -273,7 +279,8 @@ export default function ClientProfilePage() {
         const curId = String(res.client?.packageId ?? "");
         setNewPkgId((prev) => (prev && elig.some((p) => p.id === prev) ? prev : elig.some((p) => p.id === curId) ? curId : ""));
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: Error) => setErr(e.message))
+      .finally(() => setRefreshing(false));
     api<{ items: IpLogItem[] }>(`/v1/merchant/ip-logs/client/${id}`)
       .then((r) => setIpLogs(r.items))
       .catch(() => {});
@@ -453,6 +460,17 @@ export default function ClientProfilePage() {
         )}
         {data?.navigation?.nextId && (
           <button type="button" className="sc-btn" onClick={() => router.push(`/clients/profile/?id=${data.navigation.nextId}`)}>→</button>
+        )}
+        {clientId && (
+          <button
+            type="button"
+            className="sc-btn"
+            disabled={refreshing}
+            onClick={() => load(clientId)}
+            title={lang === "bn" ? "এই পেজ রিফ্রেশ করুন" : "Refresh this page"}
+          >
+            {refreshing ? "⟳ ..." : (lang === "bn" ? "🔄 রিফ্রেশ" : "🔄 Refresh")}
+          </button>
         )}
       </div>
 
@@ -660,11 +678,47 @@ export default function ClientProfilePage() {
               </div>
             </div>
             <div className="stat">
-              <div className="k">{t(lang, "advanceBucketLabel")}</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <div className="k">{t(lang, "advanceBucketLabel")}</div>
+                {canPerm("clients.edit") && (
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    style={{ fontSize: 11, padding: "2px 8px", minHeight: 24 }}
+                    onClick={() => {
+                      setAdjustKind("advance");
+                      setAdjustAmt(String(Math.round(Number(data.money.advancePaisa ?? 0) / 100)));
+                      setAdjustReason("");
+                      setErr(null);
+                      setActiveModal("adjustMoney");
+                    }}
+                  >
+                    ✎ {t(lang, "editBtn")}
+                  </button>
+                )}
+              </div>
               <div className="v" style={{ color: "var(--green-600)" }}>{formatMoney(data.money.advancePaisa, lang)}</div>
             </div>
             <div className="stat">
-              <div className="k">{t(lang, "dueBucketLabel")}</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <div className="k">{t(lang, "dueBucketLabel")}</div>
+                {canPerm("clients.edit") && (
+                  <button
+                    type="button"
+                    className="sc-btn"
+                    style={{ fontSize: 11, padding: "2px 8px", minHeight: 24 }}
+                    onClick={() => {
+                      setAdjustKind("due");
+                      setAdjustAmt(String(Math.round(Number(data.money.duePaisa ?? 0) / 100)));
+                      setAdjustReason("");
+                      setErr(null);
+                      setActiveModal("adjustMoney");
+                    }}
+                  >
+                    ✎ {t(lang, "editBtn")}
+                  </button>
+                )}
+              </div>
               <div className="v" style={{ color: "var(--red)" }}>{formatMoney(data.money.duePaisa, lang)}</div>
             </div>
             <div className="stat">
@@ -726,6 +780,21 @@ export default function ClientProfilePage() {
             <button type="button" className="sc-btn" onClick={() => openSubscriberForm("subscriber")}>{t(lang, "subscriberFormPrintBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => openSubscriberForm("btrc")}>
               📄 {lang === "bn" ? "BTRC ফর্ম (প্রিন্ট PDF)" : "BTRC Form (Print PDF)"}
+            </button>
+            <button
+              type="button"
+              className={`sc-btn ${liveBwActive ? "primary" : ""}`}
+              onClick={() => {
+                const next = !liveBwActive;
+                setLiveBwActive(next);
+                if (next) {
+                  setTimeout(() => document.getElementById("section-bandwidth")?.scrollIntoView({ behavior: "smooth" }), 50);
+                }
+              }}
+            >
+              📶 {liveBwActive
+                ? (lang === "bn" ? "লাইভ ব্যান্ডউইথ বন্ধ" : "Stop Live Bandwidth")
+                : (lang === "bn" ? "লাইভ ব্যান্ডউইথ" : "Live Bandwidth")}
             </button>
             <button type="button" className="sc-btn" onClick={() => document.getElementById("section-ledger")?.scrollIntoView({ behavior: "smooth" })}>
               📒 {lang === "bn" ? "লেজার" : "Ledger"}
@@ -1104,10 +1173,32 @@ export default function ClientProfilePage() {
           </div>
 
           <div className="grid-2" style={{ marginTop: 16 }}>
-            {/* Bandwidth Usage (Real-Time SSE + 14-Day SVG Graph + Monthly Totals) */}
-            <div className="card">
-              <h3>{t(lang, "bandwidthUsageTitle")}</h3>
-              {clientId && <div style={{ marginTop: 8 }}><LiveBandwidthChart clientId={clientId} lang={lang} /></div>}
+            {/* Bandwidth Usage (On-Demand Real-Time SSE + 14-Day SVG Graph + Monthly Totals) */}
+            <div className="card" id="section-bandwidth">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h3 style={{ margin: 0 }}>{t(lang, "bandwidthUsageTitle")}</h3>
+                {clientId && (
+                  <button
+                    type="button"
+                    className={`sc-btn ${liveBwActive ? "primary" : ""}`}
+                    style={{ fontSize: 12 }}
+                    onClick={() => setLiveBwActive((v) => !v)}
+                  >
+                    {liveBwActive
+                      ? (lang === "bn" ? "⏹ লাইভ বন্ধ করুন" : "⏹ Stop Live")
+                      : (lang === "bn" ? "▶ লাইভ ব্যান্ডউইথ দেখুন" : "▶ Start Live Bandwidth")}
+                  </button>
+                )}
+              </div>
+              {clientId && liveBwActive ? (
+                <div style={{ marginTop: 8 }}><LiveBandwidthChart clientId={clientId} lang={lang} /></div>
+              ) : (
+                <div style={{ marginTop: 8, padding: "10px 12px", borderRadius: 8, background: "var(--bg)", border: "1px dashed var(--line)", fontSize: 12.5, color: "var(--muted)" }}>
+                  {lang === "bn"
+                    ? "রিয়েল-টাইম লাইভ ব্যান্ডউইথ দেখতে \"লাইভ ব্যান্ডউইথ\" বাটনে ক্লিক করুন।"
+                    : "Click \"Live Bandwidth\" to start the real-time traffic stream."}
+                </div>
+              )}
               {/* 14-Day Daily Usage Bar Chart */}
               {(() => {
                 const days = data.usage.dailyUsage ?? [];
@@ -2412,6 +2503,61 @@ export default function ClientProfilePage() {
                 {formKind === "btrc" ? (lang === "bn" ? "BTRC ফর্ম (প্রিন্ট PDF)" : "BTRC Form (Print PDF)") : t(lang, "subscriberFormPrintBtn")}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {activeModal === "adjustMoney" && data && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(440px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ margin: 0 }}>
+                {adjustKind === "due"
+                  ? (lang === "bn" ? "বকেয়া (Due) এডিট" : "Edit Due")
+                  : (lang === "bn" ? "অগ্রিম (Advance) এডিট" : "Edit Advance")}
+              </h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+            <form className="form" onSubmit={async (e) => {
+              e.preventDefault();
+              if (!clientId) return;
+              const val = Number(adjustAmt);
+              if (!Number.isFinite(val) || val < 0) {
+                setErr(lang === "bn" ? "সঠিক পরিমাণ লিখুন (০ বা বেশি)" : "Enter a valid non-negative amount");
+                return;
+              }
+              if (adjustReason.trim().length < 2) {
+                setErr(lang === "bn" ? "কারণ লেখা বাধ্যতামূলক" : "Reason is required");
+                return;
+              }
+              try {
+                await api(`/v1/merchant/clients/${clientId}/adjust-money`, {
+                  method: "POST",
+                  json: adjustKind === "due"
+                    ? { dueTaka: val, reason: adjustReason.trim() }
+                    : { advanceTaka: val, reason: adjustReason.trim() },
+                });
+                setActiveModal(null);
+                setNotice(`${adjustKind === "due" ? t(lang, "dueBucketLabel") : t(lang, "advanceBucketLabel")} ${lang === "bn" ? "আপডেট হয়েছে ✓" : "updated ✓"}`);
+                load(clientId);
+              } catch (ex) {
+                setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+              }
+            }}>
+              <label>
+                {adjustKind === "due"
+                  ? (lang === "bn" ? "নতুন বকেয়া (৳) *" : "New Due (৳) *")
+                  : (lang === "bn" ? "নতুন অগ্রিম (৳) *" : "New Advance (৳) *")}
+                <input type="number" min="0" step="1" required value={adjustAmt} onChange={(e) => setAdjustAmt(e.target.value)} />
+              </label>
+              <label>
+                {lang === "bn" ? "কারণ *" : "Reason *"}
+                <input type="text" required minLength={2} maxLength={200} placeholder={lang === "bn" ? "যেমন: আগের হিসাব সংশোধন" : "e.g. Opening balance correction"} value={adjustReason} onChange={(e) => setAdjustReason(e.target.value)} />
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
+                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
+              </div>
+            </form>
           </div>
         </div>
       )}
