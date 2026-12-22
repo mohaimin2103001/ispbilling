@@ -286,7 +286,7 @@ export default function ClientProfilePage() {
     return () => clearTimeout(timer);
   }, [activeModal, clientSearch, clientId]);
 
-  const uploadDoc = async (docType: "photo" | "nid" | "trade_license", file?: File) => {
+  const uploadDoc = async (docType: "photo" | "nid" | "nid_front" | "nid_back", file?: File) => {
     if (!file || !clientId) return;
     const r = new FileReader();
     r.onload = async () => {
@@ -880,20 +880,30 @@ export default function ClientProfilePage() {
               {data.client.nidNumber && (
                 <div style={{ fontSize: 13, marginTop: 4 }}>{t(lang, "nidNumberLabel")}: <strong>{data.client.nidNumber}</strong></div>
               )}
-              {data.client.nidDocDataUrl && String(data.client.nidDocDataUrl).startsWith("data:image/") && (
-                <div style={{ marginTop: 8 }}>
-                  <img
-                    src={String(data.client.nidDocDataUrl)}
-                    alt="NID"
-                    style={{ maxHeight: 110, borderRadius: 8, border: "1px solid var(--line)" }}
-                  />
+              {((data.client.nidDocDataUrl && String(data.client.nidDocDataUrl).startsWith("data:image/")) ||
+                (data.client.tradeLicenseDocBase64 && String(data.client.tradeLicenseDocBase64).startsWith("data:image/"))) && (
+                <div style={{ marginTop: 8, display: "flex", gap: 10, flexWrap: "wrap" }}>
+                  {data.client.nidDocDataUrl && String(data.client.nidDocDataUrl).startsWith("data:image/") && (
+                    <img
+                      src={String(data.client.nidDocDataUrl)}
+                      alt="NID Front"
+                      style={{ maxHeight: 110, borderRadius: 8, border: "1px solid var(--line)" }}
+                    />
+                  )}
+                  {data.client.tradeLicenseDocBase64 && String(data.client.tradeLicenseDocBase64).startsWith("data:image/") && (
+                    <img
+                      src={String(data.client.tradeLicenseDocBase64)}
+                      alt="NID Back"
+                      style={{ maxHeight: 110, borderRadius: 8, border: "1px solid var(--line)" }}
+                    />
+                  )}
                 </div>
               )}
               <div style={{ display: "grid", gap: 10, marginTop: 10 }}>
                 {([
                   ["photo", t(lang, "photoDocLabel"), data.documents.photo, "image/*"],
-                  ["nid", t(lang, "nidDocCheckLabel"), data.documents.nid, "image/*,.pdf"],
-                  ["trade_license", t(lang, "tradeLicenseDocLabel"), data.documents.tradeLicense, "image/*,.pdf"],
+                  ["nid_front", lang === "bn" ? "NID সামনের অংশ" : "NID Front", data.documents.nid, "image/*,.pdf"],
+                  ["nid_back", lang === "bn" ? "NID পেছনের অংশ" : "NID Back", data.documents.tradeLicense, "image/*,.pdf"],
                 ] as const).map(([key, label, ok, accept]) => (
                   <div key={key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                     <span>

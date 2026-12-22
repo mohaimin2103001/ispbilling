@@ -1705,7 +1705,7 @@ clientsV2.post(
   "/:id/documents",
   requirePermission("clients.edit"),
   zValidator("json", z.object({
-    docType: z.enum(["photo", "nid", "trade_license"]),
+    docType: z.enum(["photo", "nid", "nid_front", "nid_back", "trade_license"]),
     dataUrl: z.string().min(10).max(4_000_000),
   })),
   async (c) => {
@@ -1714,12 +1714,12 @@ clientsV2.post(
     const b = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
       await assertClientInScope(tx, user, id);
-      if (b.docType === "nid" && user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
+      if ((b.docType === "nid" || b.docType === "nid_front" || b.docType === "nid_back") && user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
         throw new HTTPException(403, { message: "Missing NID edit permission (clients.edit.nid)" });
       }
       if (b.docType === "photo") {
         await tx`UPDATE clients SET photo_data_url = ${b.dataUrl}, version = version + 1 WHERE id = ${id}`;
-      } else if (b.docType === "trade_license") {
+      } else if (b.docType === "nid_back" || b.docType === "trade_license") {
         await tx`UPDATE clients SET trade_license_doc_base64 = ${b.dataUrl}, version = version + 1 WHERE id = ${id}`;
       } else {
         const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
