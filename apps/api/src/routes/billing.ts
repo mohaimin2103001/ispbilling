@@ -291,6 +291,8 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       billable_clients: string;
       target_paisa: string;
       achieved_paisa: string;
+      due_collected_paisa: string;
+      advance_collected_paisa: string;
     }[]>`
       SELECT
         (SELECT COUNT(*) FROM clients cl
@@ -309,7 +311,29 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
            WHERE p.is_reversed = false AND p.is_test = false
              AND to_char(p.received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
              AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS achieved_paisa`;
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS achieved_paisa,
+        (SELECT COALESCE(SUM(
+             COALESCE((al.diff->>'payDuePaisa')::bigint, 0) +
+             COALESCE((al.diff->>'duePaidPaisa')::bigint, 0)
+           ), 0)
+           FROM activity_log al
+           JOIN clients cl ON cl.id::text = al.entity_id
+           WHERE al.entity = 'client'
+             AND al.action IN ('payment.recharged', 'payment.second_recharge_to_advance', 'payment.collected_v2', 'payment.due_collected')
+             AND to_char(al.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS due_collected_paisa,
+        (SELECT COALESCE(SUM(
+             COALESCE((al.diff->>'addedToAdvancePaisa')::bigint, 0) +
+             COALESCE((al.diff->>'advanceAddedPaisa')::bigint, 0)
+           ), 0)
+           FROM activity_log al
+           JOIN clients cl ON cl.id::text = al.entity_id
+           WHERE al.entity = 'client'
+             AND al.action IN ('payment.recharged', 'payment.second_recharge_to_advance', 'payment.advance_deposited', 'payment.collected_v2')
+             AND to_char(al.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
+             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
+             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS advance_collected_paisa`;
 
     const [branchRow] = branchScope
       ? await tx<{ id: string; name: string }[]>`SELECT id, name FROM branches WHERE id = ${branchScope} LIMIT 1`
@@ -320,8 +344,15 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
 
   const targetPaisa = Number(stats.targetRow.target_paisa ?? 0);
   const achievedPaisa = Number(stats.targetRow.achieved_paisa ?? 0);
-  const remainingPaisa = Math.max(0, targetPaisa - achievedPaisa);
-  const targetPercent = targetPaisa > 0 ? Math.min(100, Math.round((achievedPaisa / targetPaisa) * 100)) : 0;
+  const dueCollectedPaisa = Math.min(achievedPaisa, Math.max(0, Number(stats.targetRow.due_collected_paisa ?? 0)));
+  const advanceCollectedPaisa = Math.min(
+    Math.max(0, achievedPaisa - dueCollectedPaisa),
+    Math.max(0, Number(stats.targetRow.advance_collected_paisa ?? 0)),
+  );
+  const monthlyBillCollectedPaisa = Math.max(0, achievedPaisa - dueCollectedPaisa - advanceCollectedPaisa);
+  const remainingPaisa = Math.max(0, targetPaisa - monthlyBillCollectedPaisa);
+  const overTargetPaisa = Math.max(0, monthlyBillCollectedPaisa - targetPaisa);
+  const targetPercent = targetPaisa > 0 ? Math.round((monthlyBillCollectedPaisa / targetPaisa) * 100) : 0;
 
   return c.json({
     role: user.role,
@@ -363,7 +394,11 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
       billableClients: Number(stats.targetRow.billable_clients ?? 0),
       targetPaisa,
       achievedPaisa,
+      monthlyBillCollectedPaisa,
+      dueCollectedPaisa,
+      advanceCollectedPaisa,
       remainingPaisa,
+      overTargetPaisa,
       percent: targetPercent,
     },
   });

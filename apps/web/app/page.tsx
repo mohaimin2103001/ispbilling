@@ -72,7 +72,11 @@ interface DashboardData {
     billableClients: number;
     targetPaisa: number;
     achievedPaisa: number;
+    monthlyBillCollectedPaisa?: number;
+    dueCollectedPaisa?: number;
+    advanceCollectedPaisa?: number;
     remainingPaisa: number;
+    overTargetPaisa?: number;
     percent: number;
   };
 }
@@ -310,28 +314,87 @@ export default function DashboardPage() {
             </Link>
           </div>
 
-          {/* Point 56: Monthly Target vs Achievement */}
-          {d.targetVsAchievement && (
-            <div className="card" style={{ marginBottom: 14 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
-                <div>
-                  <h3 style={{ margin: 0 }}>{t(lang, "targetVsAchievement")} ({formatNum(d.targetVsAchievement.month, lang)})</h3>
-                  <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                    {t(lang, "billingClientsSub")}: <strong>{formatNum(d.targetVsAchievement.billableClients, lang)}</strong>
+          {/* Point 56: Monthly Target vs Achievement + Due / Advance Breakdown Graph */}
+          {d.targetVsAchievement && (() => {
+            const tv = d.targetVsAchievement;
+            const monthlyBill = tv.monthlyBillCollectedPaisa ?? tv.achievedPaisa;
+            const dueCol = tv.dueCollectedPaisa ?? 0;
+            const advCol = tv.advanceCollectedPaisa ?? 0;
+            const overPaisa = tv.overTargetPaisa ?? Math.max(0, monthlyBill - tv.targetPaisa);
+            const maxBar = Math.max(1, tv.targetPaisa, monthlyBill, dueCol, advCol);
+            return (
+              <div className="card" style={{ marginBottom: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+                  <div>
+                    <h3 style={{ margin: 0 }}>{t(lang, "targetVsAchievement")} ({formatNum(tv.month, lang)})</h3>
+                    <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                      {t(lang, "billingClientsSub")}: <strong>{formatNum(tv.billableClients, lang)}</strong>
+                      {" · "}
+                      {lang === "bn" ? "মোট আদায়" : "Total Collected"}: <strong>{formatMoney(tv.achievedPaisa, lang)}</strong>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 13, alignItems: "center" }}>
+                    <span>{t(lang, "targetLabel")}: <strong>{formatMoney(tv.targetPaisa, lang)}</strong></span>
+                    <span style={{ color: "var(--green-600)" }}>
+                      {lang === "bn" ? "মাসিক বিল আদায়" : "Monthly Bill"}: <strong>{formatMoney(monthlyBill, lang)}</strong>
+                    </span>
+                    {overPaisa > 0 ? (
+                      <span style={{ color: "#2563eb" }}>
+                        {lang === "bn" ? "অতিরিক্ত আদায়" : "Over Target"}: <strong>+{formatMoney(overPaisa, lang)}</strong>
+                      </span>
+                    ) : (
+                      <span style={{ color: "var(--amber)" }}>
+                        {t(lang, "remainingLabel")}: <strong>{formatMoney(tv.remainingPaisa, lang)}</strong>
+                      </span>
+                    )}
+                    <span className={`pill ${tv.percent > 100 ? "blue" : "green"}`}>
+                      {formatPercent(tv.percent, lang)}
+                    </span>
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
-                  <span>{t(lang, "targetLabel")}: <strong>{formatMoney(d.targetVsAchievement.targetPaisa, lang)}</strong></span>
-                  <span style={{ color: "var(--green-600)" }}>{t(lang, "achievedLabel")}: <strong>{formatMoney(d.targetVsAchievement.achievedPaisa, lang)}</strong></span>
-                  <span style={{ color: "var(--amber)" }}>{t(lang, "remainingLabel")}: <strong>{formatMoney(d.targetVsAchievement.remainingPaisa, lang)}</strong></span>
-                  <span className="pill green">{formatPercent(d.targetVsAchievement.percent, lang)}</span>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${Math.min(100, tv.percent)}%` }} />
+                </div>
+
+                {/* Separate Graph: Monthly Bill vs Due Collected vs Advance Collected */}
+                <div style={{ marginTop: 12, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10 }}>
+                  {[
+                    {
+                      label: lang === "bn" ? "মাসিক বিল (লক্ষ্যমাত্রার %)" : "Monthly Bill",
+                      val: monthlyBill,
+                      sub: `${formatPercent(tv.percent, lang)} ${lang === "bn" ? "লক্ষ্যের" : "of target"}`,
+                      color: "#16a34a",
+                    },
+                    {
+                      label: lang === "bn" ? "বকেয়া আদায় (Due)" : "Due Collected",
+                      val: dueCol,
+                      sub: tv.achievedPaisa > 0 ? `${formatPercent(Math.round((dueCol / tv.achievedPaisa) * 100), lang)} ${lang === "bn" ? "মোটের" : "of total"}` : "0%",
+                      color: "#d97706",
+                    },
+                    {
+                      label: lang === "bn" ? "অগ্রিম আদায় (Advance)" : "Advance Collected",
+                      val: advCol,
+                      sub: tv.achievedPaisa > 0 ? `${formatPercent(Math.round((advCol / tv.achievedPaisa) * 100), lang)} ${lang === "bn" ? "মোটের" : "of total"}` : "0%",
+                      color: "#2563eb",
+                    },
+                  ].map((item) => (
+                    <div key={item.label} style={{ padding: "8px 10px", borderRadius: 8, background: "var(--bg)", border: "1px solid var(--line)" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 4 }}>
+                        <span style={{ color: "var(--muted)" }}>{item.label}</span>
+                        <span style={{ fontSize: 11, color: "var(--muted)" }}>{item.sub}</span>
+                      </div>
+                      <div style={{ fontWeight: 700, fontSize: 14, color: item.color, marginBottom: 6 }}>
+                        {formatMoney(item.val, lang)}
+                      </div>
+                      <div style={{ height: 7, borderRadius: 99, background: "var(--line)", overflow: "hidden" }}>
+                        <div style={{ height: "100%", width: `${Math.min(100, Math.round((item.val / maxBar) * 100))}%`, background: item.color, borderRadius: 99 }} />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${Math.min(100, d.targetVsAchievement.percent)}%` }} />
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Attention Required: Expiring Today, Unmatched Payments & Active Network Alerts */}
           <div
