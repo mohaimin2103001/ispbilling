@@ -1718,7 +1718,7 @@ export default function ClientProfilePage() {
                     <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                       <input
                         type={showNewPppoePass ? "text" : "password"}
-                        minLength={6}
+                        minLength={1}
                         placeholder={t(lang, "optionalKeepPassPlaceholder")}
                         value={newPppoePass}
                         onChange={(e) => setNewPppoePass(e.target.value)}
@@ -1935,7 +1935,7 @@ export default function ClientProfilePage() {
                       <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                         <input
                           type={showNewPppoePass ? "text" : "password"}
-                          minLength={6}
+                          minLength={1}
                           placeholder={t(lang, "optionalKeepPassPlaceholder")}
                           value={newPppoePass}
                           onChange={(e) => setNewPppoePass(e.target.value)}

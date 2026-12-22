@@ -150,8 +150,8 @@ clientsV2.post(
       if (!b.pppoeUsername || b.pppoeUsername.trim().length < 2) {
         throw new HTTPException(400, { message: "PPPoE username is required" });
       }
-      if (!b.pppoePassword || b.pppoePassword.length < 4) {
-        throw new HTTPException(400, { message: "PPPoE password (min 4 characters) is required" });
+      if (!b.pppoePassword || b.pppoePassword.length < 1) {
+        throw new HTTPException(400, { message: "PPPoE password is required" });
       }
     }
     const cleanPppoeUser = isMac ? null : b.pppoeUsername!.trim();
@@ -371,8 +371,8 @@ clientsV2.post(
       if (!b.pppoeUsername || b.pppoeUsername.trim().length < 2) {
         throw new HTTPException(400, { message: "PPPoE username is required" });
       }
-      if (!b.pppoePassword || b.pppoePassword.length < 4) {
-        throw new HTTPException(400, { message: "PPPoE password (min 4 characters) is required" });
+      if (!b.pppoePassword || b.pppoePassword.length < 1) {
+        throw new HTTPException(400, { message: "PPPoE password is required" });
       }
     }
     const cleanPppoeUser = isMac ? null : b.pppoeUsername!.trim();
@@ -1118,7 +1118,7 @@ clientsV2.post(
   zValidator("json", z.object({
     items: z.array(z.object({
       pppoeUsername: z.string().trim().min(2).max(64),
-      pppoePassword: z.string().min(4).max(128),
+      pppoePassword: z.string().min(1).max(128),
       name: z.string().trim().min(1).max(120),
       phone: z.string().trim().min(10).max(20),
       packageId: z.string().uuid(),
@@ -1242,7 +1242,7 @@ clientsV2.post(
   zValidator("json", z.object({
     rows: z.array(z.object({
       pppoeUsername: z.string().trim().min(1),
-      pppoePassword: z.string().min(4).max(128).optional(),
+      pppoePassword: z.string().min(1).max(128).optional(),
       packageId: z.string().uuid().optional(),
       connectionType: z.enum(["pppoe", "mac"]).optional(),
       name: z.string().trim().min(1).max(120).optional(),
@@ -1765,7 +1765,7 @@ clientsV2.patch(
     macAddress: z.string().max(32).nullable().optional(),
     staticIp: z.string().max(45).nullable().optional(),
     pppoeUsername: z.string().trim().min(3).max(64).regex(/^[A-Za-z0-9._-]+$/).nullable().optional(),
-    pppoePassword: z.string().min(6).max(64).optional(),
+    pppoePassword: z.string().min(1).max(64).optional(),
     billDay: z.number().int().min(1).max(31).optional(),
     permanentDiscountTaka: z.number().min(0).max(1_000_000).optional(),
     clientType: z.enum(["regular", "vip", "free"]).optional(),

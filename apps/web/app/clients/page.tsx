@@ -605,7 +605,7 @@ function ClientsPageInner() {
   const macAddrOk = /^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(macAddress.trim());
   const step1Valid =
     (connectionType === "pppoe"
-      ? (pppoeUsername.trim().length >= 2 && pppoePassword.length >= 4 && !checkingUser && !dupOwner)
+      ? (pppoeUsername.trim().length >= 2 && pppoePassword.length >= 1 && !checkingUser && !dupOwner)
       : macAddrOk) &&
     fullName.trim().length >= 1 &&
     phone.trim().length >= 10 &&
@@ -862,7 +862,6 @@ function ClientsPageInner() {
     if (!isValidBdPhoneInput(editPhone)) { setEditErr(t(lang, "invalidPhoneErr")); setEditTab(1); return; }
     if (editAltPhone.trim() && !isValidBdPhoneInput(editAltPhone)) { setEditErr(`${t(lang, "altPhoneLabel")}: ${t(lang, "invalidPhoneErr")}`); setEditTab(2); return; }
     if (editConnType === "pppoe" && !editPppoeUser.trim()) { setEditErr(`${t(lang, "pppoeUsername")} *`); setEditTab(1); return; }
-    if (editConnType === "pppoe" && editPppoePass && editPppoePass.length < 6) { setEditErr(`${t(lang, "pppoePassword")}: min 6 chars`); setEditTab(1); return; }
     if (editConnType === "mac" && !/^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/.test(editMacAddress.trim())) { setEditErr("MAC Address must be in AA:BB:CC:DD:EE:FF format"); setEditTab(1); return; }
     if (editConnType === "pppoe" && routers.length > 0 && !editRouterId) { setEditErr(`${t(lang, "mikrotikRouter")} *`); setEditTab(1); return; }
     if (!editPackageId) { setEditErr(`${t(lang, "packageLabel")} *`); setEditTab(1); return; }
