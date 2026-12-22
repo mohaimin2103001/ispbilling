@@ -686,6 +686,9 @@ export default function ClientProfilePage() {
                       setLocPopId(String(data.client.popId ?? ""));
                       setLocZoneId(String(data.client.zoneId ?? ""));
                       setLocAreaId(String(data.client.areaId ?? ""));
+                      setHwDivision(String(data.client.division ?? ""));
+                      setHwDistrict(String(data.client.district ?? ""));
+                      setHwThana(String(data.client.thana ?? ""));
                       setErr(null);
                       setActiveModal("location");
                     }}>{t(lang, "editLocationBtn")}</button>
@@ -960,6 +963,9 @@ export default function ClientProfilePage() {
                       setLocPopId(String(data.client.popId ?? ""));
                       setLocZoneId(String(data.client.zoneId ?? ""));
                       setLocAreaId(String(data.client.areaId ?? ""));
+                      setHwDivision(String(data.client.division ?? ""));
+                      setHwDistrict(String(data.client.district ?? ""));
+                      setHwThana(String(data.client.thana ?? ""));
                       setErr(null);
                       setActiveModal("location");
                     }}
@@ -1832,6 +1838,9 @@ export default function ClientProfilePage() {
                       areaId: locAreaId || null,
                     } : {}),
                     address: editAddr || null,
+                    division: hwDivision.trim() || null,
+                    district: hwDistrict.trim() || null,
+                    thana: hwThana.trim() || null,
                     latitude: Number.isFinite(finalLat) ? finalLat : null,
                     longitude: Number.isFinite(finalLng) ? finalLng : null,
                     googleMapsLink: autoMapLink,
@@ -1861,6 +1870,9 @@ export default function ClientProfilePage() {
                 </select>
               </label>
               <label>{t(lang, "addressLabel")}<input value={editAddr} onChange={(e) => setEditAddr(e.target.value)} /></label>
+              <label>Division<input value={hwDivision} onChange={(e) => setHwDivision(e.target.value)} /></label>
+              <label>District<input value={hwDistrict} onChange={(e) => setHwDistrict(e.target.value)} /></label>
+              <label>Thana<input value={hwThana} onChange={(e) => setHwThana(e.target.value)} /></label>
               <label>{t(lang, "mapsLinkLabel")} / Lat, Lng
                 <input
                   placeholder="24.36258108793081, 88.63885756112069"
@@ -1961,9 +1973,6 @@ export default function ClientProfilePage() {
                     onuMac: hwOnuMac.trim() || null,
                     homeRouterVendor: hwRouterVendor.trim() || null,
                     homeRouterRemoteIp: hwRouterRemoteIp.trim() || null,
-                    division: hwDivision.trim() || null,
-                    district: hwDistrict.trim() || null,
-                    thana: hwThana.trim() || null,
                   },
                 });
                 setActiveModal(null);
@@ -2003,9 +2012,6 @@ export default function ClientProfilePage() {
                 <label>{t(lang, "onuMacLabel")}<input value={hwOnuMac} onChange={(e) => setHwOnuMac(e.target.value)} placeholder="AA:BB:CC:11:22:33" /></label>
                 <label>{t(lang, "homeRouterVendorLabel")}<input value={hwRouterVendor} onChange={(e) => setHwRouterVendor(e.target.value)} /></label>
                 <label>{t(lang, "homeRouterRemoteIpLabel")}<input value={hwRouterRemoteIp} onChange={(e) => setHwRouterRemoteIp(e.target.value)} placeholder="100.64.x.x" /></label>
-                <label>Division<input value={hwDivision} onChange={(e) => setHwDivision(e.target.value)} /></label>
-                <label>District<input value={hwDistrict} onChange={(e) => setHwDistrict(e.target.value)} /></label>
-                <label>Thana<input value={hwThana} onChange={(e) => setHwThana(e.target.value)} /></label>
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 10 }}>
                 <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
