@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
+import { formatDisplayDate, formatLastOnline, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
 interface GisData {
@@ -14,9 +14,14 @@ interface GisData {
     code: string;
     name: string;
     phone?: string | null;
-    pppoeUsername: string;
+    pppoeUsername: string | null;
+    isMacUser?: boolean;
+    macAddress?: string | null;
     status: string;
     isOnline: boolean;
+    lastSeenAt?: string | null;
+    lastLogoutAt?: string | null;
+    createdAt?: string | null;
     latitude: number;
     longitude: number;
     packageName?: string | null;
@@ -143,11 +148,26 @@ export default function GisMapPage() {
         const telHtml = cl.phone
           ? `<a href="tel:${cl.phone}">${formatNum(cl.phone, lang)}</a>`
           : "—";
+        const lo = formatLastOnline(
+          {
+            isOnline: Boolean(cl.isOnline),
+            lastSeenAt: cl.lastSeenAt ?? null,
+            lastLogoutAt: cl.lastLogoutAt ?? null,
+            createdAt: cl.createdAt ?? null,
+          },
+          lang,
+        );
+        const identityHtml = cl.isMacUser
+          ? `<div>MAC: <code>${cl.macAddress || "—"}</code></div>`
+          : `<div>PPPoE: <code>${cl.pppoeUsername || "—"}</code></div>`;
         m.bindPopup(
           `<div style="min-width:210px;line-height:1.45;font-size:12.5px">` +
             `<div><strong>${cl.name}</strong> <span style="opacity:.7">(${cl.code})</span></div>` +
-            `<div style="margin:3px 0"><span style="display:inline-block;padding:1px 7px;border-radius:999px;background:${col};color:#fff;font-size:11px;font-weight:600">${statusText}</span></div>` +
-            `<div>PPPoE: <code>${cl.pppoeUsername}</code></div>` +
+            `<div style="margin:3px 0;display:flex;align-items:center;gap:6px;flex-wrap:wrap">` +
+              `<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:${col};color:#fff;font-size:11px;font-weight:600">${statusText}</span>` +
+              `<span style="font-size:11px;color:#555">${lo.primary}${lo.secondary ? ` (${lo.secondary})` : ""}</span>` +
+            `</div>` +
+            identityHtml +
             `<div>${t(lang, "packageLabel")}: <strong>${pkgStr}</strong></div>` +
             `<div>${t(lang, "expireDate")}: ${formatDisplayDate(cl.expiresOn ?? null, lang)}</div>` +
             `<div>${t(lang, "dueCard")}: <strong>${dueStr}</strong></div>` +

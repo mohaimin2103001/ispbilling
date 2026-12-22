@@ -234,7 +234,11 @@ dec14Modules.get("/gis/nodes", requirePermission("clients.view"), async (c) => {
           LEFT JOIN pops p ON p.id = sb.pop_id
           LEFT JOIN areas a ON a.id = sb.area_id`;
     const clients = await tx`
-      SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername", c.status, c.is_online AS "isOnline",
+      SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername",
+             COALESCE(c.is_mac_user, false) AS "isMacUser", c.mac_address AS "macAddress",
+             c.status, c.is_online AS "isOnline",
+             c.last_seen_at AS "lastSeenAt", c.created_at AS "createdAt",
+             (SELECT sh.ended_at FROM session_history sh WHERE sh.client_id = c.id ORDER BY sh.ended_at DESC LIMIT 1) AS "lastLogoutAt",
              c.latitude, c.longitude,
              pk.name AS "packageName", pk.display_speed_mbps AS "displaySpeedMbps",
              to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
