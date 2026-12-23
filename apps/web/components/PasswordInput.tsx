@@ -1,5 +1,6 @@
 "use client";
 import { useState, type InputHTMLAttributes } from "react";
+import { Icon } from "./Icon";
 
 export function PasswordInput({
   style,
@@ -31,7 +32,7 @@ export function PasswordInput({
           color: "var(--muted)",
         }}
       >
-        {show ? "🙈" : "👁"}
+        <Icon name={show ? "eyeOff" : "eye"} />
       </button>
     </div>
   );

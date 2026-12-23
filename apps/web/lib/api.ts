@@ -6,12 +6,16 @@ export const API_BASE =
 const BASE = API_BASE;
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public code?: string, public info?: { resource?: string; limit?: number; feature?: string }) {
     super(message);
   }
 }
 
 interface ProblemPayload {
+  code?: string;
+  resource?: string;
+  limit?: number;
+  feature?: string;
   title?: string;
   message?: string;
   error?: { message?: string; issues?: { path?: (string | number)[]; message?: string }[] };
@@ -63,7 +67,9 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown;
   })();
   if (!res.ok) {
     const problem = (await res.json().catch(() => null)) as ProblemPayload | null;
-    throw new ApiError(res.status, extractApiError(problem, res.statusText));
+    // Any screen that runs into a plan limit gets the same explanation (Shell listens).
+    if (problem?.code === "plan_limit" && typeof window !== "undefined") window.dispatchEvent(new CustomEvent("plan-limit", { detail: problem }));
+    throw new ApiError(res.status, extractApiError(problem, res.statusText), problem?.code, problem ?? undefined);
   }
   return (await res.json()) as T;
 }

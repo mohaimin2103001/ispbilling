@@ -1,9 +1,11 @@
 import { keyFromBase64 } from "@isp/crypto";
 import {
   archiveOldIpLogs,
+  blockLocalDeviceHosts,
   checkAbnormalBandwidthAlerts,
   createSql,
   evaluateAreaDownIncidents,
+  heartbeat,
   pollTenantOlts,
   pollTenantRouters,
   processCommandQueueBatch,
@@ -25,6 +27,7 @@ import { loadEnv } from "./env.js";
 const env = loadEnv();
 const sql = createSql(env.DATABASE_URL, { max: 3 });
 const kek = keyFromBase64(env.MASTER_KEY_B64);
+blockLocalDeviceHosts(env.NODE_ENV === "production");
 let lastBilledDay = "";
 let lastExpiredDay = "";
 let lastAbnBwHour = "";
@@ -38,8 +41,10 @@ async function processCommandsTick() {
   try {
     const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
     for (const t of tenants) {
-      await tenantTx(sql, { tenantId: t.id }, (tx) => processCommandQueueBatch(tx, t.id, kek, 25));
+      // One merchant's unreachable router must not hold up everyone else's commands.
+      await tenantTx(sql, { tenantId: t.id }, (tx) => processCommandQueueBatch(tx, t.id, kek, 25)).catch((e) => console.error(`commands failed for ${t.id}`, e));
     }
+    await heartbeat(sql, "commands", { merchants: tenants.length });
   } catch (e) {
     console.error("command queue tick failed", e);
   } finally {
@@ -54,11 +59,14 @@ async function pollOltsTick() {
     const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
     const now = new Date();
     for (const t of tenants) {
-      await tenantTx(sql, { tenantId: t.id }, async (tx) => {
-        await pollTenantOlts(tx, t.id, kek);
-        await evaluateAreaDownIncidents(tx, t.id, now);
-      });
+      try {
+        await pollTenantOlts(sql, t.id, kek);
+        await tenantTx(sql, { tenantId: t.id }, (tx) => evaluateAreaDownIncidents(tx, t.id, now));
+      } catch (e) {
+        console.error(`olt poll failed for ${t.id}`, e);
+      }
     }
+    await heartbeat(sql, "olts", { merchants: tenants.length });
   } catch (e) {
     console.error("olt poll tick failed", e);
   } finally {
@@ -76,8 +84,9 @@ async function pollRoutersTick() {
       await tenantTx(sql, { tenantId: t.id }, async (tx) => {
         await pollTenantRouters(tx, t.id, kek, now, { respectSyncInterval: true, reconcileSecrets: true });
         await evaluateAreaDownIncidents(tx, t.id, now);
-      });
+      }).catch((e) => console.error(`router poll failed for ${t.id}`, e));
     }
+    await heartbeat(sql, "routers", { merchants: tenants.length });
   } catch (e) {
     console.error("router poll tick failed", e);
   } finally {
@@ -122,6 +131,7 @@ async function tick() {
       lastExpiredDay = today;
       console.log(`auto-expire 11:59 ${today}: ${expiredCount} clients`);
     }
+    await heartbeat(sql, "scheduler", { merchants: tenants.length, lastBilledDay });
   } catch (e) {
     console.error("worker tick failed", e);
   }
@@ -133,4 +143,5 @@ setInterval(tick, 60_000);
 setInterval(processCommandsTick, 15_000);
 setInterval(pollRoutersTick, 30_000);
 setInterval(pollOltsTick, 1_800_000);
+void pollOltsTick();
 console.log("worker started (60s scheduler + 15s command queue + 30s MikroTik poller + 30m OLT poller)");

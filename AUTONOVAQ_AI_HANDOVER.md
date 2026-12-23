@@ -203,3 +203,11 @@
 - **Ticket Topics & Call End:** `GET /v1/merchant/tickets/topics` auto-seeds default SLA topics when empty; CTI Screen Pop adds `End Call` and auto-expires stale `ringing` calls after 45s.
 - **Bind MAC, MikroTik Re-sync, Outbox Queue Worker & Packages:** `POST /mac-bind` & `POST /push-secret` log results and report honest `pushed` / `queued_unreachable` / `no_router` status; added 8s background outbox worker loop (`processCommandQueueBatch`); added `speedPriceWarning` in `packages.ts` and fixed `50Mbps` (`৳750`) > `30Mbps` (`৳630`).
 - **Labels, Empty States & IP Log:** Humanized `Missing fields` (`Full Address, POP, Area, Location`), clean Connection Path labels, single `No live data` empty state, `open_sessions` included in `GET /ip-logs/client/:clientId`, consistent `Days (1–3)` and `Monthly Bill Day (1–31)`.
+
+### SaaS platform, OLT readers and redesign (23 December 2026)
+- **Read first:** [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) (features), [docs/PRODUCTION.md](docs/PRODUCTION.md) (go-live). `pnpm demo` runs everything locally with sample data.
+- **Platform (`0037_saas_platform.sql`, `platform.ts`, `routes/platform.ts`, `public-saas.ts`, `subscription.ts`, `lib/entitlements.ts`):** the console uses the `isp_platform` database role and its own cookie `psid`; merchants keep `isp_app` + RLS. New tables need explicit GRANTs for each role. Plan limits and modules are enforced in the API, not only hidden in the panel. An ended plan never deletes data or cuts a customer's line.
+- **Customer portal (`0035`, `portal-claims.ts`, `routes/public-portal.ts`):** a TrxID typed by a customer is only a claim. It pays the bill when it matches a received payment, or when the merchant approves it.
+- **Remote router (`0034`):** consent needs the connection password; panel cookies never pass through the proxy (tested).
+- **OLT (`0036`, `snmp-client.ts`, `olt-drivers.ts`, `olt-sync.ts`):** VSOL, BDCOM, Corelink, C-DATA. Verified with simulated devices only; ONU write actions stay blocked.
+- **Design:** tokens in `globals.css` (`--signal`, `--ok`, `--red`, `--amber`, `--chart-1..5`, `--btn`). No fixed colours and no emoji: use `<Icon>`. Row menus use `ref={floatMenu()}`. New text goes in `i18n-saas.ts`; server errors reach the user through `errText()`.

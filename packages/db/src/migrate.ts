@@ -19,6 +19,8 @@ export async function migrate(url: string, dir = join(dirname(fileURLToPath(impo
       });
       console.log(`applied ${f}`);
     }
+    // New tables must become visible to the super admin console too, minus their secrets.
+    await sql`SELECT grant_platform_access()`;
   } finally {
     await sql.end();
   }

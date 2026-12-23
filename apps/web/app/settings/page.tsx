@@ -1,9 +1,11 @@
 "use client";
+import { Icon } from "../../components/Icon";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
 import { ProfilePanel } from "../../components/ProfilePanel";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type DictKey } from "../../lib/i18n";
 
@@ -11,13 +13,13 @@ type SettingsTab = "profile" | "package" | "user_limit" | "invoice" | "payment" 
 
 interface AccountPlanPayload {
   planName: string;
-  monthlyPricePaisa: number;
+  monthlyPricePaisa: number | null;
   planStatus: string;
   startDate: string | null;
   nextPaymentDate: string | null;
-  clientLimit: number;
+  clientLimit: number | null;
   activeClientsAllBranches: number;
-  remainingClients: number;
+  remainingClients: number | null;
   maxBranches: number | null;
   totalBranches: number;
   branchBreakdown: { branchId: string; branchName: string; clientCount: number }[];
@@ -323,11 +325,11 @@ function SettingsInner() {
               <h3>{t(lang, "tabMyPackage")}</h3>
               <div className="stats" style={{ marginTop: 12 }}>
                 <div className="stat"><div className="label">{t(lang, "planLabel")}</div><div className="num">{plan.planName}</div></div>
-                <div className="stat"><div className="label">{t(lang, "monthlyPriceLabel")}</div><div className="num">{formatMoney(plan.monthlyPricePaisa, lang)}</div></div>
-                <div className="stat"><div className="label">{t(lang, "planStatusLabel")}</div><div className="num" style={{ color: "var(--green-600)" }}>{formatStatusLabel(plan.planStatus, lang)}</div></div>
+                <div className="stat"><div className="label">{t(lang, "monthlyPriceLabel")}</div><div className="num">{plan.monthlyPricePaisa === null ? t(lang, "s_priceTalk") : formatMoney(plan.monthlyPricePaisa, lang)}</div></div>
+                <div className="stat"><div className="label">{t(lang, "planStatusLabel")}</div><div className="num" style={{ color: "var(--green-600)" }}>{t(lang, `p_state_${plan.planStatus}` as DictKey)}</div></div>
               </div>
-              <p>{t(lang, "startDateLabel")}: <strong>{formatDisplayDate(plan.startDate, lang)}</strong> · {t(lang, "nextPaymentLabel")}: <strong>{plan.nextPaymentDate ? formatDisplayDate(plan.nextPaymentDate, lang) : t(lang, "trialLabel")}</strong></p>
-              <p>{t(lang, "userLimitLabel")}: <strong>{formatNum(plan.clientLimit, lang)}</strong> · {t(lang, "branchNameLabel")}: <strong>{formatNum(plan.totalBranches, lang)} / {plan.maxBranches != null ? formatNum(plan.maxBranches, lang) : "∞"}</strong></p>
+              <p>{t(lang, "startDateLabel")}: <strong>{formatDisplayDate(plan.startDate, lang)}</strong> · {t(lang, "nextPaymentLabel")}: <strong>{plan.nextPaymentDate ? formatDisplayDate(plan.nextPaymentDate, lang) : "—"}</strong></p>
+              <p>{t(lang, "userLimitLabel")}: <strong>{plan.clientLimit === null ? t(lang, "s_noLimit") : formatNum(plan.clientLimit, lang)}</strong> · {t(lang, "branchNameLabel")}: <strong>{formatNum(plan.totalBranches, lang)} / {plan.maxBranches != null ? formatNum(plan.maxBranches, lang) : "∞"}</strong></p>
             </div>
           )}
 
@@ -336,15 +338,15 @@ function SettingsInner() {
             <div className="card">
               <h3>{t(lang, "tabUserLimit")}</h3>
               <div className="stats" style={{ marginTop: 12 }}>
-                <div className="stat"><div className="label">{t(lang, "userLimitLabel")}</div><div className="num">{formatNum(plan.clientLimit, lang)}</div></div>
+                <div className="stat"><div className="label">{t(lang, "userLimitLabel")}</div><div className="num">{plan.clientLimit === null ? t(lang, "s_noLimit") : formatNum(plan.clientLimit, lang)}</div></div>
                 <div className="stat"><div className="label">{t(lang, "usedClientsLabel")}</div><div className="num">{formatNum(plan.activeClientsAllBranches, lang)}</div></div>
-                <div className="stat"><div className="label">{t(lang, "remainingClientsLabel")}</div><div className="num" style={{ color: "var(--green-600)" }}>{formatNum(plan.remainingClients, lang)}</div></div>
+                <div className="stat"><div className="label">{t(lang, "remainingClientsLabel")}</div><div className="num" style={{ color: "var(--green-600)" }}>{plan.remainingClients === null ? t(lang, "s_noLimit") : formatNum(plan.remainingClients, lang)}</div></div>
               </div>
               <div className="progress-track" style={{ marginBottom: 14 }}>
-                <div className="progress-fill" style={{ width: `${Math.min(100, Math.round((plan.activeClientsAllBranches / Math.max(1, plan.clientLimit)) * 100))}%` }} />
+                <div className="progress-fill" style={{ width: `${plan.clientLimit === null ? 0 : Math.min(100, Math.round((plan.activeClientsAllBranches / Math.max(1, plan.clientLimit)) * 100))}%` }} />
               </div>
               <p style={{ fontSize: 13, color: "var(--muted)", marginBottom: 12 }}>
-                {t(lang, "branchNameLabel")}: {formatNum(plan.totalBranches, lang)} / {plan.maxBranches != null ? formatNum(plan.maxBranches, lang) : "∞"} (Super Admin)
+                {t(lang, "branchNameLabel")}: {formatNum(plan.totalBranches, lang)} / {plan.maxBranches != null ? formatNum(plan.maxBranches, lang) : "∞"}
               </p>
               <h4>{t(lang, "branchBreakdownTitle")}</h4>
               <div className="table-wrap" style={{ marginTop: 8 }}>
@@ -430,7 +432,7 @@ function SettingsInner() {
                       <label>{t(lang, "gatewaySecretLabel")}
                         <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                           <input required type={showGwSecret ? "text" : "password"} autoComplete="new-password" value={gwSecret} onChange={(e) => setGwSecret(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
-                          <button type="button" aria-label={showGwSecret ? "Hide" : "Show"} onClick={() => setShowGwSecret((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showGwSecret ? "🙈" : "👁"}</button>
+                          <button type="button" aria-label={showGwSecret ? "Hide" : "Show"} onClick={() => setShowGwSecret((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}><Icon name={showGwSecret ? "eyeOff" : "eye"} size={16} /></button>
                         </div>
                       </label>
                       <label>{t(lang, "gatewayFeePercentLabel")}<input type="number" min={0} max={25} step="0.1" value={gwFeePercent} onChange={(e) => setGwFeePercent(e.target.value)} /></label>
@@ -637,7 +639,7 @@ function SettingsInner() {
               <label>{t(lang, "botTokenLabel")}
                 <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                   <input type={showTgToken ? "text" : "password"} autoComplete="new-password" value={tgBotToken} onChange={(e) => setTgBotToken(e.target.value)} placeholder={tgHasToken ? "••••••" : "123456:ABC-DEF..."} style={{ width: "100%", paddingRight: 36 }} />
-                  <button type="button" aria-label={showTgToken ? "Hide" : "Show"} onClick={() => setShowTgToken((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showTgToken ? "🙈" : "👁"}</button>
+                  <button type="button" aria-label={showTgToken ? "Hide" : "Show"} onClick={() => setShowTgToken((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}><Icon name={showTgToken ? "eyeOff" : "eye"} size={16} /></button>
                 </div>
               </label>
               <label>{t(lang, "recipientsLabel")}
@@ -734,7 +736,7 @@ function SettingsInner() {
                     },
                   });
                   if (typeof document !== "undefined") {
-                    document.documentElement.style.setProperty("--green-600", wlBrandColor);
+                    document.documentElement.style.setProperty("--signal", wlBrandColor);
                   }
                   setMsg(`${t(lang, "whiteLabelTitle")} ✓`);
                   loadAll();
@@ -842,12 +844,16 @@ function SettingsInner() {
                     </div>
                   </div>
                   <button type="button" className={`sc-btn ${x.active ? "" : "primary"}`} onClick={async () => {
-                    await api(`/v1/merchant/settings/extra-services/${x.code}/toggle`, {
-                      method: "POST",
-                      json: { active: x.stackable ? true : !x.active, quantity: 1 },
-                    });
-                    setMsg(`${x.name} ✓`);
-                    loadAll();
+                    try {
+                      await api(`/v1/merchant/settings/extra-services/${x.code}/toggle`, {
+                        method: "POST",
+                        json: { active: x.stackable ? true : !x.active, quantity: 1 },
+                      });
+                      setMsg(`${x.name} ✓`);
+                      loadAll();
+                    } catch (e) {
+                      setMsg(errText(lang, e));
+                    }
                   }}>
                     {x.active ? (x.stackable ? t(lang, "addMoreBtn") : formatStatusLabel("disabled", lang)) : t(lang, "activateBtn")}
                   </button>

@@ -147,7 +147,7 @@ export default function PackagesPage() {
         applyToAllClients && (res.appliedClients ?? 0) > 0
           ? `${name} ✓ (${formatNum(res.appliedClients ?? 0, lang)} ${t(lang, "clients")})`
           : `${name} ✓`;
-      setMsg(res.speedPriceWarning ? `${baseMsg} — ⚠ ${res.speedPriceWarning}` : baseMsg);
+      setMsg(res.speedPriceWarning ? `${baseMsg} — ${res.speedPriceWarning}` : baseMsg);
       setEditPkg(null);
       load(routerFilter);
     } catch (ex) {

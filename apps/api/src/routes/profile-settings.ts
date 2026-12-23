@@ -1,10 +1,12 @@
 import { decrypt, encrypt, hashPassword, sha256Hex, verifyPassword } from "@isp/crypto";
-import { appendActivity, DEFAULT_THRESHOLDS, enqueue, sendTelegramBotMessage, tenantTx } from "@isp/db";
+import { appendActivity, DEFAULT_THRESHOLDS, enqueue, getEntitlements, listPlans, sendTelegramBotMessage, tenantTx } from "@isp/db";
+import { planMonthlyPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import { CodedError } from "../lib/errors.js";
 import { requireAnyPermission, requirePermission } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
@@ -36,27 +38,23 @@ profileSettings.get("/profile", requirePermission("settings.view"), async (c) =>
              trade_licence AS "tradeLicence", business_address AS "businessAddress",
              support_phone AS "supportPhone", support_whatsapp AS "supportWhatsapp",
              support_hours AS "supportHours",
-             plan_name AS "planName", client_limit AS "clientLimit",
              COALESCE(brand_color, '#0f9d58') AS "brandColor",
-             custom_domain AS "customDomain", subdomain_slug AS "subdomainSlug",
-             to_char(next_payment_date, 'YYYY-MM-DD') AS "nextPaymentDate"
+             custom_domain AS "customDomain", subdomain_slug AS "subdomainSlug"
       FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
 
     const [cnt] = await tx<{ c: string }[]>`
       SELECT COUNT(*) AS c FROM clients WHERE deleted_at IS NULL AND is_inactive = false`;
-    const [extraPack] = await tx<{ qty: string }[]>`
-      SELECT COALESCE(SUM(quantity), 0) AS qty FROM merchant_extra_services
-      WHERE tenant_id = ${user.tenantId} AND service_code = 'user_limit_pack' AND active = true`;
+    const ent = (await getEntitlements(tx, user.tenantId))!;
     const [tfa] = await tx<{ enabled: boolean }[]>`
       SELECT enabled FROM user_2fa WHERE user_id = ${user.userId}`;
     const platformPayments = await tx`
       SELECT id, amount_paisa AS "amountPaisa", description, status, paid_at AS "paidAt"
-      FROM platform_payments ORDER BY paid_at DESC LIMIT 20`;
+      FROM platform_payments ORDER BY created_at DESC LIMIT 20`;
 
     return {
-      profile: p!,
+      profile: { ...p!, planName: ent.planName, clientLimit: ent.clientLimit, nextPaymentDate: user.role === "merchant" ? ent.endsAt : null } as Record<string, unknown>,
       usedClients: Number(cnt?.c ?? 0),
-      effectiveClientLimit: Number(p!["clientLimit"] ?? 500) + Number(extraPack?.qty ?? 0) * 100,
+      effectiveClientLimit: ent.clientLimit,
       twoFaEnabled: Boolean(tfa?.enabled),
       platformPayments,
     };
@@ -755,33 +753,22 @@ profileSettings.get("/settings/account-plan", requirePermission("settings.view")
   }
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
     await ensureProfileRow(tx, user.tenantId, user.userId);
+    const ent = (await getEntitlements(tx, user.tenantId))!;
     const [plan] = await tx<{
-      plan_name: string;
-      monthly_price_paisa: string;
-      status: string;
+      plan_capacity: number | null;
       start_date: string;
-      client_limit: number;
-      next_payment_date: string | null;
       partial_due_cap_paisa: string;
       max_branches: number | null;
       active_clients: string;
       total_branches: string;
     }[]>`
-      SELECT COALESCE(mp.plan_name, 'Starter') AS plan_name,
-             COALESCE(mp.monthly_price_paisa, 150000) AS monthly_price_paisa,
-             t.status,
-             to_char(t.created_at, 'YYYY-MM-DD') AS start_date,
-             COALESCE(mp.client_limit, 500) AS client_limit,
-             to_char(mp.next_payment_date, 'YYYY-MM-DD') AS next_payment_date,
+      SELECT t.plan_capacity, to_char(t.created_at, 'YYYY-MM-DD') AS start_date,
              t.partial_due_cap_paisa, t.max_branches,
              (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL AND is_inactive = false) AS active_clients,
              (SELECT COUNT(*) FROM branches) AS total_branches
       FROM tenants t
-      LEFT JOIN merchant_profiles mp ON mp.tenant_id = t.id
       WHERE t.id = ${user.tenantId}`;
-    const [extraPack] = await tx<{ qty: string }[]>`
-      SELECT COALESCE(SUM(quantity), 0) AS qty FROM merchant_extra_services
-      WHERE tenant_id = ${user.tenantId} AND service_code = 'user_limit_pack' AND active = true`;
+    const chosen = (await listPlans(tx)).find((x) => x.code === ent.chosenPlanCode);
     const branchBreakdown = await tx`
       SELECT b.id AS "branchId", b.name AS "branchName", COUNT(cl.id)::int AS "clientCount"
       FROM branches b
@@ -791,23 +778,23 @@ profileSettings.get("/settings/account-plan", requirePermission("settings.view")
     const invoices = await tx<{
       id: string; description: string; amount_paisa: string; status: string; paid_at: string;
     }[]>`
-      SELECT id, description, amount_paisa, status, paid_at
-      FROM platform_payments ORDER BY paid_at DESC LIMIT 50`;
+      SELECT id, description, amount_paisa, status, COALESCE(paid_at, created_at) AS paid_at
+      FROM platform_payments ORDER BY created_at DESC LIMIT 50`;
 
-    const clientLimit = Number(plan?.client_limit ?? 500) + Number(extraPack?.qty ?? 0) * 100;
+    const clientLimit = ent.clientLimit;
     const usedClients = Number(plan?.active_clients ?? 0);
     return {
-      planName: plan?.plan_name ?? "Starter",
-      monthlyPricePaisa: Number(plan?.monthly_price_paisa ?? 150000),
-      planStatus: plan?.status === "suspended" ? "expired" : "active",
+      planName: ent.planName,
+      monthlyPricePaisa: chosen ? planMonthlyPaisa(chosen, plan?.plan_capacity ?? null) : null,
+      planStatus: ent.state,
       startDate: plan?.start_date ?? null,
       clientLimit,
       activeClientsAllBranches: usedClients,
-      remainingClients: Math.max(0, clientLimit - usedClients),
+      remainingClients: clientLimit === null ? null : Math.max(0, clientLimit - usedClients),
       maxBranches: plan?.max_branches ?? null,
       totalBranches: Number(plan?.total_branches ?? 1),
       partialDueCapPaisa: Number(plan?.partial_due_cap_paisa ?? 20000),
-      nextPaymentDate: plan?.next_payment_date ?? null,
+      nextPaymentDate: ent.endsAt,
       branchBreakdown,
       invoices: invoices.map((i, idx) => ({
         id: i.id,
@@ -830,7 +817,7 @@ profileSettings.get("/settings/invoices/:id/pdf", requirePermission("settings.vi
   const id = c.req.param("id");
   const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const [inv] = await tx<{ id: string; description: string; amount_paisa: string; status: string; paid_at: string }[]>`
-      SELECT id, description, amount_paisa, status, to_char(paid_at, 'YYYY-MM-DD') AS paid_at
+      SELECT id, description, amount_paisa, status, to_char(COALESCE(paid_at, created_at), 'YYYY-MM-DD') AS paid_at
       FROM platform_payments WHERE id = ${id}`;
     if (!inv) return null;
     const [mp] = await tx<{ company_name: string }[]>`SELECT company_name FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
@@ -887,9 +874,6 @@ profileSettings.post(
   async (c) => {
     const user = c.get("user");
     if (user.role !== "merchant") {
-      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
-    }
-    if (user.role !== "merchant") {
       throw new HTTPException(403, { message: "Only Merchant can modify Extra Services" });
     }
     const code = c.req.param("code");
@@ -898,18 +882,17 @@ profileSettings.post(
       const [cat] = await tx<{ code: string; name: string; price_paisa: string; stackable: boolean }[]>`
         SELECT code, name, price_paisa, stackable FROM extra_services_catalog WHERE code = ${code} AND active = true`;
       if (!cat) throw new HTTPException(404, { message: "extra service not found" });
+      // Paid services are bought with a payment that AutoNovaQ confirms; switching off is always possible.
+      const [had] = await tx`SELECT 1 FROM merchant_extra_services WHERE tenant_id = ${user.tenantId} AND service_code = ${code}`;
+      if (b.active && Number(cat.price_paisa) > 0 && (cat.stackable || !had)) {
+        throw new CodedError(402, "payment_needed", `${cat.name} must be paid for first`);
+      }
       await tx`
         INSERT INTO merchant_extra_services (tenant_id, service_code, active, quantity)
         VALUES (${user.tenantId}, ${code}, ${b.active}, ${b.quantity})
         ON CONFLICT (tenant_id, service_code) DO UPDATE SET
           active = EXCLUDED.active,
           quantity = CASE WHEN ${cat.stackable && b.active} THEN merchant_extra_services.quantity + EXCLUDED.quantity ELSE EXCLUDED.quantity END`;
-      if (b.active && Number(cat.price_paisa) > 0) {
-        const totalPaisa = Number(cat.price_paisa) * b.quantity;
-        await tx`
-          INSERT INTO platform_payments (tenant_id, amount_paisa, description, status)
-          VALUES (${user.tenantId}, ${totalPaisa}, ${`${cat.name}${b.quantity > 1 ? ` x${b.quantity}` : ""}`}, 'paid')`;
-      }
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "settings.extra_service_toggled",
@@ -1055,7 +1038,7 @@ profileSettings.get("/settings/white-label", requirePermission("settings.view"),
       FROM merchant_profiles WHERE tenant_id = ${user.tenantId}`;
     const [svc] = await tx<{ active: boolean }[]>`
       SELECT active FROM merchant_extra_services WHERE tenant_id = ${user.tenantId} AND service_code = 'white_label'`;
-    return { ...(row as Record<string, unknown>), whiteLabelEnabled: Boolean(svc?.active) };
+    return { ...(row as Record<string, unknown>), whiteLabelEnabled: Boolean(svc?.active) || user.entitlements.features.has("white_label") };
   });
   return c.json(out);
 });

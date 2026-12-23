@@ -196,7 +196,7 @@ export default function NetworkDiagramPage() {
               onClick={() => { setSelectedRouterId(r.id); setExpandedOltId(null); setPan({ x: 0, y: 0 }); }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ width: 9, height: 9, borderRadius: "50%", background: isOnline ? "#16a34a" : "#dc2626", display: "inline-block" }} />
+                <span style={{ width: 9, height: 9, borderRadius: "50%", background: isOnline ? "var(--ok)" : "var(--red)", display: "inline-block" }} />
                 <strong>{r.name}</strong>
               </div>
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
@@ -342,7 +342,7 @@ export default function NetworkDiagramPage() {
                     key={`m-o-${o.id}`}
                     d={`M ${startX} ${startY} C ${cx} ${startY}, ${cx} ${endY}, ${endX} ${endY}`}
                     fill="none"
-                    stroke={up ? "var(--green-600)" : "#dc2626"}
+                    stroke={up ? "var(--green-600)" : "var(--red)"}
                     strokeWidth="2"
                     strokeDasharray={up ? undefined : "5 4"}
                   />
@@ -361,7 +361,7 @@ export default function NetworkDiagramPage() {
                     key={`o-p-${p.ponPort}`}
                     d={`M ${startX} ${startY} C ${cx} ${startY}, ${cx} ${endY}, ${endX} ${endY}`}
                     fill="none"
-                    stroke={up ? "var(--green-600)" : "#94a3b8"}
+                    stroke={up ? "var(--green-600)" : "var(--line-strong)"}
                     strokeWidth="2"
                     strokeDasharray={up ? undefined : "5 4"}
                   />
@@ -381,7 +381,7 @@ export default function NetworkDiagramPage() {
                 padding: "12px 14px",
                 borderRadius: 12,
                 background: "var(--green-50)",
-                border: `2px solid ${!activeRouter || activeRouter.status === "online" || activeRouter.status === "connected" ? "var(--green-600)" : "#dc2626"}`,
+                border: `2px solid ${!activeRouter || activeRouter.status === "online" || activeRouter.status === "connected" ? "var(--green-600)" : "var(--red)"}`,
                 boxShadow: "var(--shadow)",
                 color: "var(--ink)",
               }}
@@ -395,7 +395,7 @@ export default function NetworkDiagramPage() {
                     width: 8,
                     height: 8,
                     borderRadius: "50%",
-                    background: !activeRouter || activeRouter.status === "online" || activeRouter.status === "connected" ? "#16a34a" : "#dc2626",
+                    background: !activeRouter || activeRouter.status === "online" || activeRouter.status === "connected" ? "var(--ok)" : "var(--red)",
                     display: "inline-block",
                     flexShrink: 0,
                   }}
@@ -445,7 +445,7 @@ export default function NetworkDiagramPage() {
                         width: 8,
                         height: 8,
                         borderRadius: "50%",
-                        background: oltOnline ? "#16a34a" : "#dc2626",
+                        background: oltOnline ? "var(--ok)" : "var(--red)",
                         display: "inline-block",
                         flexShrink: 0,
                       }}
@@ -546,7 +546,7 @@ export default function NetworkDiagramPage() {
                     </td>
                     <td>
                       {u.clientId && u.pppoeUsername ? (
-                        <Link href={`/clients/profile/?id=${u.clientId}`} style={{ fontWeight: 700, color: "var(--green-600)" }}>
+                        <Link href={`/clients/profile/?id=${u.clientId}`} style={{ fontWeight: 700, color: "var(--ink)" }}>
                           {u.pppoeUsername}
                         </Link>
                       ) : (

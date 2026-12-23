@@ -6,7 +6,10 @@ import {
   getIpLogLive,
   listIpLogHistory,
   normalizeRouterEndpoint,
-  probeOltStaged,
+  readOlt,
+  loadOltAccess,
+  applyOltReading,
+  OLT_DRIVERS,
   raiseOrUpdateNetworkAlert,
   resolveDefaultBranchId,
   resolveHierarchyPath,
@@ -941,6 +944,7 @@ network.get("/olts", requirePermission("olt.view"), async (c) => {
              o.connection_method AS "connectionMethod", o.username,
              o.router_id AS "routerId", r.name AS "routerName",
              o.pop_id AS "popId", p.name AS "popName",
+             o.driver, o.detected_driver AS "detectedDriver",
              o.brand, o.pon_type AS "ponType", o.sys_object_id AS "sysObjectId", o.sys_descr AS "sysDescr",
              o.status, o.last_sync_at AS "lastSyncAt",
              COALESCE(o.last_successful_sync_at, o.last_sync_at) AS "lastSuccessfulSyncAt",
@@ -996,23 +1000,26 @@ network.post(
     port: z.coerce.number().int().min(1).max(65535).optional(),
     snmpPort: z.coerce.number().int().min(1).max(65535).optional(),
     method: z.enum(["auto", "snmp", "telnet"]).default("auto"),
+    driver: z.enum(["auto", ...OLT_DRIVERS]).default("auto"),
     community: z.string().trim().min(1).max(128).optional(),
     username: z.string().trim().max(64).optional(),
     password: z.string().max(128).optional(),
   })),
   async (c) => {
     const b = c.req.valid("json");
-    const port = b.port ?? b.snmpPort ?? (b.method === "telnet" ? 23 : 161);
-    const res = await probeOltStaged({
-      host: b.host,
-      port,
-      method: b.method,
-      username: b.username,
-      password: b.password,
-      community: b.community ?? (b.method === "snmp" ? "public" : undefined),
-      timeoutMs: 2500,
-    });
-    return c.json(res);
+    const { probe } = await readOlt(
+      {
+        host: b.host,
+        port: b.port ?? b.snmpPort ?? (b.method === "telnet" ? 23 : 161),
+        method: b.method,
+        username: b.username,
+        password: b.password,
+        community: b.community ?? "public",
+        driver: b.driver === "auto" ? null : b.driver,
+      },
+      { deadlineMs: 45_000 },
+    );
+    return c.json(probe);
   },
 );
 
@@ -1025,6 +1032,7 @@ network.post(
     port: z.coerce.number().int().min(1).max(65535).optional(),
     snmpPort: z.coerce.number().int().min(1).max(65535).optional(),
     connectionMethod: z.enum(["auto", "snmp", "telnet"]).default("auto"),
+    driver: z.enum(["auto", ...OLT_DRIVERS]).default("auto"),
     community: z.string().trim().min(1).max(128).optional(),
     username: z.string().trim().max(64).nullable().optional(),
     password: z.string().max(128).nullable().optional(),
@@ -1054,13 +1062,13 @@ network.post(
         INSERT INTO olts (
           tenant_id, branch_id, pop_id, router_id, name, host, snmp_port, snmp_community_enc,
           connection_method, username, password_enc,
-          sys_object_id, sys_descr, brand, pon_type, status
+          sys_object_id, sys_descr, brand, pon_type, status, driver
         )
         VALUES (
           ${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.routerId},
           ${b.name}, ${b.host}, ${port}, ${commEnc},
           ${b.connectionMethod}, ${b.username ?? null}, ${passEnc},
-          ${b.sysObjectId ?? null}, ${b.sysDescr ?? null}, ${profile.brand}, ${profile.ponType}, ${b.status}
+          ${b.sysObjectId ?? null}, ${b.sysDescr ?? null}, ${profile.brand}, ${profile.ponType}, ${b.status}, ${b.driver}
         )
         RETURNING id, name, brand, pon_type AS "ponType", status`;
 
@@ -1072,34 +1080,22 @@ network.post(
         diff: { name: b.name, host: b.host, routerId: b.routerId, connectionMethod: b.connectionMethod, status: b.status },
       });
 
-      // Run first full sync automatically; if OLT fails to respond, keep saved with last_sync_status = 'failed'
-      const probe = await probeOltStaged({
-        host: b.host,
-        port,
-        method: b.connectionMethod,
-        username: b.username ?? undefined,
-        password: b.password ?? undefined,
-        community: communityPlain,
-        timeoutMs: 2000,
-      });
-      if (probe.ok) {
-        await tx`
-          UPDATE olts
-          SET status = 'online', sys_object_id = COALESCE(${probe.sysObjectId}, sys_object_id),
-              sys_descr = COALESCE(${probe.sysDescr}, sys_descr),
-              brand = ${probe.brand}, pon_type = ${probe.ponType},
-              last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL
-          WHERE id = ${ins!.id}`;
-        await syncOltOnus(tx, user.tenantId, ins!.id, true, []);
-      } else {
-        await tx`
-          UPDATE olts
-          SET last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${probe.detail ?? "Sync failed"}
-          WHERE id = ${ins!.id}`;
-      }
-      return { ...ins!, lastSyncStatus: probe.ok ? "done" : "failed", lastSyncError: probe.ok ? null : (probe.detail ?? "Sync failed") };
+      return ins!;
     });
-    return c.json(row, 201);
+
+    // First full sync. If the OLT does not answer it stays saved, marked as failed.
+    const { kek, sql } = c.get("deps");
+    const [access] = await tenantTx(sql, user, (tx) => loadOltAccess(tx, user.tenantId, kek, row.id));
+    const reading = await readOlt(access!, { timeoutMs: 2000, deadlineMs: 45_000 });
+    if (!reading.probe.ok) {
+      await tenantTx(sql, user, (tx) => tx`
+        UPDATE olts
+        SET last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${reading.probe.detail ?? "Sync failed"}
+        WHERE id = ${row.id}`);
+      return c.json({ ...row, lastSyncStatus: "failed", lastSyncError: reading.probe.detail ?? "Sync failed" }, 201);
+    }
+    const res = await tenantTx(sql, user, (tx) => applyOltReading(tx, user.tenantId, access!, reading));
+    return c.json({ ...row, status: res.status, brand: res.brand, found: res.found, lastSyncStatus: res.ok ? "done" : "failed", lastSyncError: res.error }, 201);
   },
 );
 
@@ -1112,6 +1108,7 @@ network.patch(
     port: z.coerce.number().int().min(1).max(65535).optional(),
     snmpPort: z.coerce.number().int().min(1).max(65535).optional(),
     connectionMethod: z.enum(["auto", "snmp", "telnet"]).optional(),
+    driver: z.enum(["auto", ...OLT_DRIVERS]).optional(),
     community: z.string().trim().min(1).max(128).optional(),
     username: z.string().trim().max(64).nullable().optional(),
     password: z.string().max(128).nullable().optional(),
@@ -1135,6 +1132,7 @@ network.patch(
             host = COALESCE(${b.host ?? null}, host),
             snmp_port = COALESCE(${nextPort}, snmp_port),
             connection_method = COALESCE(${b.connectionMethod ?? null}, connection_method),
+            driver = COALESCE(${b.driver ?? null}, driver),
             snmp_community_enc = COALESCE(${commEnc}, snmp_community_enc),
             username = ${b.username !== undefined ? b.username : tx`username`},
             password_enc = COALESCE(${passEnc}, password_enc),
@@ -1149,7 +1147,7 @@ network.patch(
         action: "olt.updated",
         entity: "olt",
         entityId: id,
-        diff: { name: b.name, host: b.host, routerId: b.routerId, connectionMethod: b.connectionMethod },
+        diff: { name: b.name, host: b.host, routerId: b.routerId, connectionMethod: b.connectionMethod, driver: b.driver },
       });
     });
     return c.json({ ok: true });
@@ -1159,32 +1157,11 @@ network.patch(
 network.post("/olts/:id/test", requirePermission("olt.view"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
-  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const [olt] = await tx<{
-      name: string;
-      host: string;
-      snmp_port: number;
-      connection_method: "auto" | "snmp" | "telnet";
-      username: string | null;
-      snmp_community_enc: Buffer | null;
-      password_enc: Buffer | null;
-    }[]>`
-      SELECT name, host, snmp_port, connection_method, username, snmp_community_enc, password_enc
-      FROM olts WHERE id = ${id}`;
-    if (!olt) throw new HTTPException(404, { message: "OLT not found" });
-    const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
-    const community = olt.snmp_community_enc ? decrypt(olt.snmp_community_enc, dek).toString("utf8") : "public";
-    const password = olt.password_enc ? decrypt(olt.password_enc, dek).toString("utf8") : undefined;
-
-    const probe = await probeOltStaged({
-      host: olt.host,
-      port: olt.snmp_port,
-      method: olt.connection_method ?? "auto",
-      username: olt.username ?? undefined,
-      password,
-      community,
-      timeoutMs: 2500,
-    });
+  const { kek, sql } = c.get("deps");
+  const [olt] = await tenantTx(sql, user, (tx) => loadOltAccess(tx, user.tenantId, kek, id));
+  if (!olt) throw new HTTPException(404, { message: "OLT not found" });
+  const { probe } = await readOlt(olt, { deadlineMs: 45_000 });
+  const out = await tenantTx(sql, user, async (tx) => {
     await tx`
       UPDATE olts
       SET status = ${probe.ok ? "online" : "failed"},
@@ -1260,84 +1237,22 @@ network.delete("/olts/:id", requirePermission("olt.manage"), async (c) => {
 network.post("/olts/:id/sync-now", requirePermission("olt.manage"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
-  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const [olt] = await tx<{
-      name: string;
-      host: string;
-      snmp_port: number;
-      connection_method: "auto" | "snmp" | "telnet";
-      username: string | null;
-      snmp_community_enc: Buffer | null;
-      password_enc: Buffer | null;
-    }[]>`
-      SELECT name, host, snmp_port, connection_method, username, snmp_community_enc, password_enc
-      FROM olts WHERE id = ${id}`;
-    if (!olt) throw new HTTPException(404, { message: "OLT not found" });
-    const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
-    const community = olt.snmp_community_enc ? decrypt(olt.snmp_community_enc, dek).toString("utf8") : "public";
-    const password = olt.password_enc ? decrypt(olt.password_enc, dek).toString("utf8") : undefined;
-
-    const probe = await probeOltStaged({
-      host: olt.host,
-      port: olt.snmp_port,
-      method: olt.connection_method ?? "auto",
-      username: olt.username ?? undefined,
-      password,
-      community,
-      timeoutMs: 2500,
-    });
-    if (probe.ok) {
-      await tx`
-        UPDATE olts
-        SET status = 'online', sys_object_id = COALESCE(${probe.sysObjectId}, sys_object_id),
-            sys_descr = COALESCE(${probe.sysDescr}, sys_descr),
-            brand = ${probe.brand}, pon_type = ${probe.ponType},
-            consecutive_auth_failures = 0, last_sync_at = now(), last_sync_status = 'done', last_sync_error = NULL
-        WHERE id = ${id}`;
-      const syncRes = await syncOltOnus(tx, user.tenantId, id, true, []);
-      await appendActivity(tx, user.tenantId, {
-        actorId: user.userId,
-        action: "olt.synced",
-        entity: "olt",
-        entityId: id,
-        diff: { status: "online", brand: probe.brand, found: syncRes.found, newCount: syncRes.newCount, goneCount: syncRes.goneCount },
-      });
-      return { ok: true, status: "online", ...syncRes };
-    }
-    const isAuthFail = probe.reasonKey === "bad_credentials";
-    await tx`
-      UPDATE olts
-      SET status = ${isAuthFail ? "failed" : "offline"},
-          consecutive_auth_failures = CASE WHEN ${isAuthFail}::boolean THEN consecutive_auth_failures + 1 ELSE consecutive_auth_failures END,
-          last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${probe.detail ?? "Sync failed"}
-      WHERE id = ${id}`;
-    await syncOltOnus(tx, user.tenantId, id, false, []);
-    if (isAuthFail) {
-      await tx`
-        INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
-        VALUES (${user.tenantId}, ${id}, 'login_failed', 'olt_login_failed', ${tx.json({ error: probe.detail } as unknown as never)})`;
-      await raiseOrUpdateNetworkAlert(tx, {
-        tenantId: user.tenantId,
-        category: "olt",
-        alertType: "login_failed",
-        severity: "critical",
-        dedupKey: `olt:${id}:connectivity`,
-        oltId: id,
-        deviceName: olt.name,
-        deviceIp: olt.host,
-        reasonKey: "olt_login_failed",
-        reasonText: probe.detail ?? "OLT login failed (invalid credentials or SNMP community)",
-        details: { error: probe.detail ?? "Login failed" },
-      });
-    }
+  const { kek, sql } = c.get("deps");
+  const [access] = await tenantTx(sql, user, (tx) => loadOltAccess(tx, user.tenantId, kek, id));
+  if (!access) throw new HTTPException(404, { message: "OLT not found" });
+  const reading = await readOlt(access);
+  const out = await tenantTx(sql, user, async (tx) => {
+    const res = await applyOltReading(tx, user.tenantId, access, reading);
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
-      action: "olt.sync_failed",
+      action: res.ok ? "olt.synced" : "olt.sync_failed",
       entity: "olt",
       entityId: id,
-      diff: { error: probe.detail, reasonKey: probe.reasonKey ?? "unreachable" },
+      diff: res.ok
+        ? { status: res.status, brand: res.brand, driver: res.driver, found: res.found, newCount: res.newCount, goneCount: res.goneCount }
+        : { error: res.error, reasonKey: res.reasonKey },
     });
-    return { ok: false, status: isAuthFail ? "failed" : "offline", error: probe.detail };
+    return res;
   });
   return c.json(out);
 });
@@ -1452,6 +1367,7 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
              COALESCE(o.match_source, CASE WHEN o.client_id IS NOT NULL THEN 'manual' ELSE 'unmatched' END) AS "matchSource",
              COALESCE(o.offline_reason, o.last_down_cause) AS "offlineReason",
              COALESCE(o.is_extra_user, false) AS "isExtraUser",
+             o.cpe_macs AS "cpeMacs",
              COALESCE(o.disabled_on_olt, false) AS "disabledOnOlt",
              COALESCE(o.last_synced_at, o.updated_at)::text AS "lastSyncedAt",
              o.last_down_cause AS "lastDownCause", o.client_id AS "clientId",
@@ -1477,6 +1393,7 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
           OR COALESCE(o.mac_address, '') ILIKE ${like}
           OR COALESCE(o.router_mac, '') ILIKE ${like}
           OR COALESCE(o.serial_number, '') ILIKE ${like}
+          OR array_to_string(o.cpe_macs, ' ') ILIKE ${like}
           OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like}
           OR COALESCE(cl.name, '') ILIKE ${like}
           OR LOWER(COALESCE(cl.code, '')) = LOWER(${norm})

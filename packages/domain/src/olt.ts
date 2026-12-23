@@ -18,7 +18,7 @@ export const OLT_VENDOR_PROFILES: OltVendorProfile[] = [
     key: "bdcom_epon",
     brand: "BDCOM EPON",
     ponType: "epon",
-    sysObjectIdPrefixes: ["1.3.6.1.4.1.3320.1.1"],
+    sysObjectIdPrefixes: ["1.3.6.1.4.1.3320.1.1", "1.3.6.1.4.1.3320"],
     powerConversion: "raw_times_factor",
     factor: 0.1,
   },
@@ -34,7 +34,7 @@ export const OLT_VENDOR_PROFILES: OltVendorProfile[] = [
     key: "vsol_epon",
     brand: "VSOL EPON",
     ponType: "epon",
-    sysObjectIdPrefixes: ["1.3.6.1.4.1.37950.1.1"],
+    sysObjectIdPrefixes: ["1.3.6.1.4.1.37950.1.1", "1.3.6.1.4.1.37950"],
     powerConversion: "uw_to_dbm",
   },
   {
@@ -49,7 +49,7 @@ export const OLT_VENDOR_PROFILES: OltVendorProfile[] = [
     key: "cdata_epon",
     brand: "C-Data EPON",
     ponType: "epon",
-    sysObjectIdPrefixes: ["1.3.6.1.4.1.17409.1.1", "1.3.6.1.4.1.34592.1.1"],
+    sysObjectIdPrefixes: ["1.3.6.1.4.1.17409.1.1", "1.3.6.1.4.1.34592.1.1", "1.3.6.1.4.1.17409", "1.3.6.1.4.1.34592"],
     powerConversion: "raw_times_factor",
     factor: 0.01,
   },
@@ -67,6 +67,14 @@ export const OLT_VENDOR_PROFILES: OltVendorProfile[] = [
     ponType: "epon",
     sysObjectIdPrefixes: ["1.3.6.1.4.1.17409.2"],
     powerConversion: "uw_to_dbm",
+  },
+  {
+    key: "corelink_epon",
+    brand: "Corelink EPON",
+    ponType: "epon",
+    sysObjectIdPrefixes: ["1.3.6.1.4.1.25355"],
+    powerConversion: "raw_times_factor",
+    factor: 0.01,
   },
   {
     key: "hsgq",
@@ -95,11 +103,17 @@ export const OLT_VENDOR_PROFILES: OltVendorProfile[] = [
 export function detectOltVendorProfile(sysObjectId: string | null | undefined): OltVendorProfile {
   if (sysObjectId) {
     const clean = sysObjectId.trim().replace(/^\./, "");
+    let best: OltVendorProfile | null = null;
+    let bestLen = 0;
     for (const p of OLT_VENDOR_PROFILES) {
-      if (p.sysObjectIdPrefixes.some((prefix) => clean.startsWith(prefix))) {
-        return p;
+      for (const prefix of p.sysObjectIdPrefixes) {
+        if ((clean === prefix || clean.startsWith(`${prefix}.`)) && prefix.length > bestLen) {
+          best = p;
+          bestLen = prefix.length;
+        }
       }
     }
+    if (best) return best;
   }
   return OLT_VENDOR_PROFILES[OLT_VENDOR_PROFILES.length - 1]!;
 }

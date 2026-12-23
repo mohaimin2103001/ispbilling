@@ -1,5 +1,6 @@
 import { decrypt, encrypt } from "@isp/crypto";
-import { appendActivity, assignTransfer, tenantTx } from "@isp/db";
+import { appendActivity, approvePortalClaim, assignTransfer, ClaimError, pushClientSecretLive, rejectPortalClaim, tenantTx } from "@isp/db";
+import { takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { randomBytes } from "node:crypto";
 import { Hono } from "hono";
@@ -29,6 +30,62 @@ payments.post("/unmatched/:id/assign", requirePermission("payments.unmatched.man
   });
   return c.json(out);
 });
+
+/* ───────── Portal payment claims: TrxIDs that subscribers sent in and nobody has confirmed yet ───────── */
+
+payments.get("/portal-claims", requirePermission("payments.unmatched.manage"), async (c) => {
+  const status = c.req.query("status") === "closed" ? "closed" : "pending";
+  const items = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
+    SELECT pc.id, pc.provider, pc.trx_id AS "trxId", pc.sender_number AS "senderNumber", pc.pay_mode AS "payMode",
+           pc.claimed_amount_paisa AS "claimedAmountPaisa", pc.status, pc.review_note AS "reviewNote",
+           pc.created_at AS "createdAt", pc.reviewed_at AS "reviewedAt", u.name AS "reviewedBy",
+           cl.id AS "clientId", cl.code AS "clientCode", cl.name AS "clientName", cl.pppoe_username AS "pppoeUsername",
+           cl.status AS "clientStatus", cl.due_paisa AS "duePaisa"
+    FROM portal_payment_claims pc
+    JOIN clients cl ON cl.id = pc.client_id
+    LEFT JOIN users u ON u.id = pc.reviewed_by
+    WHERE CASE WHEN ${status} = 'pending' THEN pc.status = 'pending' ELSE pc.status <> 'pending' END
+    ORDER BY pc.created_at DESC LIMIT 200`);
+  return c.json({ items });
+});
+
+const claimHttpError = (e: unknown): never => {
+  if (e instanceof ClaimError) throw new HTTPException(e.code === "not_found" ? 404 : 409, { message: e.message });
+  if (e instanceof Error && /unique/i.test(e.message)) throw new HTTPException(409, { message: "This TrxID has already been used" });
+  if (e instanceof HTTPException) throw e;
+  // Billing-rule refusals (partial due cap, blocked line, more than the due) are useful to staff as they are.
+  if (e instanceof Error && !("code" in e)) throw new HTTPException(400, { message: e.message });
+  throw e;
+};
+
+payments.post(
+  "/portal-claims/:id/approve",
+  requirePermission("payments.unmatched.manage"),
+  zValidator("json", z.object({ amountTaka: z.number().positive().max(10_000_000) })),
+  async (c) => {
+    const user = c.get("user");
+    const { sql, kek } = c.get("deps");
+    const amountPaisa = takaToPaisa(c.req.valid("json").amountTaka);
+    const out = await tenantTx(sql, user, (tx) =>
+      approvePortalClaim(tx, user.tenantId, user.userId, c.req.param("id"), amountPaisa)).catch(claimHttpError);
+    if (out.reactivated) {
+      await tenantTx(sql, user, (tx) => pushClientSecretLive(tx, user.tenantId, out.clientId, kek)).catch(() => {});
+    }
+    return c.json({ ok: true, ...out });
+  },
+);
+
+payments.post(
+  "/portal-claims/:id/reject",
+  requirePermission("payments.unmatched.manage"),
+  zValidator("json", z.object({ note: z.string().trim().min(3).max(300) })),
+  async (c) => {
+    const user = c.get("user");
+    await tenantTx(c.get("deps").sql, user, (tx) =>
+      rejectPortalClaim(tx, user.tenantId, user.userId, c.req.param("id"), c.req.valid("json").note)).catch(claimHttpError);
+    return c.json({ ok: true });
+  },
+);
 
 /** Create or rotate the HMAC secret for the send-money webhook. Shown exactly once. */
 payments.post("/webhook-secret", requirePermission("settings.manage"), async (c) => {

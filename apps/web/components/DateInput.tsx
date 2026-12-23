@@ -1,4 +1,5 @@
 "use client";
+import { Icon } from "./Icon";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { formatNum } from "../lib/format";
 import { useAppShell } from "./Shell";
@@ -227,7 +228,7 @@ export function DateInput({
           color: "var(--muted)",
         }}
       >
-        📅
+        <Icon name="expiry" size={15} />
       </button>
 
       {open && (
@@ -302,13 +303,13 @@ export function DateInput({
                     }
                   }}
                   style={{
-                    border: isToday && !isSelected ? "1px solid var(--brand, #2563eb)" : "1px solid transparent",
+                    border: isToday && !isSelected ? "1px solid var(--brand)" : "1px solid transparent",
                     borderRadius: 6,
                     padding: "5px 0",
                     fontSize: 12.5,
                     cursor: "pointer",
-                    background: isSelected ? "var(--brand, #1e293b)" : "transparent",
-                    color: isSelected ? "#fff" : cell.inMonth ? "var(--fg)" : "var(--muted)",
+                    background: isSelected ? "var(--brand)" : "transparent",
+                    color: isSelected ? "var(--surface)" : cell.inMonth ? "var(--fg)" : "var(--muted)",
                     fontWeight: isSelected || isToday ? 700 : 400,
                     opacity: cell.inMonth || isSelected ? 1 : 0.55,
                   }}

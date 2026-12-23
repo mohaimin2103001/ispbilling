@@ -16,7 +16,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests",
     "migrate": "tsx src/migrate.ts",
-    "bootstrap": "tsx src/bootstrap.ts"
+    "bootstrap": "tsx src/bootstrap.ts",
+    "demo": "tsx scripts/demo.ts",
+    "platform-admin": "tsx src/platform-admin.ts"
   },
   "dependencies": {
     "@isp/crypto": "workspace:*",

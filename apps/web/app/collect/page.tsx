@@ -197,7 +197,7 @@ function TotalCollectionInner() {
       <div className="toolbar" style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginBottom: 8 }}>
         <h2 style={{ margin: 0 }}>{t(lang, "billingCollectionNav")}</h2>
         {me?.role === "merchant" && (
-          <a className="sc-btn" href={exportCsvUrl()} target="_blank" rel="noreferrer">⬇ {t(lang, "exportCsvBtn")}</a>
+          <a className="sc-btn" href={exportCsvUrl()} target="_blank" rel="noreferrer">{t(lang, "exportCsvBtn")}</a>
         )}
       </div>
 

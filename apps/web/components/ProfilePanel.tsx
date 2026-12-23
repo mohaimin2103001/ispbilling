@@ -32,6 +32,15 @@ interface ProfilePayload {
   completeness: { missingFields: string[]; completenessPercent: number };
 }
 
+const MISSING: Record<string, [string, string]> = {
+  personalName: ["আপনার নাম", "Your name"],
+  mobile: ["মোবাইল", "Mobile"],
+  nid: ["NID", "NID"],
+  companyName: ["ISP-র নাম", "ISP name"],
+  logo: ["লোগো", "Logo"],
+  supportPhone: ["সাপোর্ট ফোন", "Support phone"],
+};
+
 export function ProfilePanel() {
   const { lang } = useAppShell();
   const [data, setData] = useState<ProfilePayload | null>(null);
@@ -186,7 +195,7 @@ export function ProfilePanel() {
               <strong>{t(lang, "completenessBarLabel")}: {formatNum(data.completeness.completenessPercent, lang)}%</strong>
               {data.completeness.missingFields.length > 0 && (
                 <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                  {data.completeness.missingFields.join(", ")}
+                  {data.completeness.missingFields.map((f) => (MISSING[f] ?? [f, f])[lang === "bn" ? 0 : 1]).join(", ")}
                 </span>
               )}
             </div>

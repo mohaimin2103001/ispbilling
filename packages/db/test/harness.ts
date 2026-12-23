@@ -1,7 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import EmbeddedPostgres from "embedded-postgres";
 import postgres from "postgres";
 import { migrate } from "../src/migrate.js";
@@ -12,6 +14,8 @@ export interface TestDb {
   sql: Sql;
   /** owner role (bypasses RLS) — for seeding and assertions only */
   admin: postgres.Sql;
+  /** super admin console role */
+  platformSql: Sql;
   stop: () => Promise<void>;
 }
 
@@ -25,26 +29,72 @@ const freePort = () =>
     s.on("error", rej);
   });
 
+const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
+
+const server = (databaseDir: string, port: number) =>
+  new EmbeddedPostgres({
+    databaseDir, user: "postgres", password: "pw", port, persistent: true,
+    initdbFlags: ["--encoding=UTF8", "--locale=C"],
+    // Throwaway data: skip waiting for the disk.
+    postgresFlags: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"],
+    onLog: () => {}, onError: () => {},
+  });
+
+/** Changes whenever a migration changes, so a stale copy can never be used. */
+function templatePath() {
+  const h = createHash("sha256");
+  for (const f of readdirSync(migrationsDir).filter((x) => x.endsWith(".sql")).sort()) h.update(f).update(readFileSync(join(migrationsDir, f)));
+  h.update(readFileSync(join(migrationsDir, "..", "src", "migrate.ts")));
+  return join(tmpdir(), `isp-pg-template-${h.digest("hex").slice(0, 16)}`);
+}
+
+/** An empty, fully migrated database directory. Built once per set of migrations, then copied. */
+async function freshDataDir(dir: string): Promise<void> {
+  const template = templatePath();
+  if (!existsSync(template)) {
+    const build = mkdtempSync(join(tmpdir(), "isp-pg-build-"));
+    const port = await freePort();
+    const pg = server(build, port);
+    await pg.initialise();
+    await pg.start();
+    await pg.createDatabase("isp");
+    const url = `postgres://postgres:pw@localhost:${port}/isp`;
+    await migrate(url);
+    const admin = postgres(url, { max: 1, onnotice: () => {} });
+    await admin.unsafe("CHECKPOINT");
+    await admin.end({ timeout: 2 });
+    await pg.stop();
+    try {
+      renameSync(build, template); // another test file may have finished first
+    } catch {
+      if (existsSync(template)) rmSync(build, { recursive: true, force: true });
+      else cpSync(build, template, { recursive: true });
+    }
+  }
+  cpSync(template, dir, { recursive: true });
+  rmSync(join(dir, "postmaster.pid"), { force: true });
+}
+
 export async function startTestDb(): Promise<TestDb> {
   const dir = mkdtempSync(join(tmpdir(), "isp-pg-"));
+  await freshDataDir(dir);
   const port = await freePort();
-  const pg = new EmbeddedPostgres({ databaseDir: dir, user: "postgres", password: "pw", port, persistent: false, initdbFlags: ["--encoding=UTF8", "--locale=C"], onLog: () => {}, onError: () => {} });
-  await pg.initialise();
+  const pg = server(dir, port);
   await pg.start();
-  await pg.createDatabase("isp");
-  const adminUrl = `postgres://postgres:pw@localhost:${port}/isp`;
-  await migrate(adminUrl);
-  const admin = postgres(adminUrl, { max: 2, onnotice: () => {} });
-  await admin.unsafe(`ALTER ROLE isp_app PASSWORD 'apppw'`);
+  const admin = postgres(`postgres://postgres:pw@localhost:${port}/isp`, { max: 2, onnotice: () => {} });
+  await admin.unsafe(`ALTER ROLE isp_app PASSWORD 'apppw'; ALTER ROLE isp_platform PASSWORD 'platformpw'`);
   const sql = createSql(`postgres://isp_app:apppw@localhost:${port}/isp`, { max: 4 });
+  const platformSql = createSql(`postgres://isp_platform:platformpw@localhost:${port}/isp`, { max: 3 });
   return {
     sql,
     admin,
+    platformSql,
     stop: async () => {
       await sql.end({ timeout: 2 });
+      await platformSql.end({ timeout: 2 });
       await admin.end({ timeout: 2 });
       await pg.stop();
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     },
   };
 }

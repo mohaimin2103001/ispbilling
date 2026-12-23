@@ -1,5 +1,6 @@
 import dgram from "node:dgram";
 import net from "node:net";
+import { checkDeviceHost, deviceLookup } from "./device-host.js";
 import { detectOltVendorProfile } from "@isp/domain";
 
 function encodeLen(len: number): Buffer {
@@ -142,8 +143,13 @@ export async function snmpGetSystemInfo(opts: {
   const OID_DESCR = "1.3.6.1.2.1.1.1.0";
   const OID_OBJ_ID = "1.3.6.1.2.1.1.2.0";
 
+  try {
+    checkDeviceHost(opts.host);
+  } catch (e) {
+    return { ok: false, status: "failed", reasonKey: "unreachable", detail: (e as Error).message };
+  }
   return new Promise((resolve) => {
-    const sock = dgram.createSocket("udp4");
+    const sock = dgram.createSocket({ type: "udp4", lookup: deviceLookup as never });
     let settled = false;
     const finish = (res: Awaited<ReturnType<typeof snmpGetSystemInfo>>) => {
       if (settled) return;
@@ -220,8 +226,13 @@ export async function telnetTestOlt(opts: {
 > {
   const port = opts.port ?? 23;
   const timeoutMs = opts.timeoutMs ?? 3000;
+  try {
+    checkDeviceHost(opts.host);
+  } catch (e) {
+    return { ok: false, reachable: false, reasonKey: "unreachable", detail: (e as Error).message };
+  }
   return new Promise((resolve) => {
-    const sock = net.createConnection({ host: opts.host, port });
+    const sock = net.createConnection({ host: opts.host, port, lookup: deviceLookup });
     let settled = false;
     let reachable = false;
     let stage: "user" | "pass" | "cmd" = "user";

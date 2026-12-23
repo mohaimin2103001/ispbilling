@@ -2,6 +2,7 @@
 import { useState, type FormEvent } from "react";
 import { api } from "../lib/api";
 import { t, type Lang } from "../lib/i18n";
+import { Icon } from "./Icon";
 
 export function AiAssistantWidget({
   lang,
@@ -57,7 +58,7 @@ export function AiAssistantWidget({
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingBottom: 8, borderBottom: "1px solid var(--line)" }}>
             <div>
-              <strong style={{ fontSize: 14 }}>🤖 {t(lang, "aiAssistantTitle")}</strong>
+              <strong style={{ fontSize: 14 }}>{t(lang, "aiAssistantTitle")}</strong>
               <div style={{ fontSize: 11, color: "var(--muted)" }}>{t(lang, "aiDemoBadge")}</div>
             </div>
             <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setOpen(false)} aria-label={t(lang, "cancel")}>×</button>
@@ -76,8 +77,8 @@ export function AiAssistantWidget({
                 key={idx}
                 style={{
                   alignSelf: m.role === "user" ? "end" : "start",
-                  background: m.role === "user" ? "var(--green-600)" : "var(--bg-soft, rgba(128,128,128,0.12))",
-                  color: m.role === "user" ? "#fff" : "inherit",
+                  background: m.role === "user" ? "var(--btn)" : "var(--surface2)",
+                  color: m.role === "user" ? "var(--btn-ink)" : "inherit",
                   borderRadius: 10,
                   padding: "8px 10px",
                   fontSize: 12.5,
@@ -115,9 +116,10 @@ export function AiAssistantWidget({
           boxShadow: "0 6px 18px rgba(0,0,0,0.2)",
         }}
         title={t(lang, "aiAssistantTitle")}
+        aria-label={t(lang, "aiAssistantTitle")}
         onClick={() => setOpen((v) => !v)}
       >
-        🤖
+        <Icon name="help" size={22} />
       </button>
     </div>
   );

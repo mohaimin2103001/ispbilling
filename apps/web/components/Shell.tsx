@@ -4,11 +4,15 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { createContext, Suspense, useContext, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError } from "../lib/api";
 import { formatDateTime, formatMoney, formatNum } from "../lib/format";
-import { t, type DictKey, type Lang } from "../lib/i18n";
+import { errText } from "../lib/errors";
+import { t, tf, type DictKey, type Lang } from "../lib/i18n";
 import { AiAssistantWidget } from "./AiAssistantWidget";
 import { BrandMark } from "./BrandMark";
 import { ClientStatusDot } from "./ClientStatusDot";
 import { DateInput } from "./DateInput";
+import { Icon, type IconName } from "./Icon";
+import { featureName } from "./Pricing";
+import { Modal } from "./ui";
 
 interface Me {
   id: string;
@@ -24,7 +28,9 @@ interface Me {
   maxDiscountPaisa: number;
   maxExtendDays?: number;
   partialDueCapPaisa?: number;
-  clientLimit?: number;
+  clientLimit?: number | null;
+  plan?: { code: string; name: string; state?: string; endsAt?: string | null; features: string[] };
+  support?: { readOnly: boolean } | null;
   maxBranches?: number | null;
   permissions: string[];
 }
@@ -51,6 +57,18 @@ export function useAppShell() {
   return useContext(Ctx);
 }
 
+/** Pages that work without a merchant sign-in: the public site, the customer portal and the super admin console. */
+const PUBLIC = ["/features", "/pricing", "/terms", "/privacy", "/login", "/signup", "/forgot-password", "/reset-password", "/portal-expire", "/admin"];
+const isPublicPath = (p: string) => p === "/" || PUBLIC.some((x) => p === x || p.startsWith(`${x}/`));
+
+/** Module behind each screen, so a screen outside the plan explains itself instead of failing. */
+const PAGE_FEATURE: Record<string, string> = {
+  "/olt/": "olt", "/resellers/": "resellers", "/bandwidth/": "bandwidth", "/ip-logs/": "ip_log", "/vouchers/": "vouchers", "/field-schedule/": "field_schedule",
+  "/customer-app/": "customer_app", "/backup/": "backup", "/assets/": "assets", "/gis-map/": "gis_map", "/network-diagram/": "network_diagram",
+  "/call-center/": "call_center", "/sms/": "sms", "/accounts/": "accounts", "/inventory/": "inventory",
+};
+const pageFeature = (href: string): string | null => (href.includes("tab=resellers") ? "resellers" : (PAGE_FEATURE[href.split("?")[0]!.replace(/\/?$/, "/")] ?? null));
+
 /** Root provider mounted in layout.tsx so every page and Shell share live lang, theme & me state. */
 export function AppShellRoot({ children }: { children: ReactNode }) {
   const pathname = usePathname();
@@ -63,8 +81,7 @@ export function AppShellRoot({ children }: { children: ReactNode }) {
     if (typeof window === "undefined" || !pathname) return;
     if (
       !pathname.startsWith("/clients/profile") &&
-      !pathname.startsWith("/login") &&
-      !pathname.startsWith("/portal-expire")
+      !isPublicPath(pathname)
     ) {
       sessionStorage.setItem("isp_profile_return_to", window.location.pathname + window.location.search);
     }
@@ -74,11 +91,7 @@ export function AppShellRoot({ children }: { children: ReactNode }) {
     const savedLang = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
     if (savedLang === "bn" || savedLang === "en") setLang(savedLang);
     const savedTheme = typeof window !== "undefined" ? localStorage.getItem("isp_theme") : null;
-    if (!pathname?.startsWith("/login") && (savedTheme === "dark" || savedTheme === "light")) {
-      setTheme(savedTheme);
-    } else if (pathname?.startsWith("/login")) {
-      setTheme("light");
-    }
+    if (savedTheme === "dark" || savedTheme === "light") setTheme(savedTheme);
   }, [pathname]);
 
   useEffect(() => {
@@ -89,9 +102,13 @@ export function AppShellRoot({ children }: { children: ReactNode }) {
   }, [theme, lang]);
 
   useEffect(() => {
-    if (pathname?.startsWith("/login")) return;
+    if (!pathname || pathname.startsWith("/admin")) return;
+    const open = isPublicPath(pathname);
+    // Visitors who never signed in cause no request at all.
+    if (open && localStorage.getItem("isp_signed_in") !== "1") return setMe(null);
     api<Me>("/v1/auth/me")
       .then((u) => {
+        localStorage.setItem("isp_signed_in", "1");
         setMe(u);
         const localLang = typeof window !== "undefined" ? localStorage.getItem("isp_lang") : null;
         if (localLang === "bn" || localLang === "en") {
@@ -108,14 +125,17 @@ export function AppShellRoot({ children }: { children: ReactNode }) {
         if (typeof window !== "undefined") localStorage.setItem("isp_theme", resolvedTheme);
       })
       .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) router.replace("/login/");
+        if (!(e instanceof ApiError) || e.status !== 401) return;
+        localStorage.removeItem("isp_signed_in");
+        setMe(null);
+        if (!open) router.replace("/login/");
       });
   }, [pathname, router]);
 
   const setLanguage = (next: Lang) => {
     setLang(next);
     if (typeof window !== "undefined") localStorage.setItem("isp_lang", next);
-    api("/v1/auth/preferences", { method: "PATCH", json: { lang: next } }).catch(() => {});
+    if (me) api("/v1/auth/preferences", { method: "PATCH", json: { lang: next } }).catch(() => {});
   };
 
   const toggleLang = () => setLanguage(lang === "bn" ? "en" : "bn");
@@ -124,7 +144,7 @@ export function AppShellRoot({ children }: { children: ReactNode }) {
     const next = theme === "dark" ? "light" : "dark";
     setTheme(next);
     if (typeof window !== "undefined") localStorage.setItem("isp_theme", next);
-    api("/v1/auth/preferences", { method: "PATCH", json: { theme: next } }).catch(() => {});
+    if (me) api("/v1/auth/preferences", { method: "PATCH", json: { theme: next } }).catch(() => {});
   };
 
   return (
@@ -150,18 +170,33 @@ interface NavChild {
 
 interface NavGroup {
   id: string;
-  icon: string;
+  icon: IconName;
   key: DictKey;
   href?: string;
   children?: NavChild[];
 }
 
 // Points 10–13, 35, A3: Hierarchical Module -> Features sidebar (no standalone Reports or top-level Total Collection)
+/** Pages that open straight into numbers or tabs get their title here. */
+const PAGE_TITLE: Partial<Record<string, DictKey>> = {
+  "/dashboard/": "dashboard",
+  "/clients/new/": "newClient",
+  "/tickets/": "supportTicketsNav",
+  "/expiry-calendar/": "expiryCalendar",
+  "/employees/": "employeeNav",
+  "/accounts/": "accountsNav",
+  "/settings/": "settingsNav",
+  "/customer-app/": "customerApp",
+  "/profile/": "myProfileTitle",
+  "/backup/": "backupTitle",
+  "/trash/": "trashTitle",
+};
+
 const NAV_GROUPS: NavGroup[] = [
-  { id: "dashboard", icon: "📊", key: "dashboard", href: "/" },
+  { id: "dashboard", icon: "dashboard", key: "dashboard", href: "/dashboard/" },
   {
     id: "billing",
-    icon: "💳",
+    icon: "billing",
     key: "billingCollectionNav",
     children: [
       { key: "totalCollectionNav", href: "/collect/" },
@@ -178,10 +213,10 @@ const NAV_GROUPS: NavGroup[] = [
       { key: "portalExpireNav", href: "/portal-expire/" },
     ],
   },
-  { id: "clients", icon: "👥", key: "clients", href: "/clients/" },
+  { id: "clients", icon: "clients", key: "clients", href: "/clients/" },
   {
     id: "network",
-    icon: "🌐",
+    icon: "network",
     key: "networkNav",
     children: [
       { key: "mikrotikNav", href: "/mikrotik/" },
@@ -197,24 +232,26 @@ const NAV_GROUPS: NavGroup[] = [
       { key: "ipLogNav", href: "/ip-logs/" },
     ],
   },
-  { id: "tickets", icon: "🎫", key: "supportTicketsNav", href: "/tickets/" },
-  { id: "schedule", icon: "🗓️", key: "fieldScheduleNav", href: "/field-schedule/" },
-  { id: "expiry", icon: "📅", key: "expiryCalendar", href: "/expiry-calendar/" },
+  { id: "tickets", icon: "tickets", key: "supportTicketsNav", href: "/tickets/" },
+  { id: "schedule", icon: "schedule", key: "fieldScheduleNav", href: "/field-schedule/" },
+  { id: "expiry", icon: "expiry", key: "expiryCalendar", href: "/expiry-calendar/" },
   {
     id: "resellers",
-    icon: "🤝",
+    icon: "resellers",
     key: "resellerNav",
     children: [{ key: "allResellerNav", href: "/resellers/" }],
   },
-  { id: "employees", icon: "👤", key: "employeeNav", href: "/employees/" },
-  { id: "accounts", icon: "🏦", key: "accountsNav", href: "/accounts/" },
-  { id: "assets", icon: "🧰", key: "assetsNav", href: "/assets/" },
-  { id: "call_center", icon: "📞", key: "callCenterNav", href: "/call-center/" },
-  { id: "portal", icon: "📱", key: "customerApp", href: "/customer-app/" },
-  { id: "sms", icon: "✉️", key: "smsNav", href: "/sms/" },
-  { id: "inventory", icon: "📦", key: "inventoryNav", href: "/inventory/" },
-  { id: "activity", icon: "📜", key: "activityLogNav", href: "/activity/" },
-  { id: "settings", icon: "⚙️", key: "settingsNav", href: "/settings/" },
+  { id: "employees", icon: "employees", key: "employeeNav", href: "/employees/" },
+  { id: "accounts", icon: "accounts", key: "accountsNav", href: "/accounts/" },
+  { id: "assets", icon: "assets", key: "assetsNav", href: "/assets/" },
+  { id: "call_center", icon: "call_center", key: "callCenterNav", href: "/call-center/" },
+  { id: "portal", icon: "portal", key: "customerApp", href: "/customer-app/" },
+  { id: "sms", icon: "sms", key: "smsNav", href: "/sms/" },
+  { id: "inventory", icon: "inventory", key: "inventoryNav", href: "/inventory/" },
+  { id: "activity", icon: "activity", key: "activityLogNav", href: "/activity/" },
+  { id: "settings", icon: "settings", key: "settingsNav", href: "/settings/" },
+  { id: "plan", icon: "plan", key: "p_nav", href: "/plan/" },
+  { id: "help", icon: "help", key: "h_nav", href: "/platform-support/" },
 ];
 
 function findActiveGroupId(pathname: string, searchParams: { get: (k: string) => string | null }): string | null {
@@ -249,6 +286,10 @@ function ShellInner({ children }: { children: ReactNode }) {
   const router = useRouter();
   const { me, lang, theme, toggleTheme, setLanguage } = useAppShell();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [planLimit, setPlanLimit] = useState<{ resource: string; limit: number } | null>(null);
+  const [notices, setNotices] = useState<{ id: string; titleEn: string; titleBn: string; bodyEn: string; bodyBn: string; level: string }[]>([]);
+  const hasFeature = (f: string | null) => !f || !me?.plan || me.plan.features.includes(f);
   const [openGroup, setOpenGroup] = useState<string | null>(() => findActiveGroupId(pathname, searchParams));
 
   // Topbar data
@@ -261,7 +302,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [bizName, setBizName] = useState("AutoNovaQ ISP");
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
   const [logoBroken, setLogoBroken] = useState(false);
-  const [planInfo, setPlanInfo] = useState<{ planName: string; usedClients: number; effectiveClientLimit: number } | null>(null);
+  const [planInfo, setPlanInfo] = useState<{ planName: string; usedClients: number; effectiveClientLimit: number | null } | null>(null);
 
   // Popovers & Short Add modal (Point 15)
   const [menuOpen, setMenuOpen] = useState(false);
@@ -345,15 +386,19 @@ function ShellInner({ children }: { children: ReactNode }) {
     }
 
     if (has("settings.manage") || has("settings.view")) {
-      api<{ profile: { companyName: string; logoDataUrl: string | null; planName: string; brandColor?: string | null }; usedClients: number; effectiveClientLimit: number }>("/v1/merchant/profile")
+      api<{ profile: { companyName: string; logoDataUrl: string | null; planName: string; brandColor?: string | null }; usedClients: number; effectiveClientLimit: number | null }>("/v1/merchant/profile")
         .then((p) => {
           if (p.profile.companyName) setBizName(p.profile.companyName);
           if (p.profile.logoDataUrl) {
             setLogoUrl(p.profile.logoDataUrl);
             setLogoBroken(false);
           }
-          if (p.profile.brandColor && typeof document !== "undefined") {
-            document.documentElement.style.setProperty("--green-600", p.profile.brandColor);
+          // #0f9d58 is the stored default, not a choice, so it keeps the product's own accent.
+          const brand = p.profile.brandColor;
+          if (brand && /^#[0-9a-f]{6}$/i.test(brand) && brand.toLowerCase() !== "#0f9d58") {
+            const [r, g, b] = [1, 3, 5].map((i) => parseInt(brand.slice(i, i + 2), 16)) as [number, number, number];
+            document.documentElement.style.setProperty("--signal", brand);
+            document.documentElement.style.setProperty("--signal-ink", r * 0.299 + g * 0.587 + b * 0.114 > 150 ? "#0a0a0a" : "#ffffff");
           }
           setPlanInfo({
             planName: p.profile.planName,
@@ -364,7 +409,14 @@ function ShellInner({ children }: { children: ReactNode }) {
         .catch(() => {});
     }
 
-    if (me.role !== "reseller" && me.role !== "sub_reseller" && me.role !== "retailer") {
+    api<{ items: typeof notices }>("/v1/merchant/announcements")
+      .then((r) => {
+        const seen = (localStorage.getItem("isp_notices_seen") ?? "").split(",");
+        setNotices(r.items.filter((n) => !seen.includes(n.id)));
+      })
+      .catch(() => {});
+
+    if (me.role !== "reseller" && me.role !== "sub_reseller" && me.role !== "retailer" && hasFeature("accounts")) {
       api<{ items: typeof panelNotifs }>("/v1/merchant/accounts/notifications")
         .then((n) => setPanelNotifs(n.items ?? []))
         .catch(() => {});
@@ -372,7 +424,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   };
 
   const pollScreenPop = () => {
-    if (!me || me.role === "reseller" || me.role === "sub_reseller" || me.role === "retailer") return;
+    if (!me || me.role === "reseller" || me.role === "sub_reseller" || me.role === "retailer" || !hasFeature("call_center")) return;
     if (!(me.role === "merchant" || me.permissions.includes("tickets.view") || me.permissions.includes("clients.view"))) return;
     api<typeof screenPop>("/v1/merchant/cti/screen-pop/active")
       .then((r) => {
@@ -414,6 +466,24 @@ function ShellInner({ children }: { children: ReactNode }) {
   }, [me?.id]);
 
   useEffect(() => {
+    const onLimit = (e: Event) => setPlanLimit((e as CustomEvent).detail);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setMobileOpen(false);
+      setMenuOpen(false);
+      setNotifOpen(false);
+    };
+    window.addEventListener("plan-limit", onLimit);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("plan-limit", onLimit);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
+
+  useEffect(() => {
+    setMobileOpen(false);
+    setPlanLimit(null);
     setOpenGroup(findActiveGroupId(pathname, searchParams));
   }, [pathname, searchParams]);
 
@@ -431,6 +501,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   }, [searchQ]);
 
   const toggleSidebar = () => {
+    if (window.matchMedia("(max-width: 860px)").matches) return setMobileOpen((v) => !v);
     const next = !sidebarCollapsed;
     setSidebarCollapsed(next);
     if (typeof window !== "undefined") localStorage.setItem("isp_sidebar_collapsed", next ? "1" : "0");
@@ -474,14 +545,15 @@ function ShellInner({ children }: { children: ReactNode }) {
       setShowAddBranch(false);
       loadContext();
     } catch (ex) {
-      setBranchErr(ex instanceof Error ? ex.message : "Failed to create branch");
+      setBranchErr(errText(lang, ex));
     }
   };
 
   const logout = async () => {
     await api("/v1/auth/logout", { method: "POST" }).catch(() => {});
-    if (typeof window !== "undefined") localStorage.removeItem("isp_theme");
-    if (typeof document !== "undefined") document.documentElement.dataset.theme = "light";
+    localStorage.removeItem("isp_signed_in");
+    document.documentElement.style.removeProperty("--signal");
+    document.documentElement.style.removeProperty("--signal-ink");
     router.replace("/login/");
   };
 
@@ -532,15 +604,38 @@ function ShellInner({ children }: { children: ReactNode }) {
       setCustomClientId("");
       window.location.reload();
     } catch (ex) {
-      setAddErr(ex instanceof Error ? ex.message : "Failed");
+      setAddErr(errText(lang, ex));
     } finally {
       setSaving(false);
     }
   };
 
+  const closeNotice = (id: string) => {
+    const seen = (localStorage.getItem("isp_notices_seen") ?? "").split(",").filter(Boolean);
+    localStorage.setItem("isp_notices_seen", [...seen, id].slice(-50).join(","));
+    setNotices((prev) => prev.filter((n) => n.id !== id));
+  };
+
+  /** Only the owner sees plan dates; staff and resellers never do. */
+  const planBanner = ((): { text: string; urgent: boolean } | null => {
+    const p = me?.plan;
+    if (me?.role !== "merchant" || !p?.state || me.support) return null;
+    if (p.state === "trial_ended") return { text: t(lang, "p_banTrialEnded"), urgent: true };
+    if (p.state === "expired") return { text: t(lang, "p_banExpired"), urgent: true };
+    if (!p.endsAt) return null;
+    const daysTo = (ms: number) => Math.max(0, Math.ceil((ms - Date.now()) / 86_400_000));
+    const end = new Date(p.endsAt).getTime();
+    if (p.state === "grace") return { text: tf(lang, "p_banGrace", { n: formatNum(daysTo(end + 7 * 86_400_000), lang) }), urgent: true };
+    const left = daysTo(end);
+    if (left > 7) return null;
+    return { text: tf(lang, p.state === "trial" ? "p_banTrial" : "p_banDue", { n: formatNum(left, lang) }), urgent: left <= 3 };
+  })();
+  const lockedFeature = [pageFeature(pathname + (searchParams.get("tab") ? `?tab=${searchParams.get("tab")}` : ""))].find((f) => !hasFeature(f)) ?? null;
+
   const isReseller = me?.role === "reseller" || me?.role === "sub_reseller" || me?.role === "retailer";
   const hasPerm = (p: string) => !me || me.role === "merchant" || me.permissions.includes(p);
   const canSeeGroup = (g: NavGroup): boolean => {
+    if (g.id === "plan" || g.id === "help") return me?.role === "merchant";
     if (!me || me.role === "merchant") return true;
     if (g.id === "dashboard") return hasPerm("dashboard.view");
     if (g.id === "clients") return hasPerm("clients.view");
@@ -606,7 +701,8 @@ function ShellInner({ children }: { children: ReactNode }) {
   return (
     <>
       <div className="app">
-        <aside className={`sidebar${sidebarCollapsed ? " collapsed" : ""}`}>
+        <button type="button" className={`nav-scrim${mobileOpen ? " open" : ""}`} aria-label={t(lang, "a_close")} tabIndex={mobileOpen ? 0 : -1} onClick={() => setMobileOpen(false)} />
+        <aside className={`sidebar${sidebarCollapsed && !mobileOpen ? " collapsed" : ""}${mobileOpen ? " mobile-open" : ""}`}>
           <nav className="nav">
             {NAV_GROUPS.filter((g) => canSeeGroup(g)).map((g) => {
               if (!g.children) {
@@ -618,8 +714,9 @@ function ShellInner({ children }: { children: ReactNode }) {
                     title={t(lang, g.key)}
                     className={`nav-item${active ? " active" : ""}`}
                   >
-                    <span style={{ fontSize: 16, width: 20, textAlign: "center", flexShrink: 0 }}>{g.icon}</span>
+                    <Icon name={g.icon} />
                     <span className="nav-label">{t(lang, g.key)}</span>
+                    {!hasFeature(pageFeature(g.href!)) && <span className="nav-lock"><Icon name="lock" size={14} /></span>}
                   </Link>
                 );
               }
@@ -634,7 +731,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                     title={t(lang, g.key)}
                     className={`nav-group-btn${groupActive ? " active" : ""}`}
                     onClick={() => {
-                      if (sidebarCollapsed) {
+                      if (sidebarCollapsed && !mobileOpen) {
                         setSidebarCollapsed(false);
                         if (typeof window !== "undefined") localStorage.setItem("isp_sidebar_collapsed", "0");
                         setOpenGroup(g.id);
@@ -643,11 +740,11 @@ function ShellInner({ children }: { children: ReactNode }) {
                       }
                     }}
                   >
-                    <span style={{ fontSize: 16, width: 20, textAlign: "center", flexShrink: 0 }}>{g.icon}</span>
+                    <Icon name={g.icon} />
                     <span className="nav-label">{t(lang, g.key)}</span>
-                    <span className="nav-caret">{isOpen ? "▾" : "▸"}</span>
+                    <span className={`nav-caret${isOpen ? " open" : ""}`}><Icon name="chevron" size={14} /></span>
                   </button>
-                  {isOpen && !sidebarCollapsed && (
+                  {isOpen && (!sidebarCollapsed || mobileOpen) && (
                     <div className="nav-sub">
                       {kids.map((ch) => (
                         <Link
@@ -656,6 +753,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                           className={`nav-sub-item${isChildActive(ch.href) ? " active" : ""}`}
                         >
                           {t(lang, ch.key)}
+                          {!hasFeature(pageFeature(ch.href)) && <span className="nav-lock"><Icon name="lock" size={13} /></span>}
                         </Link>
                       ))}
                     </div>
@@ -675,10 +773,10 @@ function ShellInner({ children }: { children: ReactNode }) {
               title={sidebarCollapsed ? t(lang, "expandMenuTooltip") : t(lang, "collapseMenuTooltip")}
               aria-label="Toggle Sidebar"
             >
-              ☰
+              <Icon name="menu" />
             </button>
 
-            <Link href="/" title={t(lang, "dashboard")} className="topbar-brand">
+            <Link href="/dashboard/" title={t(lang, "dashboard")} className="topbar-brand">
               {logoUrl && !logoBroken ? (
                 <img
                   src={logoUrl}
@@ -701,7 +799,8 @@ function ShellInner({ children }: { children: ReactNode }) {
               {searchHits.length > 0 && (
                 <div className="card" style={{ position: "absolute", top: 42, left: 0, right: 0, zIndex: 60, padding: 8 }}>
                   {searchHits.map((h) => (
-                    <div
+                    <button
+                      type="button"
                       key={h.id}
                       onClick={() => {
                         setSearchQ("");
@@ -709,7 +808,10 @@ function ShellInner({ children }: { children: ReactNode }) {
                       }}
                       style={{
                         padding: "6px 8px",
-                        borderTop: "1px solid var(--line)",
+                        width: "100%",
+                        border: 0,
+                        background: "transparent",
+                        color: "var(--ink)",
                         display: "flex",
                         justifyContent: "space-between",
                         alignItems: "center",
@@ -722,14 +824,14 @@ function ShellInner({ children }: { children: ReactNode }) {
                         {h.name} ({h.pppoeUsername})
                       </span>
                       {h.branchName && <span className="pill gray">{h.branchName}</span>}
-                    </div>
+                    </button>
                   ))}
                 </div>
               )}
             </div>
 
             <div className="topbar-right">
-              {hasPerm("tickets.view") && <Link className="icon-btn" href="/tickets/" title={t(lang, "supportTicket")}>🎫</Link>}
+              {hasPerm("tickets.view") && <Link className="icon-btn hide-sm" href="/tickets/" title={t(lang, "supportTicket")} aria-label={t(lang, "supportTicket")}><Icon name="tickets" /></Link>}
 
               <div className="lang-pill">
                 <button type="button" className={lang === "en" ? "active" : ""} onClick={() => setLanguage("en")}>EN</button>
@@ -739,19 +841,19 @@ function ShellInner({ children }: { children: ReactNode }) {
               {/* FIX 5: Top-bar Light / Dark theme toggle (Light is default) */}
               <button
                 type="button"
-                className="icon-btn"
+                className="icon-btn hide-sm"
                 data-testid="theme-toggle"
                 onClick={toggleTheme}
                 title={`${t(lang, "displayMode")}: ${theme === "dark" ? t(lang, "themeDark") : t(lang, "themeLight")}`}
                 aria-label="Toggle Light/Dark Theme"
               >
-                {theme === "dark" ? "☀️" : "🌙"}
+                <Icon name={theme === "dark" ? "sun" : "moon"} />
               </button>
 
               {/* Point 15: Short Add directly on + button */}
-              {hasPerm("clients.create") && <button type="button" className="icon-btn green" title={t(lang, "lessInfoTitle")} onClick={openAddModal}>+</button>}
+              {hasPerm("clients.create") && <button type="button" className="icon-btn green" title={t(lang, "lessInfoTitle")} aria-label={t(lang, "lessInfoTitle")} onClick={openAddModal}><Icon name="plus" /></button>}
 
-              {!isReseller && hasPerm("sms.view") && (
+              {!isReseller && hasPerm("sms.view") && hasFeature("sms") && (
                 <Link className="sms-pill" style={{ textDecoration: "none" }} href="/sms/">
                   {t(lang, "smsBalance")} : {smsBalancePaisa !== null ? formatMoney(smsBalancePaisa, lang) : "—"}
                 </Link>
@@ -759,11 +861,11 @@ function ShellInner({ children }: { children: ReactNode }) {
 
               <div style={{ position: "relative" }}>
                 <button type="button" className="icon-btn" aria-label={t(lang, "notificationsTitle")} title={t(lang, "notificationsTitle")} onClick={() => { setNotifOpen(!notifOpen); setMenuOpen(false); }}>
-                  🔔
+                  <Icon name="bell" />
                   {totalNotifs > 0 && <span className="badge-dot">{formatNum(totalNotifs, lang)}</span>}
                 </button>
                 {notifOpen && (
-                  <div className="card" style={{ position: "absolute", top: 44, right: 0, width: 340, maxHeight: 420, overflowY: "auto", zIndex: 70, padding: 12 }}>
+                  <div className="card pop-panel">
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
                       <strong>{t(lang, "notificationsTitle")}</strong>
                       {panelNotifs.some((n) => !n.readAt) && (
@@ -827,11 +929,11 @@ function ShellInner({ children }: { children: ReactNode }) {
                       <img src={logoUrl} alt="" onError={() => setLogoBroken(true)} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
                     ) : initials}
                   </div>
-                  <div style={{ lineHeight: 1.15 }}>
-                    <div style={{ fontSize: 13, fontWeight: 700 }}>{me?.role === "merchant" ? bizName : (me?.name ?? "…")}</div>
+                  <div className="who" style={{ lineHeight: 1.2 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>{me?.role === "merchant" ? bizName : (me?.name ?? "…")}</div>
                     {!isReseller && <div style={{ fontSize: 11, color: "var(--muted)" }}>{currentBranchName}</div>}
                   </div>
-                  <span style={{ fontSize: 11, color: "var(--muted)" }}>▾</span>
+                  <span className="who" style={{ color: "var(--muted)" }}><Icon name="down" size={14} /></span>
                 </button>
 
                 {menuOpen && (
@@ -880,7 +982,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                         )}
 
                         {me?.role === "merchant" && (
-                          <button type="button" className="pm-item" style={{ color: "var(--green-600)", fontWeight: 700 }} onClick={openAddBranchModal}>
+                          <button type="button" className="pm-item" style={{ color: "var(--ink)", fontWeight: 700 }} onClick={openAddBranchModal}>
                             <span>{t(lang, "addBranchBtn")}</span>
                             <span>+</span>
                           </button>
@@ -894,22 +996,23 @@ function ShellInner({ children }: { children: ReactNode }) {
 
                     {/* Point 55: My Package / User Limit visible ONLY to Merchant */}
                     {me?.role === "merchant" && (
-                      <Link href="/settings/?tab=plan" onClick={() => setMenuOpen(false)}>
+                      <Link href="/plan/" onClick={() => setMenuOpen(false)}>
                         <span>
                           <span style={{ display: "block" }}>{t(lang, "myPackage")}</span>
                           <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                            {planInfo ? `${planInfo.planName} · ${formatNum(planInfo.usedClients, lang)} / ${formatNum(planInfo.effectiveClientLimit, lang)} ${t(lang, "usersUnitLabel")}` : "…"}
+                            {planInfo ? `${planInfo.planName} · ${formatNum(planInfo.usedClients, lang)} / ${planInfo.effectiveClientLimit === null ? t(lang, "s_noLimit") : formatNum(planInfo.effectiveClientLimit, lang)}` : "…"}
                           </span>
                         </span>
                         <span>›</span>
                       </Link>
                     )}
 
-                    <Link href="/tickets/" onClick={() => setMenuOpen(false)}><span>{t(lang, "helpSupport")}</span><span>›</span></Link>
+                    {me?.role === "merchant" && <Link href="/platform-support/" onClick={() => setMenuOpen(false)}><span>{t(lang, "h_nav")}</span><span>›</span></Link>}
+                    <button type="button" className="pm-item" onClick={() => setLanguage(lang === "bn" ? "en" : "bn")}><span>{lang === "bn" ? "English" : "বাংলা"}</span></button>
                     <button type="button" className="pm-item" onClick={toggleTheme}>
                       <span>{t(lang, "displayMode")}: {theme === "dark" ? t(lang, "themeDark") : t(lang, "themeLight")}</span>
                     </button>
-                    <button type="button" className="pm-item" onClick={logout} style={{ color: "#f87171" }}>
+                    <button type="button" className="pm-item" onClick={logout} style={{ color: "var(--red)" }}>
                       <span>{t(lang, "logout")}</span>
                     </button>
 
@@ -923,6 +1026,27 @@ function ShellInner({ children }: { children: ReactNode }) {
               </div>
             </div>
           </header>
+
+          <div className="shell-banners">
+            {me?.support && (
+              <div className="banner warn" role="status">
+                <span><strong>{t(lang, "p_supportBanner")}</strong> {me.support.readOnly ? t(lang, "p_supportRead") : ""}</span>
+                <button type="button" className="sc-btn" onClick={async () => { await api("/v1/auth/logout", { method: "POST" }).catch(() => {}); localStorage.removeItem("isp_signed_in"); window.location.href = "/admin/merchants/"; }}>{t(lang, "p_supportLeave")}</button>
+              </div>
+            )}
+            {planBanner && pathname !== "/plan/" && (
+              <div className={`banner${planBanner.urgent ? " warn" : ""}`} role="status">
+                <span>{planBanner.text}</span>
+                <Link className="sc-btn" href="/plan/">{t(lang, "p_seePlans")}</Link>
+              </div>
+            )}
+            {notices.map((n) => (
+              <div key={n.id} className={`banner${n.level === "critical" ? " danger" : n.level === "warning" ? " warn" : ""}`} role="status">
+                <span><strong>{lang === "bn" ? n.titleBn : n.titleEn}</strong> {lang === "bn" ? n.bodyBn : n.bodyEn}</span>
+                <button type="button" className="sc-btn" onClick={() => closeNotice(n.id)}>{t(lang, "a_close")}</button>
+              </div>
+            ))}
+          </div>
 
           {me?.impersonatingFrom && (
             <div className="banner" style={{ margin: "10px 20px 0", borderColor: "var(--amber)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -942,14 +1066,42 @@ function ShellInner({ children }: { children: ReactNode }) {
             </div>
           )}
 
-          <main className="content">{children}</main>
+          <main className="content">
+            {lockedFeature ? (
+              <div className="locked">
+                <Icon name="lock" size={30} />
+                <h1>{tf(lang, "p_lockedTitle", { f: featureName(lang, lockedFeature), p: me?.plan?.name ?? "" })}</h1>
+                {me?.role === "merchant" ? (
+                  <>
+                    <p>{t(lang, "p_lockedBody")}</p>
+                    <Link className="sc-btn primary big" href="/plan/">{t(lang, "p_seePlans")}</Link>
+                  </>
+                ) : <p>{t(lang, "p_lockedStaff")}</p>}
+              </div>
+            ) : (
+              <>
+                {PAGE_TITLE[pathname] && <div className="page-head"><h1>{t(lang, PAGE_TITLE[pathname]!)}</h1></div>}
+                {children}
+              </>
+            )}
+          </main>
         </div>
       </div>
 
       <AiAssistantWidget
         lang={lang}
-        allowed={Boolean(me && (me.role === "merchant" || me.permissions?.includes("ai_assistant.use")))}
+        allowed={Boolean(me && hasFeature("ai_assistant") && (me.role === "merchant" || me.permissions?.includes("ai_assistant.use")))}
       />
+
+      {planLimit && (
+        <Modal title={t(lang, "p_limitTitle")} lang={lang} onClose={() => setPlanLimit(null)}>
+          <p style={{ marginTop: 0 }}>{tf(lang, `p_limit_${planLimit.resource}` as DictKey, { n: formatNum(planLimit.limit, lang) })}{" "}{me?.role === "merchant" ? "" : t(lang, "p_lockedStaff")}</p>
+          <div className="modal-actions">
+            <button type="button" className="sc-btn" onClick={() => setPlanLimit(null)}>{t(lang, "p_later")}</button>
+            {me?.role === "merchant" && <Link className="sc-btn primary" href="/plan/">{t(lang, "p_seePlans")}</Link>}
+          </div>
+        </Modal>
+      )}
 
       {/* Point 15 & Part 2 & Part 5.3: Short Add modal includes optional MikroTik Router & Custom Client ID, closes ONLY by × / Cancel */}
       {showAddUser && (
@@ -973,7 +1125,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                 <div style={{ position: "relative" }}>
                   <input required type={showShortPass ? "text" : "password"} autoComplete="new-password" value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} style={{ width: "100%", paddingRight: 38 }} />
                   <button type="button" onClick={() => setShowShortPass((v) => !v)} aria-label="Toggle Password" style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", padding: 4 }}>
-                    {showShortPass ? "🙈" : "👁"}
+                    <Icon name={showShortPass ? "eyeOff" : "eye"} />
                   </button>
                 </div>
               </label>
@@ -1032,7 +1184,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         <div className="screen-pop-float" role="dialog" aria-label="Incoming Call Screen Pop">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span className="pill green">📞 {screenPop.activeCall.status.toUpperCase()}</span>
+              <span className="pill green"><Icon name="call_center" size={13} />{screenPop.activeCall.status.toUpperCase()}</span>
               <strong>{formatNum(screenPop.activeCall.callerNumber, lang)}</strong>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

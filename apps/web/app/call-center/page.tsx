@@ -251,7 +251,7 @@ export default function CallCenterPage() {
               <input value={simPhone} onChange={(e) => setSimPhone(e.target.value)} placeholder="017XXXXXXXX" />
               <input value={simExt} onChange={(e) => setSimExt(e.target.value)} placeholder={t(lang, "ctiExtNumberLabel")} style={{ maxWidth: 120 }} />
               <button type="button" className="sc-btn primary" onClick={simulateIncoming}>
-                📞 {t(lang, "ctiSimulateRingBtn")}
+                {t(lang, "ctiSimulateRingBtn")}
               </button>
             </div>
 

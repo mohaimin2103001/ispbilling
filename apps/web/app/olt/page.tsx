@@ -20,12 +20,24 @@ interface OltSummary {
   staleOnus?: number;
 }
 
+const OLT_TYPES = [
+  { key: "vsol_epon_type1", name: "VSOL EPON (Type 1)" },
+  { key: "vsol_epon_type2", name: "VSOL EPON (Type 2)" },
+  { key: "bdcom_epon", name: "BDCOM EPON" },
+  { key: "corelink_epon", name: "Corelink EPON" },
+  { key: "cdata_epon", name: "C-Data EPON" },
+] as const;
+type OltDriver = "auto" | (typeof OLT_TYPES)[number]["key"];
+const oltTypeName = (key: string | null | undefined) => OLT_TYPES.find((x) => x.key === key)?.name ?? null;
+
 interface OltRow {
   id: string;
   name: string;
   host: string;
   snmpPort: number;
   connectionMethod: "auto" | "snmp" | "telnet";
+  driver: OltDriver;
+  detectedDriver: OltDriver | null;
   username: string | null;
   routerId: string | null;
   routerName: string | null;
@@ -73,6 +85,7 @@ interface OnuRow {
   matchSource?: string | null;
   offlineReason?: string | null;
   isExtraUser?: boolean;
+  cpeMacs?: string[];
   disabledOnOlt?: boolean;
   downCause: string | null;
   clientId: string | null;
@@ -138,6 +151,7 @@ function OltPageInner() {
   const [fUsername, setFUsername] = useState("");
   const [fPassword, setFPassword] = useState("public");
   const [fMethod, setFMethod] = useState<"auto" | "snmp" | "telnet">("auto");
+  const [fDriver, setFDriver] = useState<OltDriver>("auto");
   const [fPopId, setFPopId] = useState("");
   const [testedStatus, setTestedStatus] = useState<"unknown" | "online" | "failed">("unknown");
   const [detectedObjId, setDetectedObjId] = useState<string | null>(null);
@@ -248,6 +262,7 @@ function OltPageInner() {
     setFUsername("");
     setFPassword("public");
     setFMethod("auto");
+    setFDriver("auto");
     setFPopId("");
     setTestedStatus("unknown");
     setDetectedObjId(null);
@@ -266,6 +281,7 @@ function OltPageInner() {
     setFUsername(o.username ?? "");
     setFPassword("");
     setFMethod(o.connectionMethod ?? "auto");
+    setFDriver(o.driver ?? "auto");
     setFPopId(o.popId ?? "");
     setTestedStatus(o.status === "online" ? "online" : o.status === "failed" ? "failed" : "unknown");
     setDetectedObjId(o.sysObjectId);
@@ -297,6 +313,7 @@ function OltPageInner() {
           host: fHost.trim(),
           port: Number(fPort) || (fMethod === "telnet" ? 23 : 161),
           method: fMethod,
+          driver: fDriver,
           username: fUsername.trim() || undefined,
           password: fPassword || undefined,
           community: fMethod !== "telnet" ? (fPassword || "public") : undefined,
@@ -339,6 +356,7 @@ function OltPageInner() {
             host: fHost.trim(),
             port: portNum,
             connectionMethod: fMethod,
+            driver: fDriver,
             username: fUsername.trim() || null,
             ...(fPassword ? { password: fPassword, ...(fMethod !== "telnet" ? { community: fPassword } : {}) } : {}),
             routerId: fRouterId,
@@ -354,6 +372,7 @@ function OltPageInner() {
             host: fHost.trim(),
             port: portNum,
             connectionMethod: fMethod,
+            driver: fDriver,
             username: fUsername.trim() || null,
             password: fPassword || null,
             community: fMethod !== "telnet" ? (fPassword || "public") : "public",
@@ -393,7 +412,7 @@ function OltPageInner() {
     setMsg(null);
     setErr(null);
     try {
-      const res = await api<{ ok: boolean; found?: number; newCount?: number; goneCount?: number; syncedAt?: string; error?: string }>(
+      const res = await api<{ ok: boolean; found?: number; newCount?: number; goneCount?: number; syncedAt?: string; error?: string; reasonKey?: string | null }>(
         `/v1/merchant/olts/${o.id}/sync-now`,
         { method: "POST" },
       );
@@ -403,7 +422,7 @@ function OltPageInner() {
           `${o.name}: ${t(lang, "syncedAtResult")} ${timeStr} · ${t(lang, "foundLabel")}: ${formatNum(res.found ?? 0, lang)} · ${t(lang, "newOnusLabel")}: ${formatNum(res.newCount ?? 0, lang)} · ${t(lang, "goneOnusLabel")}: ${formatNum(res.goneCount ?? 0, lang)}`,
         );
       } else {
-        setErr(`${o.name}: ${t(lang, "syncFailedLabel")}${res.error ? ` — ${res.error}` : ""}`);
+        setErr(`${o.name}: ${t(lang, "syncFailedLabel")} — ${syncErrorText(res.reasonKey, res.error)}`);
       }
       loadOlts();
       if (selectedOlt?.id === o.id) loadOnus(o.id, onuTab, onuQ);
@@ -437,6 +456,24 @@ function OltPageInner() {
     if (cause === "fiber_cut" || cause === "fiber_cut_or_onu_fault") return t(lang, "cause_fiber_cut");
     if (cause === "olt_pop_down") return t(lang, "cause_olt_pop_down");
     return t(lang, "cause_unknown");
+  };
+
+  /** The reason saved with an ONU: one of our own keys, or the OLT's own wording. */
+  const offlineReasonText = (reason: string | null | undefined, cause: string | null) => {
+    if (!reason) return causeText(cause);
+    if (reason === "not_on_olt") return t(lang, "cause_not_on_olt");
+    if (reason === "unauthorised") return t(lang, "cause_unauthorised");
+    if (["power_off", "fiber_cut", "fiber_cut_or_onu_fault", "olt_pop_down", "unknown"].includes(reason)) return causeText(reason);
+    return reason;
+  };
+
+  const syncErrorText = (key: string | null | undefined, detail: string | undefined) => {
+    if (key === "onu_table_empty") return t(lang, "oltErr_onu_table_empty");
+    if (key === "onu_status_missing") return t(lang, "oltErr_onu_status_missing");
+    if (key === "unsupported_model") return t(lang, "oltErr_unsupported_model");
+    if (key === "needs_snmp") return t(lang, "oltErr_needs_snmp");
+    if (key === "unreachable") return t(lang, "snmpOfflineMsg");
+    return detail ?? t(lang, "snmpOfflineMsg");
   };
 
   const oltStatusClass = (s: string) => {
@@ -484,9 +521,9 @@ function OltPageInner() {
             <div className="stat"><div className="k">{t(lang, "totalOnuCard")}</div><div className="v">{formatNum(summary.totalOnus, lang)}</div></div>
             <div className="stat"><div className="k">{t(lang, "onuOnlineCard")}</div><div className="v" style={{ color: "var(--green-600)" }}>{formatNum(summary.onlineOnus, lang)}</div></div>
             <div className="stat"><div className="k">{t(lang, "onuOfflineCard")}</div><div className="v" style={{ color: "var(--red)" }}>{formatNum(summary.offlineOnus, lang)}</div></div>
-            <div className="stat"><div className="k">{t(lang, "unknownCard")}</div><div className="v" style={{ color: "var(--amber, #d97706)" }}>{formatNum(summary.unknownOnus, lang)}</div></div>
+            <div className="stat"><div className="k">{t(lang, "unknownCard")}</div><div className="v" style={{ color: "var(--amber)" }}>{formatNum(summary.unknownOnus, lang)}</div></div>
             <div className="stat"><div className="k">{t(lang, "weakSignalCard")}</div><div className="v" style={{ color: "var(--red)" }}>{formatNum(summary.weakSignals, lang)}</div></div>
-            <div className="stat"><div className="k">{t(lang, "extraUsersLabel")}</div><div className="v" style={{ color: "var(--amber, #d97706)" }}>{formatNum(summary.extraOnus ?? 0, lang)}</div></div>
+            <div className="stat"><div className="k">{t(lang, "extraUsersLabel")}</div><div className="v" style={{ color: "var(--amber)" }}>{formatNum(summary.extraOnus ?? 0, lang)}</div></div>
           </div>
 
           <div className="table-wrap" style={{ marginBottom: 16 }}>
@@ -516,7 +553,7 @@ function OltPageInner() {
                       {o.brand === "generic" ? (
                         <span>{t(lang, "unverifiedVendorBadge")}</span>
                       ) : (
-                        <span>{o.brand}</span>
+                        <span>{oltTypeName(o.detectedDriver) ?? o.brand}</span>
                       )}
                     </td>
                     <td>{(o.ponType || "epon").toUpperCase()}</td>
@@ -542,7 +579,7 @@ function OltPageInner() {
                     <td>
                       {o.lastSyncAt ? formatDateTime(o.lastSyncAt, lang) : "—"}
                       {o.lastSyncStatus === "failed" && (
-                        <div style={{ fontSize: 11.5, color: "var(--red)" }}>
+                        <div style={{ fontSize: 11.5, color: "var(--red)" }} title={o.lastSyncError ?? undefined}>
                           {t(lang, "syncFailedLabel")}
                           {canManage && (
                             <button type="button" className="sc-btn" style={{ marginLeft: 6, padding: "2px 6px", fontSize: 11 }} onClick={() => syncNow(o)}>
@@ -673,6 +710,11 @@ function OltPageInner() {
                         <td>
                           <code>{u.routerMac ?? "—"}</code>
                           {u.routerVendor && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{u.routerVendor}</div>}
+                          {(u.cpeMacs?.length ?? 0) > 1 && (
+                            <div style={{ fontSize: 11.5, color: "var(--muted)" }} title={u.cpeMacs!.join("\n")}>
+                              {t(lang, "cpeDevicesLabel")}: {formatNum(u.cpeMacs!.length, lang)}
+                            </div>
+                          )}
                         </td>
                         <td style={{ fontSize: 12 }}>
                           <div>{u.distanceMeters != null ? `${formatNum(u.distanceMeters, lang)} m` : "—"}</div>
@@ -694,7 +736,7 @@ function OltPageInner() {
                         </td>
                         <td>
                           {u.clientId && u.pppoeUsername ? (
-                            <Link href={`/clients/profile/?id=${u.clientId}`} style={{ fontWeight: 700, color: "var(--green-600)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <Link href={`/clients/profile/?id=${u.clientId}`} style={{ fontWeight: 700, color: "var(--ink)", display: "inline-flex", alignItems: "center", gap: 6 }}>
                               <ClientStatusDot online={u.runState === "online"} lang={lang} />
                               {u.pppoeUsername}
                             </Link>
@@ -704,7 +746,7 @@ function OltPageInner() {
                           {u.isExtraUser && <span className="pill amber" style={{ marginLeft: 6 }}>{t(lang, "oltExtraUsersTab")}</span>}
                           {u.disabledOnOlt && <span className="pill red" style={{ marginLeft: 6 }}>{t(lang, "disabledOnOltBadge")}</span>}
                         </td>
-                        <td>{u.runState === "online" ? "—" : (u.offlineReason ?? causeText(u.downCause))}</td>
+                        <td>{u.runState === "online" ? "—" : u.runState === "unknown" ? causeText(u.downCause) : offlineReasonText(u.offlineReason, u.downCause)}</td>
                         <td>
                           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                             {u.clientId ? (
@@ -757,7 +799,7 @@ function OltPageInner() {
                       </tr>
                       {isExp && (
                         <tr key={`${u.id}-hist`}>
-                          <td colSpan={11} style={{ background: "var(--surface2)" }}>
+                          <td colSpan={12} style={{ background: "var(--surface2)" }}>
                             <strong style={{ fontSize: 13 }}>{t(lang, "opticalHistoryTitle")}</strong>
                             {onuHistory.length === 0 ? (
                               <span style={{ marginLeft: 10, color: "var(--muted)", fontSize: 12.5 }}>{t(lang, "noData")}</span>
@@ -815,6 +857,12 @@ function OltPageInner() {
                 <label>{t(lang, "routerUserLabel")}<input autoComplete="off" value={fUsername} onChange={(e) => setFUsername(e.target.value)} /></label>
                 <label>{t(lang, "routerPassLabel")}<PasswordInput value={fPassword} onChange={(e) => { setFPassword(e.target.value); setTestedStatus("unknown"); }} placeholder={editingOlt ? t(lang, "keepPassPlaceholder") : "public"} /></label>
               </div>
+              <label>{t(lang, "oltModelTypeLabel")}
+                <select value={fDriver} onChange={(e) => { setFDriver(e.target.value as OltDriver); setTestedStatus("unknown"); }}>
+                  <option value="auto">{t(lang, "oltModelAutoOpt")}</option>
+                  {OLT_TYPES.map((x) => <option key={x.key} value={x.key}>{x.name}</option>)}
+                </select>
+              </label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
                 <label>{t(lang, "connMethodLabel")}
                   <select value={fMethod} onChange={(e) => {

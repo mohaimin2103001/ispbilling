@@ -1,4 +1,5 @@
 "use client";
+import { floatMenu } from "../../lib/floatMenu";
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
@@ -388,8 +389,8 @@ export default function FieldSchedulePage() {
                 <td>
                   <div><span className="pill blue">{jobKindText(lang, s.jobKind)}</span> <strong>{s.title}</strong></div>
                   {s.notes && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{s.notes}</div>}
-                  {s.rescheduleReason && <div style={{ fontSize: 11.5, color: "var(--amber, #d97706)" }}>{s.rescheduleReason}</div>}
-                  {s.photoName && <div style={{ fontSize: 11, color: "var(--muted)" }}>📷 {s.photoName}</div>}
+                  {s.rescheduleReason && <div style={{ fontSize: 11.5, color: "var(--amber)" }}>{s.rescheduleReason}</div>}
+                  {s.photoName && <div style={{ fontSize: 11, color: "var(--muted)" }}>{s.photoName}</div>}
                 </td>
                 <td style={{ fontSize: 12 }}>
                   <div>{s.address || s.areaName || "—"}</div>
@@ -409,10 +410,10 @@ export default function FieldSchedulePage() {
                     {formatStatusLabel(s.status, lang)}
                   </span>
                   <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4, display: "grid", gap: 2 }}>
-                    {s.onTheWayAt && <span>🚶 {formatTime(s.onTheWayAt, lang)}</span>}
-                    {s.arrivedAt && <span>📍 {formatTime(s.arrivedAt, lang)}</span>}
-                    {s.workerFinishedAt && <span>✔ {formatTime(s.workerFinishedAt, lang)}</span>}
-                    {s.completedAt && <span>✅ {formatDateTime(s.completedAt, lang)}</span>}
+                    {s.onTheWayAt && <span>{formatTime(s.onTheWayAt, lang)}</span>}
+                    {s.arrivedAt && <span>{formatTime(s.arrivedAt, lang)}</span>}
+                    {s.workerFinishedAt && <span>{formatTime(s.workerFinishedAt, lang)}</span>}
+                    {s.completedAt && <span>{formatDateTime(s.completedAt, lang)}</span>}
                   </div>
                 </td>
                 <td style={{ textAlign: "right" }}>
@@ -434,7 +435,8 @@ export default function FieldSchedulePage() {
                     </button>
                     {openMenuId === s.id && (
                       <div
-                        className={`action-menu-dropdown ${openMenuUp ? "open-up" : "open-down"}`}
+                        ref={floatMenu()}
+                          className={`action-menu-dropdown ${openMenuUp ? "open-up" : "open-down"}`}
                         style={{ display: "grid", gap: 4, padding: 8, minWidth: 190 }}
                       >
                         {(s.status === "scheduled" || s.status === "rescheduled") && (

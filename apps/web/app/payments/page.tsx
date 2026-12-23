@@ -1,5 +1,6 @@
 "use client";
 import { useState } from "react";
+import { PortalClaims } from "../../components/PortalClaims";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatMoney, formatNum } from "../../lib/format";
@@ -31,7 +32,8 @@ export default function UnmatchedPage() {
 
   return (
     <Shell>
-      <p style={{ color: "var(--muted)" }}>{t(lang, "unmatchedHint")}</p>
+      <PortalClaims lang={lang} />
+      <div className="page-head" style={{ marginBottom: 12 }}><div><h2>{t(lang, "unmatchedPaymentsNav")}</h2><p>{t(lang, "unmatchedHint")}</p></div></div>
       <div className="toolbar"><input placeholder={t(lang, "clientSearchPlaceholder")} value={q} onChange={(e) => setQ(e.target.value)} /></div>
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {error && <div className="error">{error}</div>}
