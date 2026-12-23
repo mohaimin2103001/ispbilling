@@ -157,6 +157,18 @@ describe("customer data", () => {
 });
 
 describe("customer payments", () => {
+  it("tells the customer when a payment would only go to Advance, exactly as billing will treat it", async () => {
+    const id = seed.clientIds["active"]!;
+    const [was] = await db.admin`SELECT to_char(expires_on, 'YYYY-MM-DD') AS e FROM clients WHERE id = ${id}`;
+    const t = await tokenFor("user_active");
+    const covered = async () => (await call("GET", "/me/summary", t)).body.monthCovered;
+    await db.admin`UPDATE clients SET expires_on = (date_trunc('month', (now() AT TIME ZONE 'Asia/Dhaka')) + interval '1 month')::date WHERE id = ${id}`;
+    expect(await covered()).toBe(true);
+    await db.admin`UPDATE clients SET expires_on = expires_on - 1 WHERE id = ${id}`;
+    expect(await covered()).toBe(false);
+    await db.admin`UPDATE clients SET expires_on = ${was!.e}::date WHERE id = ${id}`;
+  });
+
   const pay = (t: string, body: Record<string, unknown> = {}) =>
     call("POST", "/me/pay/claim", t, { provider: "bkash", trxId: "APPCLAIM01", senderNumber: "01712345678", payMode: "recharge", amountPaisa: 80_000, ...body });
   const count = async () => Number((await db.admin`SELECT count(*) AS n FROM payments WHERE tenant_id = ${seed.tenantId}`)[0]!.n);

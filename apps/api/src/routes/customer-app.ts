@@ -306,6 +306,7 @@ me.get("/summary", async (c) => {
       SELECT c.id, c.code, c.name, c.phone, c.address, c.email, c.pppoe_username::text AS pppoe, c.status, c.client_type, c.is_blocked,
              c.is_inactive, c.due_paisa, c.advance_paisa, c.discount_paisa, to_char(c.expires_on, 'YYYY-MM-DD') AS expires_on,
              (c.expires_on - ${today}::date) AS days_left,
+             c.expires_on > (date_trunc('month', ${today}::date) + interval '1 month - 1 day')::date AS past_month_end,
              pk.id AS package_id, pk.name AS package_name, pk.price_paisa, pk.display_speed_mbps,
              t.partial_due_cap_paisa, COALESCE(mp.vat_enabled, false) AS vat_enabled, COALESCE(mp.vat_percent, 0)::float AS vat_percent
       FROM clients c JOIN packages pk ON pk.id = c.package_id JOIN tenants t ON t.id = c.tenant_id
@@ -352,6 +353,8 @@ me.get("/summary", async (c) => {
       payablePaisa: noBill ? 0 : Math.max(0, bill - discount + vat - advance),
       partialDueCapPaisa: Number(r.partial_due_cap_paisa),
       paidThisMonth: Boolean(paid),
+      // Rule 6 in rechargeClientV2: the line already runs past this month, so up to one bill goes to Advance.
+      monthCovered: !paid && r.status === "active" && Number(r.due_paisa) === 0 && r.past_month_end === true,
       expiresOn: r.expires_on, daysLeft: r.days_left,
       features: await features(tx),
       connectionCount: c.get("me").clientIds.length,
