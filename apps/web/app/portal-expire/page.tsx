@@ -31,6 +31,19 @@ export default function HostedExpirePage() {
   const [portalSubject, setPortalSubject] = useState("");
   const [portalBody, setPortalBody] = useState("");
   const [portalReplyText, setPortalReplyText] = useState<Record<string, string>>({});
+  const [tunnelReq, setTunnelReq] = useState<{
+    sessionId: string;
+    companyName: string;
+    requestedByName: string;
+    requestedByRole: string;
+    reason: string | null;
+    status: string;
+    agentToken: string;
+    gatewayIp: string | null;
+    expiresAt: string;
+  } | null>(null);
+  const [tunnelGateway, setTunnelGateway] = useState("192.168.0.1");
+  const [tunnelBusy, setTunnelBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -60,6 +73,53 @@ export default function HostedExpirePage() {
     }
   }
 
+  async function loadTunnelPending(username: string) {
+    if (!username) return;
+    try {
+      const slug = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("slug") ?? "" : "";
+      const r = await api<{ session: typeof tunnelReq }>(
+        `/v1/public/remote-tunnel/pending?pppoe=${encodeURIComponent(username)}${slug ? `&slug=${encodeURIComponent(slug)}` : ""}`,
+      );
+      setTunnelReq(r.session ?? null);
+      if (r.session?.gatewayIp) setTunnelGateway(r.session.gatewayIp);
+    } catch {
+      setTunnelReq(null);
+    }
+  }
+
+  async function respondTunnel(decision: "allow" | "deny") {
+    if (!tunnelReq || tunnelBusy) return;
+    setTunnelBusy(true);
+    setErr(null);
+    try {
+      await api(`/v1/public/remote-tunnel/${tunnelReq.agentToken}/consent`, {
+        method: "POST",
+        json: decision === "allow"
+          ? { decision: "allow", gatewayIp: tunnelGateway.trim() || "192.168.0.1" }
+          : { decision: "deny" },
+      });
+      await loadTunnelPending(pppoe.trim());
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setTunnelBusy(false);
+    }
+  }
+
+  async function stopTunnel() {
+    if (!tunnelReq || tunnelBusy) return;
+    setTunnelBusy(true);
+    setErr(null);
+    try {
+      await api(`/v1/public/remote-tunnel/${tunnelReq.agentToken}/stop`, { method: "POST" });
+      await loadTunnelPending(pppoe.trim());
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } finally {
+      setTunnelBusy(false);
+    }
+  }
+
   async function lookup(e: FormEvent) {
     e.preventDefault();
     setErr(null);
@@ -70,6 +130,7 @@ export default function HostedExpirePage() {
       const r = await api<LookupSnapshot>(`/v1/public/expire-lookup?pppoe=${encodeURIComponent(pppoe.trim())}&slug=${encodeURIComponent(slug)}`);
       setData(r);
       void loadPortalTickets(pppoe.trim());
+      void loadTunnelPending(pppoe.trim());
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "notFoundError"));
     }
@@ -180,6 +241,52 @@ export default function HostedExpirePage() {
             {data.supportPhone && (
               <div style={{ fontSize: 13, color: "var(--muted)" }}>
                 {t(lang, "supportContactLabel")}: <strong>{formatNum(data.supportPhone, lang)}</strong>
+              </div>
+            )}
+
+            {tunnelReq && (
+              <div style={{ marginTop: 10, padding: 12, borderRadius: 10, border: "1px solid var(--brand, #2563eb)", background: "var(--surface2)", display: "grid", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: 13.5 }}>
+                    🔌 {lang === "bn" ? "রিমোট রাউটার সাপোর্ট অনুরোধ" : "Remote Router Support Request"}
+                  </strong>
+                  <span className={`pill ${tunnelReq.status === "active" || tunnelReq.status === "allowed" ? "green" : "amber"}`}>
+                    {tunnelReq.status === "pending"
+                      ? (lang === "bn" ? "অনুমতির অপেক্ষায়" : "Waiting for Permission")
+                      : (lang === "bn" ? "Session চলছে" : "Session Active")}
+                  </span>
+                </div>
+                <div style={{ fontSize: 12.5 }}>
+                  {lang === "bn"
+                    ? `${tunnelReq.companyName} থেকে ${tunnelReq.requestedByName} (${tunnelReq.requestedByRole}) আপনার রাউটার সেটিংস দেখার অনুমতি চাইছেন।`
+                    : `${tunnelReq.requestedByName} (${tunnelReq.requestedByRole}) from ${tunnelReq.companyName} is requesting temporary access to your router admin page.`}
+                  {tunnelReq.reason && <div style={{ color: "var(--muted)", marginTop: 4 }}>{lang === "bn" ? "কারণ" : "Reason"}: {tunnelReq.reason}</div>}
+                </div>
+                {tunnelReq.status === "pending" ? (
+                  <>
+                    <label style={{ fontSize: 12 }}>
+                      {lang === "bn" ? "রাউটার গেটওয়ে IP" : "Router Gateway IP"}
+                      <input value={tunnelGateway} onChange={(e) => setTunnelGateway(e.target.value)} placeholder="192.168.0.1" />
+                    </label>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button type="button" className="sc-btn primary" disabled={tunnelBusy} onClick={() => void respondTunnel("allow")}>
+                        ✓ {lang === "bn" ? "Allow (অনুমতি দিন)" : "Allow"}
+                      </button>
+                      <button type="button" className="sc-btn danger" disabled={tunnelBusy} onClick={() => void respondTunnel("deny")}>
+                        ✕ {lang === "bn" ? "Deny (বাতিল)" : "Deny"}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                      Gateway: <code>{tunnelReq.gatewayIp || tunnelGateway}</code>
+                    </span>
+                    <button type="button" className="sc-btn danger" disabled={tunnelBusy} onClick={() => void stopTunnel()}>
+                      ⏹ {lang === "bn" ? "সেশন বন্ধ করুন" : "Stop Session"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

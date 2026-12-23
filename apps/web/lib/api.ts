@@ -1,8 +1,9 @@
-const BASE =
+export const API_BASE =
   process.env.NEXT_PUBLIC_API_URL ??
   (typeof window !== "undefined"
     ? `${window.location.protocol}//${window.location.hostname}:8787`
     : "http://localhost:8787");
+const BASE = API_BASE;
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {

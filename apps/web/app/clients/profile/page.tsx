@@ -9,7 +9,7 @@ import { LiveBandwidthChart } from "../../../components/LiveBandwidthChart";
 import { RechargeModal } from "../../../components/RechargeModal";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { BD_DIVISIONS, getDistrictsForDivision, getThanasForDistrict } from "../../../lib/bdGeo";
-import { api } from "../../../lib/api";
+import { api, API_BASE } from "../../../lib/api";
 import { formatBytes, formatDateTime, formatDisplayDate, formatLastOnline, formatMoney, formatNum, formatStatusLabel, isValidTimestamp } from "../../../lib/format";
 import { t, type Lang } from "../../../lib/i18n";
 
@@ -167,8 +167,38 @@ export default function ClientProfilePage() {
   // Modals / Forms
   const [activeModal, setActiveModal] = useState<
     null | "recharge" | "due" | "advance" | "discount" | "transfer" | "replace" | "receipt"
-    | "refund" | "extend" | "package" | "password" | "cycle" | "location" | "sms" | "hardware" | "edit" | "adjustMoney"
+    | "refund" | "extend" | "package" | "password" | "cycle" | "location" | "sms" | "hardware" | "edit" | "adjustMoney" | "remoteTunnel"
   >(null);
+  const [tunnelData, setTunnelData] = useState<{
+    activeSession: {
+      id: string;
+      requestedByName: string;
+      requestedByRole: string;
+      status: string;
+      sessionToken: string;
+      gatewayIp: string | null;
+      routerBrand: string | null;
+      wifiSsid: string | null;
+      reason: string | null;
+      ttlMinutes: number;
+      expiresAt: string;
+      agentConnected: boolean;
+      createdAt: string;
+    } | null;
+    history: {
+      id: string;
+      requestedByName: string;
+      status: string;
+      gatewayIp: string | null;
+      routerBrand: string | null;
+      endedBy: string | null;
+      createdAt: string;
+      endedAt: string | null;
+    }[];
+  } | null>(null);
+  const [tunnelReason, setTunnelReason] = useState("");
+  const [tunnelTtl, setTunnelTtl] = useState("15");
+  const [tunnelBusy, setTunnelBusy] = useState(false);
   const [liveBwActive, setLiveBwActive] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [adjustKind, setAdjustKind] = useState<"due" | "advance">("due");
@@ -285,6 +315,20 @@ export default function ClientProfilePage() {
       .then((r) => setIpLogs(r.items))
       .catch(() => {});
   }, []);
+
+  const loadTunnel = useCallback(async (id: string) => {
+    try {
+      const r = await api<NonNullable<typeof tunnelData>>(`/v1/merchant/remote-tunnel/clients/${id}/sessions`);
+      setTunnelData(r);
+    } catch { /* ignore */ }
+  }, []);
+
+  useEffect(() => {
+    if (activeModal !== "remoteTunnel" || !clientId) return;
+    void loadTunnel(clientId);
+    const iv = setInterval(() => void loadTunnel(clientId), 3000);
+    return () => clearInterval(iv);
+  }, [activeModal, clientId, loadTunnel]);
 
   useEffect(() => {
     const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
@@ -799,6 +843,20 @@ export default function ClientProfilePage() {
             <button type="button" className="sc-btn" onClick={() => document.getElementById("section-ledger")?.scrollIntoView({ behavior: "smooth" })}>
               📒 {lang === "bn" ? "লেজার" : "Ledger"}
             </button>
+            {canPerm("clients.remote_router") && (
+              <button
+                type="button"
+                className="sc-btn"
+                onClick={() => {
+                  setTunnelReason("");
+                  setTunnelTtl("15");
+                  setErr(null);
+                  setActiveModal("remoteTunnel");
+                }}
+              >
+                🔌 {lang === "bn" ? "রিমোট রাউটার সেশন" : "Remote Router Session"}
+              </button>
+            )}
 
             <div style={{ position: "relative", marginLeft: "auto" }}>
               <button
@@ -2558,6 +2616,149 @@ export default function ClientProfilePage() {
                 <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {activeModal === "remoteTunnel" && data && clientId && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ width: "min(640px, 95vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>
+                🔌 {lang === "bn" ? "রিমোট রাউটার সেশন" : "Remote Router Session"} — {data.client.name}
+              </h3>
+              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
+            </div>
+
+            {tunnelData?.activeSession ? (() => {
+              const s = tunnelData.activeSession;
+              const portalUrl = `/portal-expire/?pppoe=${encodeURIComponent(data.client.pppoeUsername || data.client.code)}`;
+              const proxyUrl = `${API_BASE}/v1/public/remote-tunnel/proxy/${s.sessionToken}/`;
+              return (
+                <div style={{ padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface2)", display: "grid", gap: 8, marginBottom: 14 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <strong>{lang === "bn" ? "বর্তমান সেশন" : "Current Session"}</strong>
+                    <span className={`pill ${s.status === "active" || s.status === "allowed" ? "green" : "amber"}`}>
+                      {s.status === "pending"
+                        ? (lang === "bn" ? "গ্রাহকের অনুমতির অপেক্ষায়" : "Waiting for Customer Consent")
+                        : s.status === "allowed"
+                          ? (s.agentConnected
+                            ? (lang === "bn" ? "টানেল সংযুক্ত" : "Tunnel Connected")
+                            : (lang === "bn" ? "Allow হয়েছে (টানেল অপেক্ষায়)" : "Allowed (Waiting for App Tunnel)"))
+                          : (lang === "bn" ? "Session চলছে" : "Active Tunnel")}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12.5, display: "grid", gap: 4 }}>
+                    <div>{lang === "bn" ? "অনুরোধকারী" : "Requested By"}: <strong>{s.requestedByName}</strong> ({s.requestedByRole})</div>
+                    <div>Gateway IP: <code>{s.gatewayIp || "—"}</code>{s.routerBrand ? ` · ${s.routerBrand}` : ""}{s.wifiSsid ? ` · Wi-Fi: ${s.wifiSsid}` : ""}</div>
+                    <div>{lang === "bn" ? "মেয়াদ শেষ" : "Expires At"}: <strong>{formatDateTime(s.expiresAt, lang)}</strong></div>
+                    {s.reason && <div>{lang === "bn" ? "কারণ" : "Reason"}: {s.reason}</div>}
+                    <div style={{ color: "var(--muted)" }}>
+                      {lang === "bn" ? "গ্রাহক পোর্টাল লিংক:" : "Customer Consent Portal:"}{" "}
+                      <Link href={portalUrl} target="_blank">{portalUrl}</Link>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+                    {(s.status === "allowed" || s.status === "active") && (
+                      <a className="sc-btn primary" href={proxyUrl} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
+                        🌐 {lang === "bn" ? "রাউটার অ্যাডমিন খুলুন" : "Open Router Admin"}
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      className="sc-btn danger"
+                      disabled={tunnelBusy}
+                      onClick={async () => {
+                        setTunnelBusy(true);
+                        try {
+                          await api(`/v1/merchant/remote-tunnel/sessions/${s.id}/end`, { method: "POST" });
+                          await loadTunnel(clientId);
+                        } catch (ex) {
+                          setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+                        } finally {
+                          setTunnelBusy(false);
+                        }
+                      }}
+                    >
+                      ⏹ {lang === "bn" ? "সেশন বন্ধ করুন" : "End Session"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })() : (
+              <form
+                className="form"
+                style={{ maxWidth: "100%", marginBottom: 14 }}
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setTunnelBusy(true);
+                  setErr(null);
+                  try {
+                    await api(`/v1/merchant/remote-tunnel/clients/${clientId}/request`, {
+                      method: "POST",
+                      json: { reason: tunnelReason.trim() || undefined, ttlMinutes: Number(tunnelTtl) || 15 },
+                    });
+                    await loadTunnel(clientId);
+                  } catch (ex) {
+                    setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+                  } finally {
+                    setTunnelBusy(false);
+                  }
+                }}
+              >
+                <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                  {lang === "bn"
+                    ? "গ্রাহকের অ্যাপ/পোর্টালে Allow/Deny অনুরোধ যাবে। গ্রাহক Allow করলেই কেবল রাউটারের অ্যাডমিন পেজে ঢোকা যাবে।"
+                    : "Sends a consent request to the customer's app/portal. Router admin access only opens after the customer taps Allow."}
+                </div>
+                <div className="wiz-grid">
+                  <label>
+                    {lang === "bn" ? "সেশনের কারণ" : "Reason / Purpose"}
+                    <input value={tunnelReason} onChange={(e) => setTunnelReason(e.target.value)} placeholder={lang === "bn" ? "যেমন: Wi-Fi পাসওয়ার্ড পরিবর্তন" : "e.g. Wi-Fi password change"} />
+                  </label>
+                  <label>
+                    {lang === "bn" ? "সময়সীমা (মিনিট)" : "Auto-Expire (minutes)"}
+                    <select value={tunnelTtl} onChange={(e) => setTunnelTtl(e.target.value)}>
+                      {[5, 10, 15, 30, 45, 60].map((m) => <option key={m} value={m}>{formatNum(m, lang)}m</option>)}
+                    </select>
+                  </label>
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button type="submit" className="sc-btn primary" disabled={tunnelBusy}>
+                    {tunnelBusy ? t(lang, "saving") : (lang === "bn" ? "অনুরোধ পাঠান" : "Request Session")}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div>
+              <strong style={{ fontSize: 13 }}>{lang === "bn" ? "সেশন হিস্ট্রি (অপরিবর্তনীয় লগ)" : "Session History (Immutable Log)"}</strong>
+              <div className="table-wrap" style={{ marginTop: 6 }}>
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th>{t(lang, "dateCol")}</th>
+                      <th>{lang === "bn" ? "স্টাফ" : "Staff"}</th>
+                      <th>Gateway</th>
+                      <th>{t(lang, "statusCol")}</th>
+                      <th>{lang === "bn" ? "বন্ধকারী" : "Ended By"}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(tunnelData?.history ?? []).length === 0 ? (
+                      <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>
+                    ) : (tunnelData?.history ?? []).map((h) => (
+                      <tr key={h.id}>
+                        <td>{formatDateTime(h.createdAt, lang)}</td>
+                        <td>{h.requestedByName}</td>
+                        <td><code>{h.gatewayIp || "—"}</code></td>
+                        <td><span className={`pill ${h.status === "active" || h.status === "allowed" ? "green" : h.status === "denied" || h.status === "expired" ? "red" : "gray"}`}>{h.status}</span></td>
+                        <td>{h.endedBy || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </div>
       )}
