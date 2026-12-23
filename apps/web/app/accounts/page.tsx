@@ -389,10 +389,10 @@ export default function AccountsPage() {
                           disabled={cb.inHandPaisa <= 0}
                           onClick={async () => {
                             await api(`/v1/merchant/accounts/cash-balances/${cb.employeeId}/notify`, { method: "POST", json: {} });
-                            setMsg(`${cb.fullName}: 🔔 ${t(lang, "notifyBtn")} ✓`);
+                            setMsg(`${cb.fullName}: ${t(lang, "notifyBtn")} ✓`);
                           }}
                         >
-                          🔔 {t(lang, "notifyBtn")}
+                          {t(lang, "notifyBtn")}
                         </button>
                       </td>
                     </tr>

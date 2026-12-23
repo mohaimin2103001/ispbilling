@@ -189,7 +189,7 @@ export function LiveBandwidthChart({ clientId, lang }: { clientId?: string | nul
         rateText={formatRateBps(latest.rxBps, lang)}
         samples={samples}
         valueKey="rxBps"
-        stroke="#14b8a6"
+        stroke="var(--chart-4)"
         fillId={`dl-grad-${clientId ?? "all"}`}
         lang={lang}
       />
@@ -199,7 +199,7 @@ export function LiveBandwidthChart({ clientId, lang }: { clientId?: string | nul
         rateText={formatRateBps(latest.txBps, lang)}
         samples={samples}
         valueKey="txBps"
-        stroke="#f43f5e"
+        stroke="var(--chart-1)"
         fillId={`ul-grad-${clientId ?? "all"}`}
         lang={lang}
       />

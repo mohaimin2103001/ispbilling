@@ -369,7 +369,7 @@ export default function TicketsPage() {
         method: "POST",
         json: payload,
       });
-      const freqNote = r.frequentClientAlert && r.frequentClientAlert > 3 ? ` · ⚠️ ${t(lang, "frequentTicketNotice")} (${formatNum(r.frequentClientAlert, lang)})` : "";
+      const freqNote = r.frequentClientAlert && r.frequentClientAlert > 3 ? ` · ${t(lang, "frequentTicketNotice")} (${formatNum(r.frequentClientAlert, lang)})` : "";
       setMsg(`${r.ticketNo} ${t(lang, "ticketCreatedMsg")}${r.recentTickets.length ? ` · ${t(lang, "recentTicketsMsg")} ${formatNum(r.recentTickets.length, lang)}` : ""}${freqNote}`);
       setCreateOpen(false);
       form.reset();
@@ -613,7 +613,7 @@ export default function TicketsPage() {
       {/* Summary tiles */}
       <div className="stats" style={{ marginBottom: 14 }}>
         <div className="stat"><div className="k">{formatStatusLabel("open", lang)}</div><div className="v">{formatNum(sum.open, lang)}</div></div>
-        <div className="stat"><div className="k">{formatStatusLabel("in_progress", lang)}</div><div className="v" style={{ color: "var(--amber, #d97706)" }}>{formatNum(sum.inProgress, lang)}</div></div>
+        <div className="stat"><div className="k">{formatStatusLabel("in_progress", lang)}</div><div className="v" style={{ color: "var(--amber)" }}>{formatNum(sum.inProgress, lang)}</div></div>
         <div className="stat"><div className="k">{formatStatusLabel("resolved", lang)}</div><div className="v" style={{ color: "var(--green-600)" }}>{formatNum(sum.resolved, lang)}</div></div>
         <div className="stat"><div className="k">{formatStatusLabel("closed", lang)}</div><div className="v">{formatNum(sum.closed, lang)}</div></div>
         <div className="stat"><div className="k">{t(lang, "breachedTicketsLabel")}</div><div className="v" style={{ color: "var(--red)" }}>{formatNum(sum.breached, lang)}</div></div>
@@ -933,7 +933,7 @@ export default function TicketsPage() {
                   {tk.team && <div style={{ fontSize: 11, color: "var(--muted)" }}>{tk.team}</div>}
                 </td>
                 <td>
-                  <div><strong>{tk.subject}</strong>{tk.attachmentName ? ` 📎 ${tk.attachmentName}` : ""}</div>
+                  <div><strong>{tk.subject}</strong>{tk.attachmentName ? ` ${tk.attachmentName}` : ""}</div>
                   {tk.lastComment && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{tk.lastComment.slice(0, 70)}</div>}
                   {tk.resolutionNote && <div style={{ fontSize: 11, color: "var(--green-600)" }}>✓ {tk.resolutionNote}</div>}
                 </td>

@@ -188,12 +188,6 @@ clientsV2.post(
             return rp?.perm_clients === false && !user.permissions.has("reseller.csv_import_direct") ? "pending" : "approved";
           })())
         : "approved";
-      const [limRow] = await tx<{ cnt: string; max_clients: number }[]>`
-        SELECT (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS cnt,
-               COALESCE((SELECT client_limit FROM merchant_profiles WHERE tenant_id = ${user.tenantId}), 500) AS max_clients`;
-      if (limRow && Number(limRow.cnt) >= Number(limRow.max_clients)) {
-        throw new HTTPException(403, { message: `Merchant-wide client limit reached (${limRow.max_clients})` });
-      }
       if (cleanPppoeUser) {
         const [dup] = await tx<{ id: string; code: string; name: string }[]>`
           SELECT id, code, name FROM clients WHERE lower(pppoe_username::text) = lower(${cleanPppoeUser}) AND deleted_at IS NULL LIMIT 1`;
@@ -393,12 +387,6 @@ clientsV2.post(
             return rp?.perm_clients === false && !user.permissions.has("reseller.csv_import_direct") ? "pending" : "approved";
           })())
         : "approved";
-      const [limRow] = await tx<{ cnt: string; max_clients: number }[]>`
-        SELECT (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS cnt,
-               COALESCE((SELECT client_limit FROM merchant_profiles WHERE tenant_id = ${user.tenantId}), 500) AS max_clients`;
-      if (limRow && Number(limRow.cnt) >= Number(limRow.max_clients)) {
-        throw new HTTPException(403, { message: `Merchant-wide client limit reached (${limRow.max_clients})` });
-      }
       const [pkg] = await tx<{ id: string; price_paisa: string; mikrotik_profile: string }[]>`
         SELECT id, price_paisa, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
       if (!pkg) throw new HTTPException(400, { message: "package not found" });

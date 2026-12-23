@@ -1,7 +1,10 @@
+import { saasDict } from "./i18n-saas";
+
 export type Lang = "bn" | "en";
 
 const DICT = {
   bn: {
+    ...saasDict(0),
     appName: "AutoNovaQ ISP Billing",
     dashboard: "ড্যাশবোর্ড",
     onlineOfflineNav: "অনলাইন / অফলাইন",
@@ -29,7 +32,7 @@ const DICT = {
     macAddress: "MAC ঠিকানা",
     mikrotikRouter: "MikroTik রাউটার",
     dupUsernameErr: "এই PPPoE ইউজারনেম ইতিমধ্যে ব্যবহৃত হয়েছে:",
-    requiredFieldsErr: "★ চিহ্নিত ৬টি তথ্য পূরণ করা আবশ্যক।",
+    requiredFieldsErr: "* চিহ্নিত ৬টি তথ্য পূরণ করা আবশ্যক।",
     discardConfirm: "এই নতুন ক্লায়েন্ট বাতিল করবেন?",
     vipSwitch: "VIP (কখনো অটো-ডিসকানেক্ট হবে না)",
     freeSwitch: "ফ্রি ক্লায়েন্ট (বিল হবে না)",
@@ -637,6 +640,15 @@ const DICT = {
     snmpOnlineMsg: "OLT অনলাইন আছে",
     snmpOfflineMsg: "OLT উত্তর দিচ্ছে না",
     unverifiedVendorBadge: "অযাচাইকৃত",
+    oltModelTypeLabel: "OLT-এর ধরন",
+    oltModelAutoOpt: "নিজে শনাক্ত করবে (প্রস্তাবিত)",
+    cpeDevicesLabel: "পেছনের ডিভাইস",
+    cause_not_on_olt: "OLT-এর তালিকায় নেই",
+    cause_unauthorised: "ONU অনুমোদিত নয়",
+    oltErr_onu_table_empty: "এই ধরনের জন্য OLT-তে কোনো ONU তালিকা নেই। সম্পাদনায় গিয়ে অন্য ধরন বেছে নিন।",
+    oltErr_onu_status_missing: "ONU পাওয়া গেছে, কিন্তু OLT কোনো স্ট্যাটাস বা আলোর মান দেয়নি। আগের তথ্য রাখা হয়েছে।",
+    oltErr_unsupported_model: "OLT সাড়া দিচ্ছে, কিন্তু এই মডেলের ONU তালিকা এখনো সমর্থিত নয়।",
+    oltErr_needs_snmp: "ONU তালিকা SNMP দিয়ে পড়া হয়। OLT-তে SNMP v2c চালু করুন।",
     syncFailedLabel: "সিঙ্ক ব্যর্থ",
     confirmDeleteOlt: "আপনি কি নিশ্চিতভাবে এই OLT এবং এর সব ONU ডেটা মুছে ফেলতে চান?",
     onuIdCol: "ONU আইডি",
@@ -1667,6 +1679,8 @@ const DICT = {
     monthlyFeeLabel: "মাসিক ফি (৳)",
     extendToDateLabel: "নতুন বর্ধিত তারিখ",
     expirePortalSubtitle: "সংযোগের অবস্থা দেখুন ও দ্রুত পেমেন্ট করুন",
+    tunnelPasswordLabel: "সংযোগের পাসওয়ার্ড",
+    tunnelPasswordHint: "আপনিই গ্রাহক কি না, তা নিশ্চিত করতে আপনার PPPoE পাসওয়ার্ড দিন।",
     checkConnectionBillBtn: "সংযোগ ও বিল দেখুন",
     notFoundError: "খুঁজে পাওয়া যায়নি",
     supportContactLabel: "সহায়তা",
@@ -1829,6 +1843,7 @@ const DICT = {
     assetUpdatedMsg: "অ্যাসেট আপডেট হয়েছে",
   },
   en: {
+    ...saasDict(1),
     appName: "AutoNovaQ ISP Billing",
     dashboard: "Dashboard",
     onlineOfflineNav: "Online/Offline",
@@ -1856,7 +1871,7 @@ const DICT = {
     macAddress: "MAC Address",
     mikrotikRouter: "MikroTik Router",
     dupUsernameErr: "This PPPoE username already belongs to:",
-    requiredFieldsErr: "Please fill all 6 required (★) fields.",
+    requiredFieldsErr: "Please fill all 6 required (*) fields.",
     discardConfirm: "Discard this new client?",
     vipSwitch: "VIP (never auto-disconnects)",
     freeSwitch: "Free Client (never billed)",
@@ -2464,6 +2479,15 @@ const DICT = {
     snmpOnlineMsg: "OLT is Online",
     snmpOfflineMsg: "OLT did not answer",
     unverifiedVendorBadge: "Unverified",
+    oltModelTypeLabel: "OLT Type",
+    oltModelAutoOpt: "Detect automatically (recommended)",
+    cpeDevicesLabel: "Devices behind",
+    cause_not_on_olt: "Not in the OLT's list",
+    cause_unauthorised: "ONU not authorised",
+    oltErr_onu_table_empty: "The OLT has no ONU list for this type. Edit the OLT and choose another type.",
+    oltErr_onu_status_missing: "ONUs were found, but the OLT gave no status or light level. The old data was kept.",
+    oltErr_unsupported_model: "The OLT answers, but the ONU list of this model is not supported yet.",
+    oltErr_needs_snmp: "The ONU list is read over SNMP. Turn on SNMP v2c on the OLT.",
     syncFailedLabel: "Sync failed",
     confirmDeleteOlt: "Delete this OLT and all its ONU data?",
     onuIdCol: "ONU ID",
@@ -3492,6 +3516,8 @@ const DICT = {
     monthlyFeeLabel: "Monthly Fee (৳)",
     extendToDateLabel: "Extend Billing Date To",
     expirePortalSubtitle: "Connection Status & Quick Pay",
+    tunnelPasswordLabel: "Connection Password",
+    tunnelPasswordHint: "Enter your PPPoE password to confirm that you are the customer.",
     checkConnectionBillBtn: "Check Connection & Bill",
     notFoundError: "Not found",
     supportContactLabel: "Support",
@@ -3659,4 +3685,9 @@ export type DictKey = keyof typeof DICT.en;
 
 export function t(lang: Lang, key: DictKey): string {
   return DICT[lang][key];
+}
+
+/** t() with parts filled in: tf(lang, "s_calcClients", { n: "500" }) */
+export function tf(lang: Lang, key: DictKey, parts: Record<string, string>): string {
+  return t(lang, key).replace(/\{(\w+)\}/g, (all, k: string) => parts[k] ?? all);
 }

@@ -87,13 +87,13 @@ function openPrintableReceipt(params: {
   const title = params.lang === "bn" ? "পেমেন্ট রসিদ" : "Payment Receipt";
   w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${title} ${params.receiptNo}</title>
   <style>
-    body{font-family:"Noto Sans Bengali","Plus Jakarta Sans",system-ui,sans-serif;padding:24px;color:#12211c;max-width:400px;margin:0 auto}
+    body{font-family:"Noto Sans Bengali","Geist",system-ui,sans-serif;padding:24px;color:#0a0a0a;max-width:400px;margin:0 auto}
     h2{margin:0 0 4px;font-size:18px}
-    .muted{color:#5f726b;font-size:12px}
+    .muted{color:#555;font-size:12px}
     table{width:100%;border-collapse:collapse;margin-top:14px;font-size:13px}
-    td{padding:6px 0;border-bottom:1px dashed #dce8e2}
+    td{padding:6px 0;border-bottom:1px dashed #dedede}
     td:last-child{text-align:right;font-weight:700}
-    .total{font-size:16px;color:#059669}
+    .total{font-size:16px;color:#0a0a0a}
     @media print{button{display:none}}
   </style></head><body>
     <h2>${title}</h2>

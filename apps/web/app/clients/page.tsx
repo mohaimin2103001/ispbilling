@@ -1,4 +1,6 @@
 "use client";
+import { floatMenu } from "../../lib/floatMenu";
+import { Icon } from "../../components/Icon";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
@@ -991,9 +993,9 @@ function ClientsPageInner() {
                 minWidth: 42,
                 height: 38,
                 padding: "0 14px",
-                background: "#d97706",
-                color: "#fff",
-                borderColor: "#d97706",
+                background: "var(--amber)",
+                color: "var(--surface)",
+                borderColor: "var(--amber)",
                 fontWeight: 700,
                 display: "inline-flex",
                 alignItems: "center",
@@ -1001,7 +1003,7 @@ function ClientsPageInner() {
                 boxShadow: "0 0 0 3px rgba(217, 119, 6, 0.22)",
               }}
             >
-              <span>⚡</span>
+              <Icon name="check" size={15} />
               <span>{formatNum(selectedIds.length, lang)}</span>
             </button>
             {bulkMenuOpen && (
@@ -1114,22 +1116,22 @@ function ClientsPageInner() {
         <div style={{ display: "flex", gap: 6, marginLeft: "auto", flexWrap: "wrap" }}>
           {isMerchant && (
             <button type="button" className="sc-btn" onClick={() => router.push("/due/?tab=reports")}>
-              📊 {t(lang, "clientReportFilterTab")}
+              {t(lang, "clientReportFilterTab")}
             </button>
           )}
           {isMerchant && (
             <button type="button" className="sc-btn" onClick={downloadBtrcCsv}>
-              ⬇ {t(lang, "btrcExportBtn")}
+              {t(lang, "btrcExportBtn")}
             </button>
           )}
           {canExportCsv && (
             <button type="button" className="sc-btn" onClick={downloadExportCsv}>
-              ⬇ {t(lang, "bulkCsvDownloadBtn")}
+              {t(lang, "bulkCsvDownloadBtn")}
             </button>
           )}
           {canCreate && (
             <button type="button" className="sc-btn" onClick={() => { setCsvResult(null); setCsvOpen(true); }}>
-              ⬆ {t(lang, "bulkCsvUploadBtn")}
+              {t(lang, "bulkCsvUploadBtn")}
             </button>
           )}
         </div>
@@ -1139,7 +1141,7 @@ function ClientsPageInner() {
       {err && <div className="notice">{err}</div>}
       {!err && (
         <>
-          <div className="table-wrap" style={{ overflow: "visible" }}>
+          <div className="table-wrap pin-last">
             <table>
               <thead>
                 <tr>
@@ -1160,7 +1162,7 @@ function ClientsPageInner() {
                   const profUrl = (act: string) => `/clients/profile/?id=${c.id}&action=${act}`;
                   const dueNum = Number(c.duePaisa ?? 0);
                   const isPaid = dueNum <= 0 && c.status === "active" && c.clientType !== "free";
-                  const dayColor = (c.dayLeft ?? 0) <= 0 ? "var(--red)" : (c.dayLeft ?? 0) < 10 ? "var(--amber, #d97706)" : "var(--green-600)";
+                  const dayColor = (c.dayLeft ?? 0) <= 0 ? "var(--red)" : (c.dayLeft ?? 0) < 10 ? "var(--amber)" : "var(--green-600)";
                   return (
                     <tr key={c.id}>
                       <td>
@@ -1177,7 +1179,7 @@ function ClientsPageInner() {
                           <ClientStatusDot online={c.isOnline} lang={lang} />
                           <Link
                             href={`/clients/profile/?id=${c.id}`}
-                            style={{ color: "var(--green-600)", fontWeight: 700, textDecoration: "none" }}
+                            style={{ color: "var(--ink)", fontWeight: 700, textDecoration: "none" }}
                           >
                             {c.isMacUser ? (c.macAddress || c.code) : (c.pppoeUsername || c.code)}
                           </Link>
@@ -1195,7 +1197,7 @@ function ClientsPageInner() {
                               style={{ background: "none", border: 0, cursor: "pointer", padding: 0, fontSize: 13 }}
                               onClick={() => revealInlinePassword(c.id)}
                             >
-                              👁
+                              <Icon name="eye" size={15} />
                             </button>
                           </div>
                         )}
@@ -1248,8 +1250,8 @@ function ClientsPageInner() {
                           </span>
                         </div>
                       </td>
-                      <td onClick={(e) => e.stopPropagation()} style={{ position: "relative" }}>
-                        <div style={{ display: "flex", gap: 4, flexWrap: "nowrap", alignItems: "center" }}>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", width: 150, alignItems: "center" }}>
                           {c.clientType !== "free" && (
                             <button
                               type="button"
@@ -1260,16 +1262,16 @@ function ClientsPageInner() {
                                 setRechargeClient(c);
                                 setRechargeAmt(String(Math.max(0, Number(c.billPaisa ?? 0)) / 100));
                               }}
-                            >💳</button>
+                            ><Icon name="billing" size={15} /></button>
                           )}
-                          <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => openEditModal(c)}>✎</button>
+                          <button type="button" className="sc-btn" title={t(lang, "editBtn")} onClick={() => openEditModal(c)}><Icon name="edit" size={15} /></button>
                           <button type="button" className="sc-btn" title={c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn")} onClick={() =>
                             runRowPost(`/v1/merchant/clients/${c.id}/${c.status === "blocked" ? "unlock" : "lock"}`, c.status === "blocked" ? t(lang, "unlockBtn") : t(lang, "lockBtn"))
-                          }>{c.status === "blocked" ? "🔓" : "🔒"}</button>
+                          }><Icon name={c.status === "blocked" ? "unlock" : "lock"} size={15} /></button>
                           <button type="button" className="sc-btn" title={c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn")} onClick={() =>
                             runRowPost(`/v1/merchant/clients/${c.id}/${c.status === "inactive" ? "reactivate" : "inactive"}`, c.status === "inactive" ? t(lang, "reactivateBtn") : t(lang, "inactiveBtn"))
-                          }>{c.status === "inactive" ? "▶" : "⏸"}</button>
-                          <button type="button" className="sc-btn" title={t(lang, "ticketBtn")} onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername ?? c.macAddress ?? c.code)}`)}>🎫</button>
+                          }><Icon name={c.status === "inactive" ? "play" : "pause"} size={15} /></button>
+                          <button type="button" className="sc-btn" title={t(lang, "ticketBtn")} onClick={() => router.push(`/tickets/?clientId=${c.id}&clientName=${encodeURIComponent(c.name)}&pppoe=${encodeURIComponent(c.pppoeUsername ?? c.macAddress ?? c.code)}`)}><Icon name="tickets" size={15} /></button>
                           <button
                             type="button"
                             className="sc-btn"
@@ -1289,7 +1291,7 @@ function ClientsPageInner() {
                         </div>
                         {openMenuId === c.id && (
                           <div
-                            ref={openMenuRef}
+                            ref={floatMenu(openMenuRef)}
                             className={`action-menu-dropdown ${menuOpenUp ? "open-up" : "open-down"}`}
                             style={{ display: "grid", gap: 4, padding: 10 }}
                           >
@@ -1590,7 +1592,7 @@ function ClientsPageInner() {
                             onClick={() => setShowEditPass((v) => !v)}
                             style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}
                           >
-                            {showEditPass ? "🙈" : "👁"}
+                            <Icon name={showEditPass ? "eyeOff" : "eye"} size={16} />
                           </button>
                         </div>
                       </label>
@@ -1823,10 +1825,10 @@ function ClientsPageInner() {
                 {t(lang, "csvModeEdit")}
               </button>
               <button type="button" className="sc-btn" style={{ marginLeft: "auto" }} onClick={downloadTemplateCsv}>
-                ⬇ {t(lang, "downloadTemplateCsvBtn")}
+                {t(lang, "downloadTemplateCsvBtn")}
               </button>
               <button type="button" className="sc-btn" onClick={downloadExportCsv}>
-                ⬇ {t(lang, "bulkCsvDownloadBtn")}
+                {t(lang, "bulkCsvDownloadBtn")}
               </button>
             </div>
 
@@ -1860,12 +1862,12 @@ function ClientsPageInner() {
                   <span className="pill red">{t(lang, "rejectedDataTitle")}: {formatNum(csvResult.rejectedCount, lang)}</span>
                   {csvResult.approvedCount > 0 && (
                     <button type="button" className="sc-btn" onClick={() => triggerDownloadCsv("clients_approved.csv", csvResult.approvedCsv)}>
-                      ⬇ {t(lang, "downloadApprovedCsvBtn")}
+                      {t(lang, "downloadApprovedCsvBtn")}
                     </button>
                   )}
                   {csvResult.rejectedCount > 0 && (
                     <button type="button" className="sc-btn danger" onClick={() => triggerDownloadCsv("clients_rejected.csv", csvResult.rejectedCsv)}>
-                      ⬇ {t(lang, "downloadRejectedCsvBtn")}
+                      {t(lang, "downloadRejectedCsvBtn")}
                     </button>
                   )}
                 </div>
@@ -1941,24 +1943,24 @@ function ClientsPageInner() {
               {lessCustomIdEnabled && (
                 <label>{t(lang, "customClientIdLabel")} *<input required value={lessCustomId} onChange={(e) => setLessCustomId(e.target.value)} /></label>
               )}
-              <label>{t(lang, "pppoeUsername")} ★<input required autoComplete="off" value={lessUser} onChange={(e) => setLessUser(e.target.value)} /></label>
-              <label>{t(lang, "pppoePassword")} ★
+              <label>{t(lang, "pppoeUsername")} *<input required autoComplete="off" value={lessUser} onChange={(e) => setLessUser(e.target.value)} /></label>
+              <label>{t(lang, "pppoePassword")} *
                 <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                   <input required type={showLessPass ? "text" : "password"} autoComplete="new-password" value={lessPass} onChange={(e) => setLessPass(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
-                  <button type="button" aria-label={showLessPass ? "Hide" : "Show"} onClick={() => setShowLessPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showLessPass ? "🙈" : "👁"}</button>
+                  <button type="button" aria-label={showLessPass ? "Hide" : "Show"} onClick={() => setShowLessPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}><Icon name={showLessPass ? "eyeOff" : "eye"} size={16} /></button>
                 </div>
               </label>
-              <label>{t(lang, "fullName")} ★<input required value={lessName} onChange={(e) => setLessName(e.target.value)} /></label>
-              <label>{t(lang, "phone")} ★<input required value={lessPhone} onChange={(e) => setLessPhone(e.target.value)} placeholder="+88017..." /></label>
-              <label>{t(lang, "packageLabel")} ★
+              <label>{t(lang, "fullName")} *<input required value={lessName} onChange={(e) => setLessName(e.target.value)} /></label>
+              <label>{t(lang, "phone")} *<input required value={lessPhone} onChange={(e) => setLessPhone(e.target.value)} placeholder="+88017..." /></label>
+              <label>{t(lang, "packageLabel")} *
                 <select required value={lessPkg} onChange={(e) => setLessPkg(e.target.value)}>
                   {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatMoney(p.pricePaisa, lang)})</option>)}
                 </select>
               </label>
-              <label>{t(lang, "expireDate")} ★<DateInput required value={lessExpire} onChange={setLessExpire} /></label>
+              <label>{t(lang, "expireDate")} *<DateInput required value={lessExpire} onChange={setLessExpire} /></label>
               {branches.length > 0 && (
                 <label>
-                  {t(lang, "branchLabel")} ★
+                  {t(lang, "branchLabel")} *
                   <select required value={lessBranchId} onChange={(e) => setLessBranchId(e.target.value)}>
                     {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
                   </select>
@@ -2051,7 +2053,7 @@ function ClientsPageInner() {
                       <span>{t(lang, "pppoePassword")} <span className="wiz-star">*</span></span>
                       <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                         <input type={showWizPass ? "text" : "password"} value={pppoePassword} autoComplete="new-password" onChange={(e) => setPppoePassword(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
-                        <button type="button" aria-label={showWizPass ? "Hide" : "Show"} onClick={() => setShowWizPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showWizPass ? "🙈" : "👁"}</button>
+                        <button type="button" aria-label={showWizPass ? "Hide" : "Show"} onClick={() => setShowWizPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}><Icon name={showWizPass ? "eyeOff" : "eye"} size={16} /></button>
                       </div>
                     </label>
                   </>

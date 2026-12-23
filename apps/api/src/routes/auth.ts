@@ -5,13 +5,16 @@ import {
   sha256Hex,
   verifyPassword,
 } from "@isp/crypto";
-import { appendActivity, tenantTx } from "@isp/db";
+import { appendActivity, getEntitlements, tenantTx } from "@isp/db";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import { clientIp } from "../lib/client-ip.js";
+import { CodedError } from "../lib/errors.js";
+import { rateLimit } from "../lib/rate-limit.js";
 import { permissionsFor, requireAuth, SESSION_COOKIE } from "../middleware.js";
 
 const SESSION_DAYS = 7;
@@ -31,7 +34,7 @@ auth.get("/branding", async (c) => {
   }[]>`SELECT * FROM auth_tenant_branding(${slug})`;
   return c.json({
     slug: row?.slug ?? null,
-    companyName: row?.company_name ?? "AutoNovaQ ISP Billing",
+    companyName: row?.company_name ?? "AutoNovaQ ISP",
     logoDataUrl: row?.logo_data_url ?? null,
     supportPhone: row?.support_phone ?? null,
   });
@@ -39,6 +42,7 @@ auth.get("/branding", async (c) => {
 
 auth.post(
   "/login",
+  rateLimit("login", 60, 5 * 60_000),
   zValidator("json", z.object({
     email: z.string().trim().min(1).max(200),
     password: z.string().min(1).max(200),
@@ -48,7 +52,7 @@ auth.post(
   async (c) => {
     const { sql, cookieDomain, secureCookies } = c.get("deps");
     const { email, password, rememberMe, rememberDevice } = c.req.valid("json");
-    const ip = c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for") ?? "127.0.0.1";
+    const ip = clientIp(c);
     const ua = c.req.header("user-agent") ?? "unknown";
 
     const [u] = await sql<{
@@ -60,6 +64,7 @@ auth.post(
       revoked_permissions?: string[];
       role_permissions?: string[] | null;
       password_hash: string;
+      tenant_status: string;
     }[]>`
       SELECT * FROM auth_find_user(${email})`;
 
@@ -106,6 +111,10 @@ auth.post(
     }
 
     await sql`SELECT auth_reset_login_failures(${u.id})`;
+    // Only someone who knows the password learns that the account is suspended.
+    if (u.tenant_status === "suspended") {
+      throw new CodedError(403, "suspended", "This account is suspended. Please contact AutoNovaQ support.");
+    }
 
     const deviceKey = (c.req.header("x-device-id")?.trim() || `${ip}|${ua.slice(0, 120)}`);
     if (u.role === "merchant") {
@@ -158,20 +167,18 @@ auth.get("/me", requireAuth, async (c) => {
     specific_clients_only: boolean;
     partial_due_cap_paisa: string;
     max_branches: number | null;
-    client_limit: number;
   }[]>`
     SELECT u.lang, u.theme, u.max_discount_paisa, u.max_extend_days,
            u.home_branch_id, u.managed_branch_id, u.specific_clients_only,
-           t.partial_due_cap_paisa, t.max_branches,
-           COALESCE(mp.client_limit, 500) AS client_limit
+           t.partial_due_cap_paisa, t.max_branches
     FROM users u
     JOIN tenants t ON t.id = u.tenant_id
-    LEFT JOIN merchant_profiles mp ON mp.tenant_id = u.tenant_id
     WHERE u.id = ${u.userId}`);
 
   const rawToken = c.req.header("authorization")?.startsWith("Bearer ")
     ? c.req.header("authorization")!.slice(7)
     : getCookie(c, SESSION_COOKIE);
+  const plan = (await tenantTx(c.get("deps").sql, u, (tx) => getEntitlements(tx, u.tenantId)))!;
   let impersonatingFrom: { id: string; name: string } | null = null;
   if (rawToken) {
     const [imp] = await tenantTx(c.get("deps").sql, u, (tx) => tx<{ id: string; name: string }[]>`
@@ -199,7 +206,15 @@ auth.get("/me", requireAuth, async (c) => {
     maxExtendDays: Math.min(3, Number(prefs?.max_extend_days ?? 3)),
     specificClientsOnly: Boolean(prefs?.specific_clients_only),
     partialDueCapPaisa: Number(prefs?.partial_due_cap_paisa ?? 20000),
-    clientLimit: Number(prefs?.client_limit ?? 500),
+    clientLimit: plan.clientLimit,
+    plan: {
+      code: plan.planCode,
+      name: plan.planName,
+      // Only the owner deals with payments to us.
+      ...(u.role === "merchant" ? { state: plan.state, endsAt: plan.endsAt } : {}),
+      features: plan.features,
+    },
+    support: u.support ? { readOnly: u.support.readOnly } : null,
     maxBranches: prefs?.max_branches ?? null,
     impersonatingFrom,
     permissions: [...u.permissions],
@@ -313,30 +328,5 @@ auth.get("/login-history", requireAuth, async (c) => {
     ? await sql<{ id: number; ip: string; ok: boolean; at: string }[]>`
         SELECT id, ip, ok, at FROM auth_login_history(${usr.email})`
     : [];
-  return c.json({ items });
-});
-
-auth.post(
-  "/super/unlock-login",
-  zValidator("json", z.object({ userId: z.string().uuid() })),
-  async (c) => {
-    const adminKey = process.env.SUPER_ADMIN_KEY || "dev-super-admin-key";
-    if (c.req.header("x-super-admin-key") !== adminKey) {
-      throw new HTTPException(403, { message: "Super Admin authorization required" });
-    }
-    const { userId } = c.req.valid("json");
-    await c.get("deps").sql`SELECT auth_unlock_user(${userId})`;
-    return c.json({ ok: true });
-  },
-);
-
-auth.get("/super/notifications", async (c) => {
-  const adminKey = process.env.SUPER_ADMIN_KEY || "dev-super-admin-key";
-  if (c.req.header("x-super-admin-key") !== adminKey) {
-    throw new HTTPException(403, { message: "Super Admin authorization required" });
-  }
-  const items = await c.get("deps").sql`
-    SELECT id, tenant_id AS "tenantId", user_id AS "userId", kind, message, read_at AS "readAt", created_at AS "createdAt"
-    FROM super_admin_notifications ORDER BY created_at DESC LIMIT 50`;
   return c.json({ items });
 });

@@ -29,6 +29,7 @@ serve({ fetch: app.fetch, port }, (info) => {
   console.log(`Seeded tenantId: ${seed.tenantId}, routerId: ${seed.routerId}, oltId: ${seed.oltId}`);
 });
 
+process.env.TUNNEL_PUBLIC_URL ??= `http://{session}.localhost:${process.env.TUNNEL_PORT ?? 8788}`;
 serve({ fetch: createTunnelGateway({ sql: db.sql }).fetch, port: Number(process.env.TUNNEL_PORT ?? 8788) }, (info) => {
   console.log(`Router tunnel gateway on http://localhost:${info.port}`);
 });

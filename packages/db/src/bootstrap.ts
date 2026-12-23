@@ -9,19 +9,25 @@ export interface BootstrapInput {
   ownerName: string;
   ownerPassword: string;
   trialDays?: number;
+  capacity?: number;
+  planCode?: string;
+  phone?: string | null;
+  district?: string | null;
+  source?: "manual" | "signup" | "super_admin";
 }
 
 /**
  * Create a tenant (7-day trial by default), its first branch, the Merchant owner and default ticket
- * topics. Run with the OWNER connection (DATABASE_ADMIN_URL), never the app role.
+ * topics. Run with the owner or platform connection, never the app role.
  */
 export async function createTenantWithOwner(admin: postgres.Sql, i: BootstrapInput) {
   if (i.ownerPassword.length < 10) throw new Error("owner password must be at least 10 characters");
   const hash = await hashPassword(i.ownerPassword);
   return admin.begin(async (tx) => {
     const [t] = await tx<{ id: string }[]>`
-      INSERT INTO tenants (slug, name, status, trial_ends_at)
-      VALUES (${i.slug}, ${i.name}, 'trial', now() + make_interval(days => ${i.trialDays ?? 7})) RETURNING id`;
+      INSERT INTO tenants (slug, name, status, trial_ends_at, plan_code, plan_capacity, contact_name, contact_phone, contact_email, district, signup_source)
+      VALUES (${i.slug}, ${i.name}, 'trial', now() + make_interval(days => ${i.trialDays ?? 7}), ${i.planCode ?? "business"}, ${i.capacity ?? 500},
+              ${i.ownerName}, ${i.phone ?? null}, ${i.ownerEmail}, ${i.district ?? null}, ${i.source ?? "manual"}) RETURNING id`;
     const tenantId = t!.id;
     await tx`INSERT INTO branches (tenant_id, name) VALUES (${tenantId}, 'Main')`;
     const [u] = await tx<{ id: string }[]>`

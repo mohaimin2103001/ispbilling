@@ -639,7 +639,7 @@ function BillingDueInner() {
                           disabled={e.inHandPaisa <= 0}
                           onClick={() => notifyEmployee(e)}
                         >
-                          🔔 {t(lang, "notifyBtn")}
+                          {t(lang, "notifyBtn")}
                         </button>
                       </td>
                     </tr>
@@ -853,9 +853,9 @@ function BillingDueInner() {
               };
               return (
                 <>
-                  <button type="button" className="sc-btn" onClick={() => downloadReport("csv")}>⬇ {t(lang, "exportCsvBtn")}</button>
-                  <button type="button" className="sc-btn" onClick={() => downloadReport("xls")}>⬇ {t(lang, "exportExcelBtn")}</button>
-                  <button type="button" className="sc-btn" onClick={() => window.print()}>🖨 {t(lang, "exportPdfBtn")}</button>
+                  <button type="button" className="sc-btn" onClick={() => downloadReport("csv")}>{t(lang, "exportCsvBtn")}</button>
+                  <button type="button" className="sc-btn" onClick={() => downloadReport("xls")}>{t(lang, "exportExcelBtn")}</button>
+                  <button type="button" className="sc-btn" onClick={() => window.print()}>{t(lang, "exportPdfBtn")}</button>
                 </>
               );
             })()}

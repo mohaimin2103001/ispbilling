@@ -283,7 +283,7 @@ export default function SmsPage() {
               <label>{t(lang, "templateSelectLabel")}
                 <select value={selectedTpl} onChange={(e) => handleSelectTpl(e.target.value)}>
                   {templates.map((it) => (
-                    <option key={it.key} value={it.key}>{it.key}{it.isDefault ? "" : " ★"}</option>
+                    <option key={it.key} value={it.key}>{it.key}{it.isDefault ? "" : " *"}</option>
                   ))}
                 </select>
               </label>

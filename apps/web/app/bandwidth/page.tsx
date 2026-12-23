@@ -137,11 +137,11 @@ export default function BandwidthPage() {
       <div className="stats" style={{ marginBottom: 16 }}>
         <div className="stat">
           <div className="k">{t(lang, "bwTotalDownload")}</div>
-          <div className="v" style={{ color: "var(--green-600)" }}>{formatBytes(data?.summary.totalDownloadBytes ?? 0, lang)}</div>
+          <div className="v" style={{ color: "var(--chart-1)" }}>{formatBytes(data?.summary.totalDownloadBytes ?? 0, lang)}</div>
         </div>
         <div className="stat">
           <div className="k">{t(lang, "bwTotalUpload")}</div>
-          <div className="v" style={{ color: "#3b82f6" }}>{formatBytes(data?.summary.totalUploadBytes ?? 0, lang)}</div>
+          <div className="v" style={{ color: "var(--chart-2)" }}>{formatBytes(data?.summary.totalUploadBytes ?? 0, lang)}</div>
         </div>
         <div className="stat">
           <div className="k">{t(lang, "bwTotalUsage")}</div>
@@ -156,7 +156,7 @@ export default function BandwidthPage() {
           <div className="v" style={{ fontSize: 16 }}>
             {data?.summary.topUser ? (
               <>
-                <Link href={`/clients/profile/?id=${data.summary.topUser.id}`} style={{ color: "var(--green-600)" }}>
+                <Link href={`/clients/profile/?id=${data.summary.topUser.id}`} style={{ color: "var(--ink)" }}>
                   {data.summary.topUser.name}
                 </Link>{" "}
                 ({formatBytes(data.summary.topUser.totalBytes, lang)})
@@ -173,8 +173,8 @@ export default function BandwidthPage() {
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <h3 style={{ margin: 0 }}>{t(lang, "dailyTrafficTitle")}</h3>
           <div style={{ display: "flex", gap: 14, fontSize: 12.5 }}>
-            <span style={{ color: "var(--green-600)", fontWeight: 600 }}>■ Download</span>
-            <span style={{ color: "#3b82f6", fontWeight: 600 }}>■ Upload</span>
+            <span style={{ color: "var(--chart-1)", fontWeight: 600 }}>■ Download</span>
+            <span style={{ color: "var(--chart-2)", fontWeight: 600 }}>■ Upload</span>
           </div>
         </div>
 
@@ -190,8 +190,8 @@ export default function BandwidthPage() {
               >
                 {row ? (
                   <div style={{ display: "flex", gap: 2, alignItems: "flex-end", width: "100%", justifyContent: "center" }}>
-                    <div style={{ width: "45%", maxWidth: 10, height: `${Math.max(4, Math.round((row.downloadBytes / maxSeries) * 90))}px`, background: "var(--green-600)", borderRadius: 2 }} />
-                    <div style={{ width: "45%", maxWidth: 10, height: `${Math.max(4, Math.round((row.uploadBytes / maxSeries) * 90))}px`, background: "#3b82f6", borderRadius: 2 }} />
+                    <div style={{ width: "45%", maxWidth: 10, height: `${Math.max(4, Math.round((row.downloadBytes / maxSeries) * 90))}px`, background: "var(--chart-1)", borderRadius: 2 }} />
+                    <div style={{ width: "45%", maxWidth: 10, height: `${Math.max(4, Math.round((row.uploadBytes / maxSeries) * 90))}px`, background: "var(--chart-2)", borderRadius: 2 }} />
                   </div>
                 ) : (
                   <div style={{ height: 4 }} />
@@ -217,8 +217,8 @@ export default function BandwidthPage() {
               {days.map((d) => (
                 <tr key={d.day}>
                   <td>{formatDisplayDate(d.day, lang)}</td>
-                  <td style={{ color: "var(--green-600)" }}>{formatBytes(d.downloadBytes, lang)}</td>
-                  <td style={{ color: "#3b82f6" }}>{formatBytes(d.uploadBytes, lang)}</td>
+                  <td style={{ color: "var(--chart-1)" }}>{formatBytes(d.downloadBytes, lang)}</td>
+                  <td style={{ color: "var(--chart-2)" }}>{formatBytes(d.uploadBytes, lang)}</td>
                   <td><strong>{formatBytes(d.totalBytes, lang)}</strong></td>
                 </tr>
               ))}
@@ -247,7 +247,7 @@ export default function BandwidthPage() {
                 <tr key={u.id}>
                   <td><strong>#{formatNum(u.rank, lang)}</strong></td>
                   <td>
-                    <Link href={`/clients/profile/?id=${u.id}`} style={{ fontWeight: 700, color: "var(--green-600)" }}>
+                    <Link href={`/clients/profile/?id=${u.id}`} style={{ fontWeight: 700, color: "var(--ink)" }}>
                       {u.pppoeUsername}
                     </Link>
                   </td>
@@ -256,7 +256,7 @@ export default function BandwidthPage() {
                   <td style={{ minWidth: 160 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <div style={{ flex: 1, height: 8, background: "var(--surface2)", borderRadius: 99, overflow: "hidden" }}>
-                        <div style={{ width: `${Math.min(100, u.sharePercent)}%`, height: "100%", background: "var(--green-600)" }} />
+                        <div style={{ width: `${Math.min(100, u.sharePercent)}%`, height: "100%", background: "var(--chart-1)" }} />
                       </div>
                       <span style={{ fontSize: 12, width: 44 }}>{formatNum(u.sharePercent, lang)}%</span>
                     </div>
@@ -271,7 +271,7 @@ export default function BandwidthPage() {
 
       {/* Part 5: Picked Client Live Traffic Panel */}
       {liveClient && (
-        <div className="card" style={{ marginBottom: 16, borderColor: "var(--green-600)" }}>
+        <div className="card" style={{ marginBottom: 16, borderColor: "var(--line)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <h3>{t(lang, "bwLiveTrafficTitle")}: {liveClient.client.name} (<code>{liveClient.client.pppoeUsername}</code>)</h3>
             <button type="button" className="sc-btn" onClick={() => setLiveClient(null)}>{t(lang, "closeBtn")}</button>
@@ -284,8 +284,8 @@ export default function BandwidthPage() {
                 <div key={idx} style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 13.5 }}>
                   <span>{t(lang, "mikrotikRouter")}: <strong>{s.routerName ?? "—"}</strong></span>
                   <span>IP: <code>{s.assignedIp}</code></span>
-                  <span style={{ color: "var(--green-600)" }}>{t(lang, "downloadLabel")}: <strong>{s.rxBps !== null ? formatRateBps(s.rxBps, lang) : formatBytes(s.downloadBytes, lang)}</strong></span>
-                  <span style={{ color: "#3b82f6" }}>{t(lang, "uploadLabel")}: <strong>{s.txBps !== null ? formatRateBps(s.txBps, lang) : formatBytes(s.uploadBytes, lang)}</strong></span>
+                  <span style={{ color: "var(--chart-1)" }}>{t(lang, "downloadLabel")}: <strong>{s.rxBps !== null ? formatRateBps(s.rxBps, lang) : formatBytes(s.downloadBytes, lang)}</strong></span>
+                  <span style={{ color: "var(--chart-2)" }}>{t(lang, "uploadLabel")}: <strong>{s.txBps !== null ? formatRateBps(s.txBps, lang) : formatBytes(s.uploadBytes, lang)}</strong></span>
                 </div>
               ))}
             </div>
@@ -329,7 +329,7 @@ export default function BandwidthPage() {
                   <td>
                     <div><strong>{cl.name}</strong></div>
                     <div style={{ fontSize: 12 }}>
-                      <Link href={`/clients/profile/?id=${cl.id}`} onClick={(e) => e.stopPropagation()} style={{ color: "var(--green-600)" }}>
+                      <Link href={`/clients/profile/?id=${cl.id}`} onClick={(e) => e.stopPropagation()} style={{ color: "var(--ink)" }}>
                         {cl.pppoeUsername}
                       </Link>
                     </div>

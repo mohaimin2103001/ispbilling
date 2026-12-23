@@ -1,6 +1,7 @@
 import { matchTransfer, verifyBalanceChain, type DateStr } from "@isp/domain";
 import { collectPaymentV2, type PaymentMethodV2 } from "./billing-v2.js";
 import { appendActivity, enqueue } from "./ledger.js";
+import { settleClaimForTransfer } from "./portal-claims.js";
 import type { Tx } from "./tenant.js";
 
 export interface PaySystemSmsInput {
@@ -98,6 +99,50 @@ export async function ingestPaySystemSms(tx: Tx, input: PaySystemSmsInput) {
     UPDATE collection_accounts
     SET last_balance_paisa = ${input.statedNewBalancePaisa!}, updated_at = now()
     WHERE id = ${acct!.id}`;
+
+  // The subscriber already submitted this TrxID in the portal: strongest possible match.
+  if (input.provider === "bkash" || input.provider === "nagad") {
+    const [row] = await tx<{ id: string }[]>`
+      INSERT INTO incoming_transfers (
+        tenant_id, provider, trx_id, amount_paisa, sender_msisdn, reference, status,
+        channel, balance_before_paisa, balance_after_paisa, sender_id, hold_reason_key, raw_payload
+      )
+      SELECT ${input.tenantId}, ${input.provider}, ${input.trxId}, ${input.amountPaisa},
+             ${input.senderMsisdn ?? null}, ${input.reference ?? null}, 'unmatched',
+             'pay_system', ${prevBalance}, ${input.statedNewBalancePaisa!}, ${input.senderId},
+             NULL, ${tx.json((input.rawPayload ?? {}) as never)}
+      WHERE EXISTS (
+        SELECT 1 FROM portal_payment_claims
+        WHERE tenant_id = ${input.tenantId} AND provider = ${input.provider}
+          AND upper(trx_id) = upper(${input.trxId}) AND status = 'pending'
+      )
+      RETURNING id`;
+    if (row) {
+      const claimed = await settleClaimForTransfer(tx, input.tenantId, {
+        transferId: row.id,
+        provider: input.provider,
+        trxId: input.trxId,
+        amountPaisa: input.amountPaisa,
+      });
+      if (claimed) {
+        await enqueue(tx, input.tenantId, "notify.sms", {
+          template: "payment_confirmation",
+          clientId: claimed.clientId,
+          paymentId: claimed.paymentId,
+        });
+        return {
+          status: "matched" as const,
+          transferId: row.id,
+          clientId: claimed.clientId,
+          matchedBy: "trx_id" as const,
+          paymentId: claimed.paymentId,
+          reactivated: claimed.reactivated,
+        };
+      }
+      // The billing rules refused it (blocked line, wrong amount): staff decide from the Unmatched list.
+      return { status: "unmatched" as const, transferId: row.id, reasonKey: "portal_claim_needs_review" };
+    }
+  }
 
   // Matching engine: (1) username/ID in reference, (2) sender mobile, (3) exact due amount
   const candidates = await tx<{ client_id: string; pppoe_username: string; phone: string; due_paisa: string }[]>`

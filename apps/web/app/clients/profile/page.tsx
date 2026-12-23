@@ -1,4 +1,5 @@
 "use client";
+import { Icon } from "../../../components/Icon";
 import { calculateAdvanceCoverage } from "@isp/domain";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -489,7 +490,7 @@ export default function ClientProfilePage() {
   }, []);
 
   const backLabel =
-    backUrl === "/"
+    backUrl === "/dashboard/"
       ? `← ${t(lang, "dashboard")}`
       : backUrl.startsWith("/clients")
         ? t(lang, "backToClients")
@@ -513,7 +514,7 @@ export default function ClientProfilePage() {
             onClick={() => load(clientId)}
             title={lang === "bn" ? "এই পেজ রিফ্রেশ করুন" : "Refresh this page"}
           >
-            {refreshing ? "⟳ ..." : (lang === "bn" ? "🔄 রিফ্রেশ" : "🔄 Refresh")}
+            {refreshing ? "..." : (lang === "bn" ? "রিফ্রেশ" : "Refresh")}
           </button>
         )}
       </div>
@@ -566,7 +567,7 @@ export default function ClientProfilePage() {
                             } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
                           }}
                         >
-                          👁
+                          <Icon name="eye" size={15} />
                         </button>{" "}
                         <button
                           type="button"
@@ -580,7 +581,7 @@ export default function ClientProfilePage() {
                             } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
                           }}
                         >
-                          📋
+                          <Icon name="copy" size={15} />
                         </button>
                       </>
                     )}
@@ -603,7 +604,7 @@ export default function ClientProfilePage() {
                   );
                 })()}
                 <button type="button" className="sc-btn" style={{ padding: "3px 10px", minHeight: 28, fontSize: 12 }} disabled={callingNow} onClick={triggerClickToCall}>
-                  📞 {callingNow ? "..." : t(lang, "clickToCallBtn")}
+                  {callingNow ? "..." : t(lang, "clickToCallBtn")}
                 </button>
                 {(() => {
                   const rawDigits = String(data.client.phone ?? "").replace(/\D/g, "");
@@ -612,12 +613,12 @@ export default function ClientProfilePage() {
                   return (
                     <a
                       className="sc-btn"
-                      style={{ padding: "3px 10px", minHeight: 28, fontSize: 12, textDecoration: "none", background: "#16a34a", color: "#fff", borderColor: "#16a34a" }}
+                      style={{ padding: "3px 10px", minHeight: 28, fontSize: 12, textDecoration: "none", background: "var(--ok)", color: "var(--surface)", borderColor: "var(--ok)" }}
                       href={`https://wa.me/${waNum}`}
                       target="_blank"
                       rel="noreferrer"
                     >
-                      💬 WhatsApp
+                      WhatsApp
                     </a>
                   );
                 })()}
@@ -633,7 +634,7 @@ export default function ClientProfilePage() {
                     target="_blank"
                     rel="noreferrer"
                   >
-                    📍 {t(lang, "locationTitle")}
+                    {t(lang, "locationTitle")}
                   </a>
                 ) : null}
               </div>
@@ -664,7 +665,7 @@ export default function ClientProfilePage() {
                     setActiveModal("edit");
                   }}
                 >
-                  ✎ {t(lang, "editBtn")}
+                  {t(lang, "editBtn")}
                 </button>
               )}
               <button
@@ -704,7 +705,7 @@ export default function ClientProfilePage() {
                       setActiveModal("package");
                     }}
                   >
-                    ✎ {t(lang, "editBtn")}
+                    {t(lang, "editBtn")}
                   </button>
                 )}
               </div>
@@ -737,7 +738,7 @@ export default function ClientProfilePage() {
                       setActiveModal("adjustMoney");
                     }}
                   >
-                    ✎ {t(lang, "editBtn")}
+                    {t(lang, "editBtn")}
                   </button>
                 )}
               </div>
@@ -759,7 +760,7 @@ export default function ClientProfilePage() {
                       setActiveModal("adjustMoney");
                     }}
                   >
-                    ✎ {t(lang, "editBtn")}
+                    {t(lang, "editBtn")}
                   </button>
                 )}
               </div>
@@ -780,7 +781,7 @@ export default function ClientProfilePage() {
                       setActiveModal("discount");
                     }}
                   >
-                    ✎ {t(lang, "editBtn")}
+                    {t(lang, "editBtn")}
                   </button>
                 )}
               </div>
@@ -823,7 +824,7 @@ export default function ClientProfilePage() {
             <button type="button" className="sc-btn" onClick={() => router.push(`/tickets/?clientId=${clientId}&clientName=${encodeURIComponent(data.client.name)}&pppoe=${encodeURIComponent(data.client.pppoeUsername)}`)}>{t(lang, "createTicketBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => openSubscriberForm("subscriber")}>{t(lang, "subscriberFormPrintBtn")}</button>
             <button type="button" className="sc-btn" onClick={() => openSubscriberForm("btrc")}>
-              📄 {lang === "bn" ? "BTRC ফর্ম (প্রিন্ট PDF)" : "BTRC Form (Print PDF)"}
+              {lang === "bn" ? "BTRC ফর্ম (প্রিন্ট PDF)" : "BTRC Form (Print PDF)"}
             </button>
             <button
               type="button"
@@ -836,12 +837,12 @@ export default function ClientProfilePage() {
                 }
               }}
             >
-              📶 {liveBwActive
+              {liveBwActive
                 ? (lang === "bn" ? "লাইভ ব্যান্ডউইথ বন্ধ" : "Stop Live Bandwidth")
                 : (lang === "bn" ? "লাইভ ব্যান্ডউইথ" : "Live Bandwidth")}
             </button>
             <button type="button" className="sc-btn" onClick={() => document.getElementById("section-ledger")?.scrollIntoView({ behavior: "smooth" })}>
-              📒 {lang === "bn" ? "লেজার" : "Ledger"}
+              {lang === "bn" ? "লেজার" : "Ledger"}
             </button>
             {canPerm("clients.remote_router") && (
               <button
@@ -854,7 +855,7 @@ export default function ClientProfilePage() {
                   setActiveModal("remoteTunnel");
                 }}
               >
-                🔌 {lang === "bn" ? "রিমোট রাউটার সেশন" : "Remote Router Session"}
+                {lang === "bn" ? "রিমোট রাউটার সেশন" : "Remote Router Session"}
               </button>
             )}
 
@@ -1048,7 +1049,7 @@ export default function ClientProfilePage() {
                           } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
                         }}
                       >
-                        👁
+                        <Icon name="eye" size={15} />
                       </button>
                     </span>
                   </>
@@ -1097,11 +1098,11 @@ export default function ClientProfilePage() {
                         target="_blank"
                         rel="noreferrer"
                       >
-                        🌐 {lang === "bn" ? `রাউটার লগইন (${targetIp})` : `Router Login (${targetIp})`}
+                        {lang === "bn" ? `রাউটার লগইন (${targetIp})` : `Router Login (${targetIp})`}
                       </a>
                     ) : (
                       <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                        🌐 {lang === "bn" ? "রাউটার লগইন: রিমোট বা সেশন IP পাওয়া যায়নি" : "Router Login: No remote or active session IP"}
+                        {lang === "bn" ? "রাউটার লগইন: রিমোট বা সেশন IP পাওয়া যায়নি" : "Router Login: No remote or active session IP"}
                       </span>
                     )}
                   </div>
@@ -1243,8 +1244,8 @@ export default function ClientProfilePage() {
                     onClick={() => setLiveBwActive((v) => !v)}
                   >
                     {liveBwActive
-                      ? (lang === "bn" ? "⏹ লাইভ বন্ধ করুন" : "⏹ Stop Live")
-                      : (lang === "bn" ? "▶ লাইভ ব্যান্ডউইথ দেখুন" : "▶ Start Live Bandwidth")}
+                      ? (lang === "bn" ? "লাইভ বন্ধ করুন" : "Stop Live")
+                      : (lang === "bn" ? "লাইভ ব্যান্ডউইথ দেখুন" : "Start Live Bandwidth")}
                   </button>
                 )}
               </div>
@@ -1267,8 +1268,8 @@ export default function ClientProfilePage() {
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, marginBottom: 6 }}>
                       <strong>{lang === "bn" ? "দৈনিক ব্যবহার (শেষ ১৪ দিন)" : "Daily Usage (Last 14 Days)"}</strong>
                       <span style={{ color: "var(--muted)" }}>
-                        <span style={{ color: "#2563eb" }}>■</span> {lang === "bn" ? "ডাউনলোড" : "Down"}{" "}
-                        <span style={{ color: "#16a34a" }}>■</span> {lang === "bn" ? "আপলোড" : "Up"}
+                        <span style={{ color: "var(--chart-2)" }}>■</span> {lang === "bn" ? "ডাউনলোড" : "Down"}{" "}
+                        <span style={{ color: "var(--ok)" }}>■</span> {lang === "bn" ? "আপলোড" : "Up"}
                       </span>
                     </div>
                     <div style={{ display: "flex", alignItems: "flex-end", gap: 4, height: 84, paddingTop: 6 }}>
@@ -1282,8 +1283,8 @@ export default function ClientProfilePage() {
                             title={`${d.day} · ↓ ${formatBytes(d.downloadBytes, lang)} · ↑ ${formatBytes(d.uploadBytes, lang)}`}
                           >
                             <div style={{ display: "flex", alignItems: "flex-end", gap: 1, height: 64, width: "100%", justifyContent: "center" }}>
-                              <div style={{ width: "42%", minHeight: 2, height: `${Math.max(2, dlH)}px`, background: "#2563eb", borderRadius: "2px 2px 0 0" }} />
-                              <div style={{ width: "42%", minHeight: 2, height: `${Math.max(2, ulH)}px`, background: "#16a34a", borderRadius: "2px 2px 0 0" }} />
+                              <div style={{ width: "42%", minHeight: 2, height: `${Math.max(2, dlH)}px`, background: "var(--chart-2)", borderRadius: "2px 2px 0 0" }} />
+                              <div style={{ width: "42%", minHeight: 2, height: `${Math.max(2, ulH)}px`, background: "var(--ok)", borderRadius: "2px 2px 0 0" }} />
                             </div>
                             <span style={{ fontSize: 9, color: "var(--muted)" }}>{d.day.slice(8, 10)}</span>
                           </div>
@@ -1349,7 +1350,7 @@ export default function ClientProfilePage() {
                       setActiveModal("location");
                     }}
                   >
-                    ✎ {t(lang, "editLocationBtn")}
+                    {t(lang, "editLocationBtn")}
                   </button>
                 )}
               </div>
@@ -1377,7 +1378,7 @@ export default function ClientProfilePage() {
                   target="_blank"
                   rel="noreferrer"
                 >
-                  📍 {t(lang, "locationTitle")}
+                  {t(lang, "locationTitle")}
                 </a>
               )}
             </div>
@@ -2103,7 +2104,7 @@ export default function ClientProfilePage() {
               <label>{t(lang, "newPasswordLabel")}
                 <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                   <input required type={showNewPppoePass ? "text" : "password"} autoComplete="new-password" minLength={4} value={newPppoePass} onChange={(e) => setNewPppoePass(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
-                  <button type="button" aria-label={showNewPppoePass ? "Hide" : "Show"} onClick={() => setShowNewPppoePass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showNewPppoePass ? "🙈" : "👁"}</button>
+                  <button type="button" aria-label={showNewPppoePass ? "Hide" : "Show"} onClick={() => setShowNewPppoePass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}><Icon name={showNewPppoePass ? "eyeOff" : "eye"} size={16} /></button>
                 </div>
               </label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
@@ -2149,7 +2150,7 @@ export default function ClientProfilePage() {
         <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(540px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <h3 style={{ margin: 0 }}>✎ {t(lang, "editBtn")} — {data.client.code} · {data.client.name}</h3>
+              <h3 style={{ margin: 0 }}>{t(lang, "editBtn")} — {data.client.code} · {data.client.name}</h3>
               <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
             <form className="wiz-grid" onSubmit={async (e) => {
@@ -2212,7 +2213,7 @@ export default function ClientProfilePage() {
                         onClick={() => setShowNewPppoePass((v) => !v)}
                         style={{ position: "absolute", right: 8, background: "none", border: 0, cursor: "pointer", padding: 0 }}
                       >
-                        {showNewPppoePass ? "🙈" : "👁"}
+                        <Icon name={showNewPppoePass ? "eyeOff" : "eye"} size={16} />
                       </button>
                     </div>
                   </label>
@@ -2475,7 +2476,7 @@ export default function ClientProfilePage() {
                           onClick={() => setShowNewPppoePass((v) => !v)}
                           style={{ position: "absolute", right: 8, background: "none", border: 0, cursor: "pointer", padding: 0 }}
                         >
-                          {showNewPppoePass ? "🙈" : "👁"}
+                          <Icon name={showNewPppoePass ? "eyeOff" : "eye"} size={16} />
                         </button>
                       </div>
                     </label>
@@ -2624,7 +2625,7 @@ export default function ClientProfilePage() {
           <div className="modal-card" style={{ width: "min(740px, 95vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
               <h3 style={{ margin: 0 }}>
-                🔌 {lang === "bn" ? "রিমোট রাউটার সেশন" : "Remote Router Session"} — {data.client.name}
+                {lang === "bn" ? "রিমোট রাউটার সেশন" : "Remote Router Session"} — {data.client.name}
               </h3>
               <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
@@ -2676,14 +2677,14 @@ export default function ClientProfilePage() {
                           setNotice(lang === "bn" ? "কনসেন্ট লিংক কপি হয়েছে ✓" : "Consent URL copied ✓");
                         }}
                       >
-                        📋 {lang === "bn" ? "কপি" : "Copy"}
+                        {lang === "bn" ? "কপি" : "Copy"}
                       </button>
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
                     {(s.status === "allowed" || s.status === "active") && (
                       <a className="sc-btn primary" href={proxyUrl} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
-                        🌐 {lang === "bn" ? "রাউটার অ্যাডমিন খুলুন" : "Open Router Admin"}
+                        {lang === "bn" ? "রাউটার অ্যাডমিন খুলুন" : "Open Router Admin"}
                       </a>
                     )}
                     <button
@@ -2702,7 +2703,7 @@ export default function ClientProfilePage() {
                         }
                       }}
                     >
-                      ⏹ {lang === "bn" ? "সেশন বন্ধ করুন" : "End Session"}
+                      {lang === "bn" ? "সেশন বন্ধ করুন" : "End Session"}
                     </button>
                   </div>
                 </div>

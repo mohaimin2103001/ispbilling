@@ -1,11 +1,20 @@
-# ISP Billing
+# AutoNovaQ ISP
 
 Multi-tenant ISP billing and network-management platform for the Bangladesh market.
 **Stack:** Next.js static export on Cloudflare Pages · Hono (Node) API on VPS · PostgreSQL · Cloudflare in front.
 
+- **Walkthrough of every feature: [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md)**
+- Going live: [docs/PRODUCTION.md](docs/PRODUCTION.md)
 - Product spec: [isp-billing-full-project-prompt-v2.md](isp-billing-full-project-prompt-v2.md)
 - Approved UI: [demo-isp-billing-panel.html](demo-isp-billing-panel.html)
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
+## Try it
+
+```powershell
+pnpm install
+pnpm demo           # own database, sample data, http://localhost:3000
+```
 
 ## Status
 
@@ -50,14 +59,13 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 | Dec 10–14 New Modules | GIS Map (`/gis-map/`, Leaflet + OpenStreetMap + MarkerCluster, zero fake pins or fiber route lines, flexible hierarchy breadcrumb); Field Schedule (`/field-schedule/`, technician slots with double-book warning); Asset Management (`/assets/`, 6 categories + book value depreciation + maintenance expense + disposal); Offer Vouchers, 1-yr Printed Bearer Vouchers, 3-wrong-code lock/unlock, 100-pt Client Ranking & Referral Bonus (`/vouchers/`); White-Label Hosted Expire Lookup (`/portal-expire/`); Bilingual BN/EN/Banglish AI Assistant widget (`ai_assistant.use`) |
 | Branch, Manager & Limits | Profile Switch Branch (`+ Add Branch` with Name, Address, Optional Manager — no Phone field; direct 1-click toggle for 2 branches, arrow submenu for >2), Home Branch & single Managed Branch per employee, Multi-branch checkbox access & Specific Client scoping (`employee_clients`), Merchant-wide Client Limit across all branches, Super Admin `max_branches` & configurable `partial_due_cap_paisa` (default `৳200`), Merchant-only My Package / User Limit |
 | Billing & Collection / Tickets / Payroll / Accounts / Call Center | Single-open Accordion Module→Features sidebar (auto-opens active module; Call Center added; Network holds MikroTik, Packages, OLT, ONU, Network Diagram, POP/Zone/Area, Bandwidth, Network Alerts, IP Log, Online/Offline); Light theme default + per-user Light/Dark toggle & Login password show/hide eye button; 26-column Bulk CSV upload/download (New/Edit modes, Approved/Rejected CSV reports); Client ID series/patterns/PPPoE-as-ID + Owner transfer; Tickets with problem-type checklists, mandatory Resolution Note on Solved & New Connection fiber inventory sync/return; Customer App 15 global switches; Select Clients w/ Custom Calendar (`Cancel`/`OK` only) + Black List + Unknown Client Push; CTI Screen Pop & Click-to-Call; Coupons across all payment methods & Merchant-borne gateway charges; Monthly Profit view & panel Employee Notify |
+| SaaS platform | Public site, self sign-up with a 30-day trial, plans with limits and modules enforced by the API, manual bKash/Nagad/bank plan payments, super admin console (`/admin/`) with roles, audit log, support sign-in, announcements and support desk |
+| Customer page | `/portal-expire/`: bill lookup, TrxID claims checked against received payments, voucher, history and tickets behind the connection password |
 | Multi-tenancy | Postgres Row-Level Security on every tenant table; cross-tenant attack tests over HTTP |
-
-Web panel (static export, demo's emerald theme): login, dashboard, clients (+new), collect bill, unmatched payments,
-tickets, SMS, inventory, accounts, employees, activity log, trash. Unbuilt modules show as "শীঘ্রই" (soon).
 
 ### Not built yet
 
-Live MikroTik RouterOS API polling/sync (`apps/api/src/worker.ts`), UDP SNMPv2c OLT 30-min polling, and Outbox Command Queue retry worker run out of the box. Still intentionally excluded or future-phase: Hotspot / RADIUS, IP Pool, 2FA/OTP, Free/standalone Voice SMS, IP Phone/PBX, Live Team Chat, Vendor Admin Portal, and Native Mobile Apps. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Live MikroTik RouterOS API polling/sync (`apps/api/src/worker.ts`), UDP SNMPv2c OLT 30-min polling, and Outbox Command Queue retry worker run out of the box. Still intentionally excluded or future-phase: Hotspot / RADIUS, IP Pool, 2FA/OTP, Free/standalone Voice SMS, IP Phone/PBX, Live Team Chat, and Native Mobile Apps. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Run locally
 
@@ -66,10 +74,10 @@ pnpm install
 docker compose up -d                      # Postgres (+ TimescaleDB) and Valkey (optional for tests)
 copy .env.example .env                    # then set MASTER_KEY_B64 (see the file)
 pnpm db:migrate                           # as the owner role (DATABASE_ADMIN_URL)
-# ALTER ROLE isp_app PASSWORD '...'       # then use it in DATABASE_URL
+# ALTER ROLE isp_app PASSWORD '...'; ALTER ROLE isp_platform PASSWORD '...'   # then use them in .env
 ```
 
-Create the first ISP (7-day trial) and its owner:
+Create the first super admin (see [docs/PRODUCTION.md](docs/PRODUCTION.md)), then add ISPs in the console or through sign-up. Or create one ISP by hand:
 
 ```powershell
 $env:TENANT_SLUG="demo"; $env:TENANT_NAME="Demo ISP"; $env:OWNER_EMAIL="owner@demo.test"; $env:OWNER_PASSWORD="choose-a-long-passphrase"
@@ -81,14 +89,14 @@ pnpm dev:api        # http://localhost:8787
 pnpm --filter @isp/api worker   # nightly billing + SLA ticks (Asia/Dhaka)
 pnpm dev:web        # http://localhost:3000
 pnpm build          # packages, API, and the static web export (apps/web/out)
-pnpm test           # 93 tests; the DB tests start an embedded PostgreSQL automatically
+pnpm test           # the DB tests start an embedded PostgreSQL automatically
 ```
 
 ## Known gaps and decisions to revisit
 
 - The money paths are verified on PostgreSQL 17 (embedded). Re-run `pnpm test` against your production major version (18) before launch.
 - Passwords use scrypt (no native build step). Swap to Argon2id once native deps are approved.
-- Follow-up jobs go to an `outbox` table in the same transaction as the change; the consumer (SMS delivery, router commands) and pg-boss are not written yet.
+- OLT readers (VSOL, BDCOM, Corelink, C-DATA) were tested against simulated devices only.
 - `@hono/zod-openapi` / generated OpenAPI is not wired in; routes use `@hono/zod-validator`.
 - Pricing follows the 2026-11-28 decision: ৳2/client to 10,000, then ৳1 only for clients beyond 10,000. Spec §4 still carries the old wording.
 - Test-only dependency `embedded-postgres` is pinned to PG 17.12 (the package labels all releases "beta").

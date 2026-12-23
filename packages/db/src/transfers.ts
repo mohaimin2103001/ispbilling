@@ -1,5 +1,6 @@
 import { matchTransfer, type MatchCandidate } from "@isp/domain";
 import { collectPayment } from "./ledger.js";
+import { closeClaimForPayment, settleClaimForTransfer } from "./portal-claims.js";
 import type { Tx } from "./tenant.js";
 
 export interface TransferInput {
@@ -12,11 +13,11 @@ export interface TransferInput {
 
 export type IngestResult =
   | { status: "duplicate" }
-  | { status: "matched"; by: "username" | "mobile" | "amount"; clientId: string; paymentId: string }
+  | { status: "matched"; by: "username" | "mobile" | "amount" | "trx_id"; clientId: string; paymentId: string }
   | { status: "unmatched"; reason: string; transferId: string };
 
 /**
- * Incoming send-money: match by reference username → mobile → amount. A unique match pays the bill
+ * Incoming send-money: a TrxID the subscriber already submitted in the portal wins; then reference username → mobile → amount. A unique match pays the bill
  * (and reactivates an expired line via collectPayment); anything else lands in Unmatched Payments.
  * Replays are harmless: UNIQUE(tenant, provider, trx_id).
  */
@@ -27,6 +28,9 @@ export async function ingestTransfer(tx: Tx, tenantId: string, t: TransferInput)
     ON CONFLICT (tenant_id, provider, trx_id) DO NOTHING RETURNING id`;
   if (ins.length === 0) return { status: "duplicate" };
   const transferId = ins[0]!.id;
+
+  const claimed = await settleClaimForTransfer(tx, tenantId, { transferId, provider: t.provider, trxId: t.trxId, amountPaisa: t.amountPaisa });
+  if (claimed) return { status: "matched", by: "trx_id", clientId: claimed.clientId, paymentId: claimed.paymentId };
 
   const rows = await tx<{ id: string; pppoe_username: string; phone: string; due_paisa: string }[]>`
     SELECT id, pppoe_username::text, phone, due_paisa FROM clients WHERE deleted_at IS NULL`;
@@ -54,6 +58,7 @@ export async function ingestTransfer(tx: Tx, tenantId: string, t: TransferInput)
   await tx`
     UPDATE incoming_transfers SET status = 'matched', matched_by = ${m.by}, client_id = ${m.clientId}, payment_id = ${pay.paymentId}
     WHERE id = ${transferId}`;
+  await closeClaimForPayment(tx, tenantId, t.provider, t.trxId, pay.paymentId, null);
   return { status: "matched", by: m.by, clientId: m.clientId, paymentId: pay.paymentId };
 }
 
@@ -75,5 +80,6 @@ export async function assignTransfer(tx: Tx, tenantId: string, actorId: string, 
   await tx`
     UPDATE incoming_transfers SET status = 'assigned', matched_by = 'manual', client_id = ${clientId}, payment_id = ${pay.paymentId}
     WHERE id = ${transferId}`;
+  await closeClaimForPayment(tx, tenantId, t.provider, t.trx_id, pay.paymentId, actorId);
   return pay;
 }

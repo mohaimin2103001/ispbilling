@@ -1,3 +1,4 @@
+import { checkDeviceHost, deviceLookup } from "./device-host.js";
 import { encrypt, decrypt } from "@isp/crypto";
 import { appendActivity } from "./ledger.js";
 import type { Tx } from "./tenant.js";
@@ -41,6 +42,7 @@ export const pbxAdapter = {
     }
     try {
       const net = await import("node:net");
+      checkDeviceHost(cfg.host);
       return await new Promise<PbxAdapterResult>((resolve) => {
         const sock = new net.Socket();
         let settled = false;
@@ -54,7 +56,7 @@ export const pbxAdapter = {
         sock.on("connect", () => done({ ok: true, message: `Connected to ${cfg.host}:${cfg.port}` }));
         sock.on("timeout", () => done({ ok: false, message: `Timeout connecting to ${cfg.host}:${cfg.port}` }));
         sock.on("error", (err) => done({ ok: false, message: err.message }));
-        sock.connect(cfg.port, cfg.host);
+        sock.connect({ port: cfg.port, host: cfg.host, lookup: deviceLookup });
       });
     } catch (e) {
       return { ok: false, message: e instanceof Error ? e.message : "PBX probe failed" };

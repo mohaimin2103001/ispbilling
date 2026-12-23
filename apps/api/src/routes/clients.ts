@@ -233,12 +233,6 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
   const branchScope = getBranchScope(user);
 
   const created = await tenantTx(sql, user, async (tx) => {
-    const [limRow] = await tx<{ cnt: string; max_clients: number }[]>`
-      SELECT (SELECT COUNT(*) FROM clients WHERE deleted_at IS NULL) AS cnt,
-             COALESCE((SELECT client_limit FROM merchant_profiles WHERE tenant_id = ${user.tenantId}), 500) AS max_clients`;
-    if (limRow && Number(limRow.cnt) >= Number(limRow.max_clients)) {
-      throw new HTTPException(403, { message: `Merchant-wide client limit reached (${limRow.max_clients})` });
-    }
     const resolved = await resolveHierarchyPath(tx, user.tenantId, {
       popId: body.popId ?? null,
       zoneId: body.zoneId ?? null,

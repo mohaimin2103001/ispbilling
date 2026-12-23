@@ -299,6 +299,7 @@ export async function syncRouterUsersLive(
     const selectedMap = new Map(selectedProfiles.map((p) => [p.profile_name, p.package_id]));
 
     let importedCount = 0;
+    let slotsLeft = await clientSlotsLeft(tx, tenantId);
     let restoredCount = 0;
     let removedTrashedCount = 0;
     const skippedUnmatched: { pppoeUsername: string; profile: string }[] = [];
@@ -358,6 +359,11 @@ export async function syncRouterUsersLive(
           skippedUnmatched.push({ pppoeUsername: uname, profile: prof || "(default)" });
           continue;
         }
+        // The plan is full: leave the rest on the router instead of failing the whole sync.
+        if (slotsLeft <= 0) {
+          errors.push({ pppoeUsername: uname, reasonKey: "plan_limit" });
+          continue;
+        }
 
         const code = await allocateClientCode(tx, tenantId, { pppoeUsername: uname });
         const disabled = s["disabled"] === "true" || s["disabled"] === "yes";
@@ -383,6 +389,7 @@ export async function syncRouterUsersLive(
             VALUES (${cl.id}, ${tenantId}, ${pwEnc})
             ON CONFLICT (client_id) DO NOTHING`;
           importedCount++;
+          slotsLeft--;
         }
       }
 
@@ -1060,6 +1067,7 @@ export async function importSelectedRouterUsersLive(
   let skipped = 0;
   const importedUsernames: string[] = [];
   const skippedRows: { pppoeUsername: string; reason: string }[] = [];
+  let slotsLeft = await clientSlotsLeft(tx, tenantId);
 
   for (const s of secrets) {
     const uname = (s["name"] ?? "").trim();
@@ -1070,6 +1078,12 @@ export async function importSelectedRouterUsersLive(
     if (!pkgId) {
       skipped++;
       skippedRows.push({ pppoeUsername: uname, reason: `No package mapped for profile "${prof}"` });
+      continue;
+    }
+    const [known] = await tx`SELECT 1 FROM clients WHERE tenant_id = ${tenantId} AND pppoe_username = ${uname}`;
+    if (!known && slotsLeft-- <= 0) {
+      skipped++;
+      skippedRows.push({ pppoeUsername: uname, reason: "Client limit of the plan reached" });
       continue;
     }
 
@@ -1202,4 +1216,10 @@ export async function createProfileOnRouterLive(
     VALUES (${tenantId}, ${routerId}, ${pkg.mikrotik_profile}, ${rateLimit}, true, ${packageId})
     ON CONFLICT (router_id, profile_name) DO UPDATE SET selected_for_sync = true, package_id = ${packageId}`;
   return { profileName: pkg.mikrotik_profile, rateLimit };
+}
+
+/** Free places in the merchant's plan; Infinity when the plan has no limit. */
+async function clientSlotsLeft(tx: Tx, tenantId: string): Promise<number> {
+  const [r] = await tx<{ n: number | null }[]>`SELECT client_slots_left(${tenantId}) AS n`;
+  return r?.n ?? Infinity;
 }

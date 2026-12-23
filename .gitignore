@@ -13,3 +13,5 @@ coverage/
 
 *.tsbuildinfo
 next-env.d.ts
+.demo/
+_backup/

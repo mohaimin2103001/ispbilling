@@ -237,7 +237,7 @@ function Avatar({ name, photoDataUrl }: { name: string; photoDataUrl?: string | 
         height: 32,
         borderRadius: "50%",
         background: "var(--green-600)",
-        color: "#fff",
+        color: "var(--surface)",
         display: "inline-flex",
         alignItems: "center",
         justifyContent: "center",

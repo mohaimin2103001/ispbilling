@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { decrypt } from "@isp/crypto";
 import { appendActivity, tenantTx } from "@isp/db";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -8,14 +9,48 @@ import { z } from "zod";
 import type { AppEnv } from "../context.js";
 import {
   closeTunnelSession,
+  forwardTunnelRequest,
   hasTunnelAgent,
   registerTunnelAgent,
   resolveTunnelReply,
 } from "../lib/tunnel-broker.js";
 import { expireTunnelSession, tunnelOpenUrl } from "../lib/tunnel-gateway.js";
-import { assertClientInScope, requirePermission } from "../middleware.js";
+import { rateLimit } from "../lib/rate-limit.js";
+import { ADMIN_COOKIE, assertClientInScope, requirePermission, SESSION_COOKIE } from "../middleware.js";
+import { tenantDek } from "../secrets.js";
 
 const MAX_CONCURRENT_TENANT_SESSIONS = 10;
+const MAX_VERIFY_ATTEMPTS = 5;
+
+function samePassword(a: string, b: string): boolean {
+  const digest = (s: string) => crypto.createHash("sha256").update(s).digest();
+  return crypto.timingSafeEqual(digest(a), digest(b));
+}
+
+/** Panel cookies must never travel through the tunnel, in either direction. */
+const PANEL_COOKIES = new Set<string>([SESSION_COOKIE, ADMIN_COOKIE]);
+/** Everything else the staff browser or our edge adds (cookies, auth, proxy headers) stays here. */
+const FORWARD_REQUEST_HEADERS = new Set([
+  "accept", "accept-language", "content-type", "user-agent", "cache-control", "pragma",
+  "if-modified-since", "if-none-match", "x-requested-with", "range",
+]);
+
+/** The router's own login cookies are needed; ours are dropped. */
+function routerCookies(header: string): string {
+  return header
+    .split(";")
+    .map((p) => p.trim())
+    .filter((p) => p && !PANEL_COOKIES.has(p.split("=")[0]!.trim()))
+    .join("; ");
+}
+
+/** Keep a router cookie inside its own session path so it can never replace a panel cookie. */
+function scopeSetCookie(v: string, prefix: string): string | null {
+  const [pair, ...attrs] = v.split(";").map((p) => p.trim());
+  if (!pair || PANEL_COOKIES.has(pair.split("=")[0]!.trim())) return null;
+  const kept = attrs.filter((a) => !/^(domain|path|samesite)\b/i.test(a));
+  return [pair, ...kept, `Path=${prefix}`, "SameSite=Lax"].join("; ");
+}
 
 function isPrivateIpv4(ip: string): boolean {
   const m = ip.trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
@@ -71,10 +106,10 @@ remoteTunnelMerchant.get("/clients/:clientId/sessions", requirePermission("clien
 
     const mapped = rows.map((r) => ({
       ...r,
-      // The token opens the router page, so staff without the permission must not receive it.
-      sessionToken: user.permissions.has("clients.remote_router") ? r.sessionToken : "",
       agentConnected: hasTunnelAgent(r.id),
     }));
+    // The token opens the customer's router, so only staff who may use the tunnel get it.
+    if (!user.permissions.has("clients.remote_router")) for (const r of mapped) r.sessionToken = "";
     const activeSession = mapped.find((r) => r.status === "pending" || r.status === "allowed" || r.status === "active") ?? null;
     return { activeSession, history: mapped };
   });
@@ -180,42 +215,89 @@ remoteTunnelMerchant.post("/sessions/:sessionId/end", requirePermission("clients
 
 /* ───────── Customer App / Agent & Office Proxy Routes (/v1/public/remote-tunnel) ───────── */
 
-remoteTunnelPublic.get("/pending", async (c) => {
+// Unauthenticated: a PPPoE username is not a secret, so this must never return the agent token.
+remoteTunnelPublic.get("/pending", rateLimit("portal-lookup", 60, 60_000), async (c) => {
   const pppoe = c.req.query("pppoe")?.trim() ?? "";
   const slug = c.req.query("slug")?.trim() || null;
   if (!pppoe) throw new HTTPException(400, { message: "pppoe is required" });
-  const rows = await c.get("deps").sql<{
-    session_id: string;
-    client_name: string;
+  const [row] = await c.get("deps").sql<{
     company_name: string;
     requested_by_name: string;
     requested_by_role: string;
     reason: string | null;
     status: string;
-    agent_token: string;
-    gateway_ip: string | null;
     expires_at: string;
-    created_at: string;
-  }[]>`SELECT * FROM public_tunnel_pending_by_pppoe(${pppoe}, ${slug})`;
-  const row = rows[0];
+  }[]>`SELECT company_name, requested_by_name, requested_by_role, reason, status, expires_at
+       FROM public_tunnel_pending_by_pppoe(${pppoe}, ${slug})`;
   if (!row) return c.json({ session: null });
   return c.json({
     session: {
-      sessionId: row.session_id,
-      clientName: row.client_name,
       companyName: row.company_name,
       requestedByName: row.requested_by_name,
       requestedByRole: row.requested_by_role,
       reason: row.reason,
       status: row.status,
-      agentToken: row.agent_token,
-      gatewayIp: row.gateway_ip,
-      agentConnected: hasTunnelAgent(row.session_id),
       expiresAt: row.expires_at,
-      createdAt: row.created_at,
     },
   });
 });
+
+/** Customer proves identity with the connection password and receives the agent token. */
+remoteTunnelPublic.post(
+  "/verify",
+  rateLimit("portal-verify", 20, 60_000),
+  zValidator("json", z.object({
+    pppoe: z.string().trim().min(1).max(64),
+    slug: z.string().trim().max(80).optional(),
+    password: z.string().min(1).max(128),
+  })),
+  async (c) => {
+    const b = c.req.valid("json");
+    const { sql, kek } = c.get("deps");
+    const [sess] = await sql<{
+      session_id: string;
+      tenant_id: string;
+      client_id: string;
+      agent_token: string;
+      gateway_ip: string | null;
+    }[]>`SELECT session_id, tenant_id, client_id, agent_token, gateway_ip
+         FROM public_tunnel_pending_by_pppoe(${b.pppoe}, ${b.slug || null})`;
+    if (!sess) throw new HTTPException(404, { message: "Session not found" });
+
+    // Return outcomes instead of throwing inside the transaction, so a failed attempt is always counted.
+    const outcome = await tenantTx(sql, { tenantId: sess.tenant_id }, async (tx) => {
+      const [slot] = await tx<{ verify_attempts: number }[]>`
+        UPDATE remote_router_sessions SET verify_attempts = verify_attempts + 1
+        WHERE id = ${sess.session_id} AND verify_attempts < ${MAX_VERIFY_ATTEMPTS}
+        RETURNING verify_attempts`;
+      if (!slot) return "locked" as const;
+      const [secret] = await tx<{ pppoe_password_enc: Buffer }[]>`
+        SELECT pppoe_password_enc FROM client_secrets WHERE client_id = ${sess.client_id}`;
+      const stored = secret
+        ? decrypt(secret.pppoe_password_enc, await tenantDek(tx, sess.tenant_id, kek)).toString("utf8")
+        : "";
+      if (!stored) return "no_password" as const;
+      if (!samePassword(stored, b.password)) {
+        await appendActivity(tx, sess.tenant_id, {
+          actorId: null,
+          action: "remote_router.verify_failed",
+          entity: "client",
+          entityId: sess.client_id,
+          diff: { sessionId: sess.session_id, attempt: slot.verify_attempts },
+        });
+        return "wrong" as const;
+      }
+      await tx`UPDATE remote_router_sessions SET verify_attempts = 0 WHERE id = ${sess.session_id}`;
+      return "ok" as const;
+    });
+
+    if (outcome === "locked") throw new HTTPException(429, { message: "Too many wrong passwords. Ask support to send a new request" });
+    if (outcome === "no_password") throw new HTTPException(403, { message: "This connection has no password to verify with. Contact support" });
+    if (outcome === "wrong") throw new HTTPException(403, { message: "Wrong connection password" });
+    c.header("Cache-Control", "no-store");
+    return c.json({ agentToken: sess.agent_token, gatewayIp: sess.gateway_ip });
+  },
+);
 
 remoteTunnelPublic.post(
   "/:agentToken/consent",
@@ -400,13 +482,91 @@ remoteTunnelPublic.post(
   },
 );
 
-/** Router pages are served from their own isolated origin (see lib/tunnel-gateway.ts), never from the billing API. */
-remoteTunnelPublic.get("/proxy/:sessionToken/*", async (c) => {
+/** With TUNNEL_PUBLIC_URL set, router pages open on their own hostname per session (see lib/tunnel-gateway.ts). */
+remoteTunnelPublic.all("/proxy/:sessionToken/*", async (c) => {
   const sessionToken = c.req.param("sessionToken");
-  const [sess] = await c.get("deps").sql<{ session_id: string }[]>`
-    SELECT session_id FROM public_tunnel_by_session_token(${sessionToken})`;
+  const [sess] = await c.get("deps").sql<{
+    session_id: string;
+    status: string;
+    gateway_ip: string | null;
+    expires_at: string;
+  }[]>`SELECT * FROM public_tunnel_by_session_token(${sessionToken})`;
   if (!sess) return c.text("Remote router session not found", 404);
-  c.header("Cache-Control", "no-store");
-  c.header("Referrer-Policy", "no-referrer");
-  return c.redirect(tunnelOpenUrl(sess.session_id, sessionToken), 302);
+  if (process.env.TUNNEL_PUBLIC_URL) {
+    c.header("Cache-Control", "no-store");
+    c.header("Referrer-Policy", "no-referrer");
+    return c.redirect(tunnelOpenUrl(sess.session_id, sessionToken), 302);
+  }
+  if (new Date(sess.expires_at).getTime() <= Date.now() || (sess.status !== "allowed" && sess.status !== "active")) {
+    return c.text("Remote router session is not active or has expired", 410);
+  }
+  if (!hasTunnelAgent(sess.session_id)) {
+    return c.html(
+      `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Waiting for Tunnel</title></head>
+      <body style="font-family:sans-serif;padding:32px;max-width:520px;margin:auto">
+        <h2>Waiting for Customer App Tunnel…</h2>
+        <p>Customer allowed the session (Gateway: <code>${sess.gateway_ip ?? "auto"}</code>), waiting for the customer app agent stream to connect.</p>
+        <p style="color:#64748b;font-size:13px">Auto-refreshing every 3 seconds…</p>
+      </body></html>`,
+      503,
+    );
+  }
+
+  const prefix = `/v1/public/remote-tunnel/proxy/${sessionToken}`;
+  const url = new URL(c.req.url);
+  const subPath = (url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : "/") || "/";
+  const forwardPath = `${subPath}${url.search}`;
+  const gatewayHost = sess.gateway_ip || "192.168.0.1";
+
+  const headers: Record<string, string> = {};
+  c.req.raw.headers.forEach((v, k) => {
+    if (FORWARD_REQUEST_HEADERS.has(k.toLowerCase())) headers[k] = v;
+  });
+  const cookies = routerCookies(c.req.header("cookie") ?? "");
+  if (cookies) headers["cookie"] = cookies;
+  headers["host"] = gatewayHost;
+  headers["origin"] = `http://${gatewayHost}`;
+  headers["referer"] = `http://${gatewayHost}/`;
+
+  let bodyBase64: string | null = null;
+  if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+    const buf = Buffer.from(await c.req.raw.arrayBuffer());
+    if (buf.length > 0) bodyBase64 = buf.toString("base64");
+  }
+
+  try {
+    const reply = await forwardTunnelRequest(sess.session_id, {
+      method: c.req.method,
+      path: forwardPath,
+      headers,
+      bodyBase64,
+    });
+    const outHeaders = new Headers();
+    for (const [k, v] of Object.entries(reply.headers)) {
+      const lk = k.toLowerCase();
+      if (lk === "transfer-encoding" || lk === "content-length" || lk === "content-encoding") continue;
+      if (lk === "content-security-policy" || lk.startsWith("access-control-") || lk === "service-worker-allowed") continue;
+      if (lk === "set-cookie") {
+        const scoped = scopeSetCookie(v, prefix);
+        if (scoped) outHeaders.append(k, scoped);
+        continue;
+      }
+      if (lk === "location") {
+        const loc = v.startsWith("/") ? `${prefix}${v}` : v.replace(`http://${gatewayHost}`, prefix);
+        outHeaders.set(k, loc);
+      } else {
+        outHeaders.set(k, v);
+      }
+    }
+    // Router pages are foreign code. On the API's own origin their scripts could read panel data with the
+    // staff cookie, so they run in an opaque origin unless a separate tunnel host is configured.
+    const tunnelOrigin = c.get("deps").tunnelOrigin;
+    if (!tunnelOrigin || new URL(tunnelOrigin).host !== url.host) {
+      outHeaders.set("content-security-policy", "sandbox allow-forms allow-scripts allow-popups allow-modals");
+    }
+    const bodyBuf = Buffer.from(reply.bodyBase64, "base64");
+    return new Response(bodyBuf, { status: reply.status, headers: outHeaders });
+  } catch (ex) {
+    return c.text(ex instanceof Error ? ex.message : "Tunnel proxy failed", 502);
+  }
 });

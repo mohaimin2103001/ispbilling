@@ -1,4 +1,6 @@
 "use client";
+import { floatMenu } from "../../lib/floatMenu";
+import { Icon } from "../../components/Icon";
 import { formatDisplayDate, formatMoney, formatNum } from "../../lib/format";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { CopyIdField } from "../../components/CopyIdBadge";
@@ -258,7 +260,7 @@ export default function ResellersPage() {
           : t(lang, "resellerBadge");
     return (
       <tr key={r.id} style={depth === 1 ? { background: "var(--surface2)" } : depth >= 2 ? { background: "var(--bg)" } : undefined}>
-        <td style={depth > 0 ? { borderLeft: `3px solid ${depth === 1 ? "#2563eb" : "#7c3aed"}` } : undefined}>
+        <td style={depth > 0 ? { borderLeft: `3px solid ${depth === 1 ? "var(--chart-2)" : "var(--chart-5)"}` } : undefined}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, paddingLeft: indentPx }}>
             {subs.length > 0 && (
               <button
@@ -345,7 +347,8 @@ export default function ResellersPage() {
             </button>
             {openMenuId === r.id && (
               <div
-                className={`action-menu-dropdown ${openMenuUp ? "open-up" : "open-down"}`}
+                ref={floatMenu()}
+                          className={`action-menu-dropdown ${openMenuUp ? "open-up" : "open-down"}`}
                 style={{ display: "grid", gap: 4, padding: 8, minWidth: 190 }}
               >
                 <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); openEdit(r); }}>{t(lang, "editBtn")}</button>
@@ -386,7 +389,7 @@ export default function ResellersPage() {
                     onClick={async () => {
                       setOpenMenuId(null);
                       await api(`/v1/merchant/resellers/${r.id}/impersonate`, { method: "POST" });
-                      window.location.href = "/";
+                      window.location.href = "/dashboard/";
                     }}
                   >
                     {t(lang, "loginAsBtn")}
@@ -444,7 +447,7 @@ export default function ResellersPage() {
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
-      <div className="table-wrap" style={{ overflow: openMenuId ? "visible" : undefined }}>
+      <div className="table-wrap">
         <table>
           <thead>
             <tr>
@@ -565,7 +568,7 @@ export default function ResellersPage() {
                   <label>{t(lang, "passwordMin10")} *
                     <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                       <input required type={showResPass ? "text" : "password"} autoComplete="new-password" minLength={10} value={password} onChange={(e) => setPassword(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
-                      <button type="button" aria-label={showResPass ? "Hide" : "Show"} onClick={() => setShowResPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}>{showResPass ? "🙈" : "👁"}</button>
+                      <button type="button" aria-label={showResPass ? "Hide" : "Show"} onClick={() => setShowResPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}><Icon name={showResPass ? "eyeOff" : "eye"} size={16} /></button>
                     </div>
                   </label>
                 )}

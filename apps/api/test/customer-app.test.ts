@@ -20,6 +20,7 @@ let routerPort = 0;
 const seen: { url: string; headers: Record<string, unknown>; body: string }[] = [];
 
 beforeAll(async () => {
+  process.env.TUNNEL_PUBLIC_URL = "http://{session}.localhost:8788";
   db = await startTestDb();
   const kek = generateKey();
   seed = await seedDemoMerchant(db.admin, kek, { slug: "app-test", email: "owner@app.test", password: "Password!2026" });
@@ -152,6 +153,38 @@ describe("customer data", () => {
     expect((await reset(code)).status).toBe(400);
     expect((await call("GET", "/me/summary", old)).status).toBe(401);
     expect((await login("user_expired", "brand-new-9")).status).toBe(200);
+  });
+});
+
+describe("customer payments", () => {
+  const pay = (t: string, body: Record<string, unknown> = {}) =>
+    call("POST", "/me/pay/claim", t, { provider: "bkash", trxId: "APPCLAIM01", senderNumber: "01712345678", payMode: "recharge", amountPaisa: 80_000, ...body });
+  const count = async () => Number((await db.admin`SELECT count(*) AS n FROM payments WHERE tenant_id = ${seed.tenantId}`)[0]!.n);
+
+  it("keeps a TrxID waiting until real money matches it, and never pays a line on the customer's word", async () => {
+    const t = await tokenFor("user_active");
+    const n = await count();
+    for (const trxId of ["", "   ", "x", undefined]) expect((await pay(t, { trxId })).status).toBe(400);
+    const r = await pay(t);
+    expect([r.status, r.body.status]).toEqual([201, "pending"]);
+    expect(await count()).toBe(n);
+    expect((await call("GET", "/me/payments", t)).body.claims).toMatchObject([{ trxId: "APPCLAIM01", status: "pending", amountPaisa: 80_000 }]);
+    const again = await pay(t, { trxId: "appclaim01" });
+    expect([again.status, again.body.status]).toEqual([201, "pending"]); // the same request twice is one claim
+    expect((await call("GET", "/me/payments", t)).body.claims).toHaveLength(1);
+    const other = await pay(await tokenFor("user_vip"), {});
+    expect([other.status, other.body.code]).toEqual([409, "TRX_USED"]);
+    expect(await count()).toBe(n);
+  });
+
+  it("hides and refuses payment when the ISP has it turned off", async () => {
+    const t = await tokenFor("user_active");
+    expect((await call("GET", "/me/summary", t)).body.features.trxClaims).toBe(true);
+    await db.admin`INSERT INTO portal_feature_settings (tenant_id, allow_online_payment) VALUES (${seed.tenantId}, false)
+                   ON CONFLICT (tenant_id) DO UPDATE SET allow_online_payment = false`;
+    expect((await call("GET", "/me/summary", t)).body.features.trxClaims).toBe(false);
+    expect((await pay(t, { trxId: "APPCLAIM02" })).status).toBe(403);
+    await db.admin`UPDATE portal_feature_settings SET allow_online_payment = true WHERE tenant_id = ${seed.tenantId}`;
   });
 });
 

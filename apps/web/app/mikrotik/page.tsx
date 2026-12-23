@@ -1,4 +1,5 @@
 "use client";
+import { floatMenu } from "../../lib/floatMenu";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { CustomCalendarModal } from "../../components/CustomCalendar";
@@ -911,7 +912,7 @@ export default function MikrotikPage() {
         </div>
         <div className="stat">
           <div className="k">{t(lang, "unknownCard")}</div>
-          <div className="v" style={{ color: "var(--amber, #d97706)" }}>{formatNum(summary.unknownUsers, lang)}</div>
+          <div className="v" style={{ color: "var(--amber)" }}>{formatNum(summary.unknownUsers, lang)}</div>
         </div>
       </div>
 
@@ -974,7 +975,7 @@ export default function MikrotikPage() {
             <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 2 }}>{t(lang, "routersSubtitle")}</div>
           </div>
         </div>
-        <div className="table-wrap" style={{ overflow: "visible" }}>
+        <div className="table-wrap">
         <table>
           <thead>
             <tr>
@@ -1130,7 +1131,7 @@ export default function MikrotikPage() {
                       </button>
                       {openRouterMenuId === r.id && (
                         <div
-                          ref={routerMenuRef}
+                          ref={floatMenu(routerMenuRef)}
                           className={`action-menu-dropdown ${routerMenuUp ? "open-up" : "open-down"}`}
                           style={{
                             display: "grid",
@@ -1451,7 +1452,7 @@ export default function MikrotikPage() {
           {bulkReport.skippedRows.length > 0 && (
             <div style={{ marginTop: 8, fontSize: 13 }}>
               {bulkReport.skippedRows.map((s, idx) => (
-                <div key={idx} style={{ color: "var(--amber, #d97706)" }}>
+                <div key={idx} style={{ color: "var(--amber)" }}>
                   <code>{s.pppoeUsername}</code> ({s.profile}): {s.reason}
                 </div>
               ))}
@@ -1526,7 +1527,7 @@ export default function MikrotikPage() {
           </div>
 
           {scRouterId && scData && !scData.hasSyncedPackages && (
-            <div className="banner" style={{ marginBottom: 12, color: "var(--amber, #d97706)" }}>
+            <div className="banner" style={{ marginBottom: 12, color: "var(--amber)" }}>
               {t(lang, "syncPackagesFirstNote")}
             </div>
           )}
@@ -1651,7 +1652,7 @@ export default function MikrotikPage() {
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <strong>{t(lang, "expireDate")}:</strong>
                   <button type="button" className="sc-btn" onClick={() => setScCalOpen(true)}>
-                    📅 {formatDisplayDate(scExpiresOn, lang)}
+                    {formatDisplayDate(scExpiresOn, lang)}
                   </button>
                   <span style={{ color: "var(--muted)", background: "var(--surface)", border: "1px solid var(--line)", padding: "4px 8px", borderRadius: 6, fontSize: 12 }}>
                     11:59 AM

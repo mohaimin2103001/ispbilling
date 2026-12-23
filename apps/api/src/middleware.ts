@@ -5,6 +5,7 @@ import { getCookie } from "hono/cookie";
 import { createMiddleware } from "hono/factory";
 import { HTTPException } from "hono/http-exception";
 import type { AppEnv, AuthUser } from "./context.js";
+import { CodedError } from "./lib/errors.js";
 
 const VALID = new Set<string>(PERMISSIONS);
 
@@ -19,6 +20,8 @@ export function permissionsFor(
 }
 
 export const SESSION_COOKIE = "sid";
+/** Platform (super admin) session. Sent only to /v1/platform. */
+export const ADMIN_COOKIE = "psid";
 
 export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
   const header = c.req.header("authorization");
@@ -35,9 +38,24 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
     permissions: string[];
     revoked_permissions?: string[];
     role_permissions?: string[] | null;
+    support_admin_id: string | null;
+    read_only: boolean;
+    plan_code: string;
+    plan_name: string;
+    features: string[];
   }[]>`
     SELECT * FROM auth_session(${sha256Hex(token)})`;
   if (!row) throw new HTTPException(401, { message: "session expired" });
+  if (row.support_admin_id) {
+    const reading = c.req.method === "GET" || c.req.method === "HEAD";
+    if (row.read_only && !reading && !c.req.path.endsWith("/auth/logout")) {
+      throw new CodedError(403, "read_only", "This support session can only look, not change");
+    }
+    // These would outlive the support session or take the account over.
+    if (!reading && /\/(impersonate|change-password)$/.test(c.req.path)) {
+      throw new CodedError(403, "support_session", "Not available in a support session");
+    }
+  }
   c.set("user", {
     userId: row.user_id,
     tenantId: row.tenant_id,
@@ -46,6 +64,8 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
     name: row.name,
     role: row.role,
     permissions: permissionsFor(row.role, row.permissions, row.role_permissions, row.revoked_permissions ?? []),
+    entitlements: { planCode: row.plan_code, planName: row.plan_name, features: new Set(row.features) },
+    support: row.support_admin_id ? { adminId: row.support_admin_id, readOnly: row.read_only } : undefined,
   });
   await next();
 });
@@ -177,6 +197,9 @@ export function isAllowedWebOrigin(origin: string, configuredOrigin: string): bo
 /** Mutations from a browser must come from our web origin (CSRF defence with SameSite cookies). */
 export const csrfOriginCheck = createMiddleware<AppEnv>(async (c, next) => {
   const m = c.req.method;
+  // Router pages opened through the tunnel run in a sandbox, so their forms send "Origin: null".
+  // Those requests are authorised by the secret in the address, never by a cookie.
+  if (c.req.path.startsWith("/v1/public/remote-tunnel/proxy/")) return next();
   if (m !== "GET" && m !== "HEAD" && m !== "OPTIONS" && !c.req.header("authorization")) {
     const origin = c.req.header("origin");
     if (origin && !isAllowedWebOrigin(origin, c.get("deps").webOrigin)) {

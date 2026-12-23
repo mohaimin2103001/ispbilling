@@ -8,6 +8,7 @@
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
+    "demo": "pnpm --filter \"./packages/*\" build && pnpm --filter @isp/db demo",
     "dev:api": "pnpm --filter @isp/api dev",
     "dev:web": "pnpm --filter @isp/web dev",
     "db:migrate": "pnpm --filter @isp/db migrate"

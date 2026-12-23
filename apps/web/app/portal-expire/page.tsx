@@ -1,360 +1,287 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
-import { api } from "../../lib/api";
-import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
-import { t, type Lang } from "../../lib/i18n";
+import { Icon } from "../../components/Icon";
+import { useAppShell } from "../../components/Shell";
+import { LangTheme } from "../../components/SiteShell";
+import { CopyBox, PasswordField } from "../../components/ui";
+import { api, ApiError } from "../../lib/api";
+import { errText } from "../../lib/errors";
+import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
+import { t, tf, type Lang } from "../../lib/i18n";
 
-interface LookupSnapshot {
-  clientName: string;
-  status: string;
-  duePaisa: string;
-  monthlyBillPaisa: string;
-  expiresOn: string | null;
-  companyName: string | null;
-  supportPhone: string | null;
-  brandColor: string | null;
-  defaultLang?: string | null;
+interface Bill {
+  slug: string; clientName: string; status: string; duePaisa: string; monthlyBillPaisa: string; expiresOn: string | null;
+  companyName: string | null; supportPhone: string | null; brandColor: string | null;
+  payTo: { provider: "bkash" | "nagad"; phoneNumber: string; label: string | null }[]; pendingClaims: number;
 }
+interface Account {
+  allowTickets: boolean;
+  payments: { id: string; receiptNo: string | null; amountPaisa: number | string; method: string; trxId: string | null; receivedAt: string; isReversed: boolean }[];
+  claims: { id: string; provider: string; trxId: string; claimedAmountPaisa: number | string; status: string; reviewNote: string | null; createdAt: string }[];
+  topics: { id: string; name: string }[];
+  tickets: { id: string; ticketNo: string; subject: string; status: string; createdAt: string; messages: { id: string; body: string; createdAt: string; fromStaff: boolean }[] }[];
+}
+interface Tunnel { companyName: string; requestedByName: string; requestedByRole: string; reason: string | null; status: string; expiresAt: string }
+type Method = "bkash" | "nagad" | "voucher";
+const NAME = { bkash: "bKash", nagad: "Nagad" } as const;
 
 export default function HostedExpirePage() {
-  const [lang, setLang] = useState<Lang>("en");
+  const { lang } = useAppShell();
   const [pppoe, setPppoe] = useState("");
-  const [data, setData] = useState<LookupSnapshot | null>(null);
-  const [payMethod, setPayMethod] = useState<"bkash_personal" | "nagad_personal" | "gateway">("bkash_personal");
-  const [voucherCode, setVoucherCode] = useState("");
-  const [trxId, setTrxId] = useState("");
-  const [paying, setPaying] = useState(false);
-  const [payReceipt, setPayReceipt] = useState<{ paymentId: string; amountPaidPaisa: number; newExpiresOn: string | null } | null>(null);
-  const [portalTickets, setPortalTickets] = useState<{ id: string; ticketNo: string; subject: string; status: string; topic: string; team: string | null; messages: { id: string; body: string; createdAt: string }[] }[]>([]);
-  const [portalTopics, setPortalTopics] = useState<{ id: string; name: string; team: string; slaHours: number }[]>([]);
-  const [portalTopicId, setPortalTopicId] = useState("");
-  const [portalSubject, setPortalSubject] = useState("");
-  const [portalBody, setPortalBody] = useState("");
-  const [portalReplyText, setPortalReplyText] = useState<Record<string, string>>({});
-  const [tunnelReq, setTunnelReq] = useState<{
-    sessionId: string;
-    companyName: string;
-    requestedByName: string;
-    requestedByRole: string;
-    reason: string | null;
-    status: string;
-    agentToken: string;
-    gatewayIp: string | null;
-    expiresAt: string;
-  } | null>(null);
-  const [tunnelGateway, setTunnelGateway] = useState("192.168.0.1");
-  const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [slug, setSlug] = useState("");
+  const [bill, setBill] = useState<Bill | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [tunnel, setTunnel] = useState<Tunnel | null>(null);
 
+  const query = (user: string, isp: string) => `pppoe=${encodeURIComponent(user)}${isp ? `&slug=${encodeURIComponent(isp)}` : ""}`;
+  const loadTunnel = (user: string, isp: string) =>
+    api<{ session: Tunnel | null }>(`/v1/public/remote-tunnel/pending?${query(user, isp)}`).then((r) => setTunnel(r.session)).catch(() => setTunnel(null));
+
+  async function look(user: string, isp: string) {
+    setBusy(true);
+    setErr(null);
+    setBill(null);
+    setTunnel(null);
+    try {
+      const b = await api<Bill>(`/v1/public/expire-lookup?${query(user, isp)}`);
+      setBill(b);
+      setSlug(b.slug);
+      void loadTunnel(user, b.slug);
+    } catch (e) {
+      setErr(errText(lang, e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // The router sends an expired customer here with their own username in the address.
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const saved = window.localStorage.getItem("isp_lang");
-    if (saved === "bn" || saved === "en") setLang(saved);
-    const qPppoe = new URLSearchParams(window.location.search).get("pppoe");
-    if (qPppoe) setPppoe(qPppoe);
+    const q = new URLSearchParams(window.location.search);
+    const user = q.get("pppoe")?.trim() ?? "";
+    const isp = q.get("slug")?.trim() ?? "";
+    setSlug(isp);
+    setPppoe(user);
+    if (user) void look(user, isp);
   }, []);
 
-  const switchLang = (next: Lang) => {
-    setLang(next);
-    if (typeof window !== "undefined") window.localStorage.setItem("isp_lang", next);
-  };
-
-  async function loadPortalTickets(username: string) {
-    if (!username) return;
-    try {
-      const r = await api<{ allowTickets: boolean; topics: typeof portalTopics; items: typeof portalTickets }>(
-        `/v1/public/portal-tickets?pppoe=${encodeURIComponent(username)}`,
-      );
-      setPortalTopics(r.topics ?? []);
-      setPortalTickets(r.items ?? []);
-      if (r.topics?.[0] && !portalTopicId) setPortalTopicId(r.topics[0].id);
-    } catch {
-      setPortalTickets([]);
-    }
-  }
-
-  async function loadTunnelPending(username: string) {
-    if (!username) return;
-    try {
-      const slug = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("slug") ?? "" : "";
-      const r = await api<{ session: typeof tunnelReq }>(
-        `/v1/public/remote-tunnel/pending?pppoe=${encodeURIComponent(username)}${slug ? `&slug=${encodeURIComponent(slug)}` : ""}`,
-      );
-      setTunnelReq(r.session ?? null);
-      if (r.session?.gatewayIp) setTunnelGateway(r.session.gatewayIp);
-    } catch {
-      setTunnelReq(null);
-    }
-  }
-
-  async function respondTunnel(decision: "allow" | "deny") {
-    if (!tunnelReq || tunnelBusy) return;
-    setTunnelBusy(true);
-    setErr(null);
-    try {
-      await api(`/v1/public/remote-tunnel/${tunnelReq.agentToken}/consent`, {
-        method: "POST",
-        json: decision === "allow"
-          ? { decision: "allow", gatewayIp: tunnelGateway.trim() || "192.168.0.1" }
-          : { decision: "deny" },
-      });
-      await loadTunnelPending(pppoe.trim());
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    } finally {
-      setTunnelBusy(false);
-    }
-  }
-
-  async function stopTunnel() {
-    if (!tunnelReq || tunnelBusy) return;
-    setTunnelBusy(true);
-    setErr(null);
-    try {
-      await api(`/v1/public/remote-tunnel/${tunnelReq.agentToken}/stop`, { method: "POST" });
-      await loadTunnelPending(pppoe.trim());
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    } finally {
-      setTunnelBusy(false);
-    }
-  }
-
-  async function lookup(e: FormEvent) {
-    e.preventDefault();
-    setErr(null);
-    setData(null);
-    setPayReceipt(null);
-    try {
-      const slug = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("slug") ?? "" : "";
-      const r = await api<LookupSnapshot>(`/v1/public/expire-lookup?pppoe=${encodeURIComponent(pppoe.trim())}&slug=${encodeURIComponent(slug)}`);
-      setData(r);
-      void loadPortalTickets(pppoe.trim());
-      void loadTunnelPending(pppoe.trim());
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "notFoundError"));
-    }
-  }
-
-  async function submitPortalTicket(e: FormEvent) {
-    e.preventDefault();
-    if (!pppoe.trim() || !portalTopicId || portalSubject.trim().length < 3) return;
-    try {
-      await api("/v1/public/portal-tickets", {
-        method: "POST",
-        json: { pppoe: pppoe.trim(), topicId: portalTopicId, subject: portalSubject.trim(), body: portalBody.trim() || undefined },
-      });
-      setPortalSubject("");
-      setPortalBody("");
-      await loadPortalTickets(pppoe.trim());
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  }
-
-  async function submitPortalReply(ticketId: string) {
-    const body = (portalReplyText[ticketId] ?? "").trim();
-    if (!pppoe.trim() || !body) return;
-    try {
-      await api(`/v1/public/portal-tickets/${ticketId}/reply`, { method: "POST", json: { pppoe: pppoe.trim(), body } });
-      setPortalReplyText((prev) => ({ ...prev, [ticketId]: "" }));
-      await loadPortalTickets(pppoe.trim());
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  }
-
-  async function quickPay(payMode: "recharge" | "due") {
-    if (!pppoe.trim() || paying) return;
-    setPaying(true);
-    setErr(null);
-    setPayReceipt(null);
-    try {
-      const slug = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("slug") ?? "" : "";
-      const r = await api<{
-        ok: boolean;
-        paymentId: string;
-        amountPaidPaisa: number;
-        newExpiresOn: string | null;
-        snapshot: LookupSnapshot;
-      }>("/v1/public/expire-pay", {
-        method: "POST",
-        json: {
-          pppoe: pppoe.trim(),
-          slug,
-          method: payMethod,
-          payMode,
-          ...(voucherCode.trim() ? { voucherCode: voucherCode.trim() } : {}),
-          ...(trxId.trim() ? { trxId: trxId.trim() } : {}),
-        },
-      });
-      if (r.snapshot && r.snapshot.clientName) setData(r.snapshot);
-      setPayReceipt({ paymentId: r.paymentId, amountPaidPaisa: r.amountPaidPaisa, newExpiresOn: r.newExpiresOn });
-      setVoucherCode("");
-      setTrxId("");
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    } finally {
-      setPaying(false);
-    }
-  }
-
+  const user = pppoe.trim();
   return (
-    <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 24, background: "var(--bg)" }}>
-      <div className="card" style={{ width: "min(500px, 95vw)", padding: 24, borderTop: `5px solid ${data?.brandColor || "#0f9d58"}` }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, marginBottom: 12 }}>
-          <div>
-            <h2 style={{ margin: 0 }}>{data?.companyName || "AutoNovaQ ISP"}</h2>
-            <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{t(lang, "expirePortalSubtitle")}</div>
-          </div>
-          <div className="lang-pill">
-            <button type="button" className={lang === "en" ? "active" : ""} onClick={() => switchLang("en")}>EN</button>
-            <button type="button" className={lang === "bn" ? "active" : ""} onClick={() => switchLang("bn")}>বাংলা</button>
-          </div>
+    <main className="portal">
+      <header className="portal-head">
+        <div>
+          <h1>{bill?.companyName || t(lang, "c_title")}</h1>
+          <span className="hint">{t(lang, "expirePortalSubtitle")}</span>
         </div>
+        <div style={{ display: "flex", gap: 8 }}><LangTheme /></div>
+      </header>
 
-        <form className="form" style={{ maxWidth: "100%" }} onSubmit={lookup}>
-          <label>{t(lang, "pppoeUsername")}
-            <input required value={pppoe} onChange={(e) => setPppoe(e.target.value)} placeholder="user_expired" />
-          </label>
-          <button type="submit" className="sc-btn primary">{t(lang, "checkConnectionBillBtn")}</button>
-        </form>
+      <form className="card form" style={{ maxWidth: "none" }} onSubmit={(e) => (e.preventDefault(), void look(user, slug))}>
+        <label>{t(lang, "pppoeUsername")}<input required autoCapitalize="none" autoComplete="username" value={pppoe} onChange={(e) => (setPppoe(e.target.value), setBill(null))} /></label>
+        <button type="submit" className={`sc-btn big${bill ? "" : " primary"}`} disabled={busy}>{t(lang, "checkConnectionBillBtn")}</button>
+        {err && <div className="error" role="alert">{err}</div>}
+      </form>
 
-        {err && <div className="banner danger" style={{ marginTop: 12 }}>{err}</div>}
-        {payReceipt && (
-          <div className="notice" style={{ marginTop: 12 }}>
-            <strong>{t(lang, "paymentSuccessReceipt")} ✓</strong> · {formatMoney(payReceipt.amountPaidPaisa, lang)} ·{" "}
-            {t(lang, "expireDate")}: <strong>{formatDisplayDate(payReceipt.newExpiresOn, lang)}</strong> ·{" "}
-            <code>{payReceipt.paymentId.slice(0, 8)}</code>
-          </div>
-        )}
-
-        {data && (
-          <div style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--line)", display: "grid", gap: 8 }}>
-            <div>
-              <strong>{data.clientName}</strong> ·{" "}
-              <span className={`pill ${data.status === "expired" ? "red" : "green"}`}>{formatStatusLabel(data.status, lang)}</span>
-            </div>
-            <div>{t(lang, "monthlyBillLabel")}: <strong>{formatMoney(data.monthlyBillPaisa, lang)}</strong></div>
-            <div>{t(lang, "dueBucketLabel")}: <strong style={{ color: Number(data.duePaisa) > 0 ? "var(--red)" : "var(--green-600)" }}>{formatMoney(data.duePaisa, lang)}</strong></div>
-            <div>{t(lang, "expireDate")}: <strong>{formatDisplayDate(data.expiresOn, lang)}</strong></div>
-            {data.supportPhone && (
-              <div style={{ fontSize: 13, color: "var(--muted)" }}>
-                {t(lang, "supportContactLabel")}: <strong>{formatNum(data.supportPhone, lang)}</strong>
-              </div>
-            )}
-
-            {tunnelReq && (
-              <div style={{ marginTop: 10, padding: 12, borderRadius: 10, border: "1px solid var(--brand, #2563eb)", background: "var(--surface2)", display: "grid", gap: 8 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <strong style={{ fontSize: 13.5 }}>
-                    🔌 {lang === "bn" ? "রিমোট রাউটার সাপোর্ট অনুরোধ" : "Remote Router Support Request"}
-                  </strong>
-                  <span className={`pill ${tunnelReq.status === "active" || tunnelReq.status === "allowed" ? "green" : "amber"}`}>
-                    {tunnelReq.status === "pending"
-                      ? (lang === "bn" ? "অনুমতির অপেক্ষায়" : "Waiting for Permission")
-                      : (lang === "bn" ? "Session চলছে" : "Session Active")}
-                  </span>
-                </div>
-                <div style={{ fontSize: 12.5 }}>
-                  {lang === "bn"
-                    ? `${tunnelReq.companyName} থেকে ${tunnelReq.requestedByName} (${tunnelReq.requestedByRole}) আপনার রাউটার সেটিংস দেখার অনুমতি চাইছেন।`
-                    : `${tunnelReq.requestedByName} (${tunnelReq.requestedByRole}) from ${tunnelReq.companyName} is requesting temporary access to your router admin page.`}
-                  {tunnelReq.reason && <div style={{ color: "var(--muted)", marginTop: 4 }}>{lang === "bn" ? "কারণ" : "Reason"}: {tunnelReq.reason}</div>}
-                </div>
-                {tunnelReq.status === "pending" ? (
-                  <>
-                    <label style={{ fontSize: 12 }}>
-                      {lang === "bn" ? "রাউটার গেটওয়ে IP" : "Router Gateway IP"}
-                      <input value={tunnelGateway} onChange={(e) => setTunnelGateway(e.target.value)} placeholder="192.168.0.1" />
-                    </label>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button type="button" className="sc-btn primary" disabled={tunnelBusy} onClick={() => void respondTunnel("allow")}>
-                        ✓ {lang === "bn" ? "Allow (অনুমতি দিন)" : "Allow"}
-                      </button>
-                      <button type="button" className="sc-btn danger" disabled={tunnelBusy} onClick={() => void respondTunnel("deny")}>
-                        ✕ {lang === "bn" ? "Deny (বাতিল)" : "Deny"}
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                      Gateway: <code>{tunnelReq.gatewayIp || tunnelGateway}</code>
-                    </span>
-                    <button type="button" className="sc-btn danger" disabled={tunnelBusy} onClick={() => void stopTunnel()}>
-                      ⏹ {lang === "bn" ? "সেশন বন্ধ করুন" : "Stop Session"}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div style={{ marginTop: 10, padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface2)", display: "grid", gap: 8 }}>
-              <strong style={{ fontSize: 13.5 }}>{t(lang, "quickPayTitle")}</strong>
-              <label className="wiz-field" style={{ fontSize: 12.5 }}>
-                <span>{t(lang, "paymentMethodLabel")}</span>
-                <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as any)}>
-                  <option value="bkash_personal">{t(lang, "bkashPersonalOpt")}</option>
-                  <option value="nagad_personal">{t(lang, "nagadPersonalOpt")}</option>
-                  <option value="gateway">{t(lang, "gatewayMethodOpt")}</option>
-                </select>
-              </label>
-              <div className="wiz-grid">
-                <label style={{ fontSize: 12.5 }}>{t(lang, "voucherCodeFieldLabel")}
-                  <input value={voucherCode} onChange={(e) => setVoucherCode(e.target.value)} placeholder="ANQ..." />
-                </label>
-                <label style={{ fontSize: 12.5 }}>{t(lang, "trxIdLabel")}
-                  <input value={trxId} onChange={(e) => setTrxId(e.target.value)} placeholder="TrxID" />
-                </label>
-              </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button type="button" className="sc-btn primary" disabled={paying} onClick={() => quickPay("recharge")}>
-                  {paying ? t(lang, "saving") : `${t(lang, "payNowBtn")} (${formatMoney(data.monthlyBillPaisa, lang)})`}
-                </button>
-                {Number(data.duePaisa) > 0 && (
-                  <button type="button" className="sc-btn" disabled={paying} onClick={() => quickPay("due")}>
-                    {t(lang, "payDueOnlyActionBtn")} ({formatMoney(data.duePaisa, lang)})
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {portalTopics.length > 0 && (
-              <div style={{ marginTop: 10, padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface2)", display: "grid", gap: 8 }}>
-                <strong style={{ fontSize: 13.5 }}>{t(lang, "portalTicketsTabTitle")}</strong>
-                <form className="form" style={{ maxWidth: "100%" }} onSubmit={submitPortalTicket}>
-                  <select value={portalTopicId} onChange={(e) => setPortalTopicId(e.target.value)}>
-                    {portalTopics.map((tp) => <option key={tp.id} value={tp.id}>{tp.name} ({tp.team})</option>)}
-                  </select>
-                  <input required minLength={3} placeholder={t(lang, "subjectLabel")} value={portalSubject} onChange={(e) => setPortalSubject(e.target.value)} />
-                  <textarea rows={2} placeholder={t(lang, "descriptionLabel")} value={portalBody} onChange={(e) => setPortalBody(e.target.value)} />
-                  <button type="submit" className="sc-btn primary">{t(lang, "portalOpenTicketBtn")}</button>
-                </form>
-                {portalTickets.map((pt) => (
-                  <div key={pt.id} style={{ padding: 8, borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface)" }}>
-                    <div style={{ fontSize: 12.5 }}>
-                      <strong>{pt.ticketNo}</strong> · {pt.subject} · <span className="pill gray">{formatStatusLabel(pt.status, lang)}</span> {pt.team ? `(${pt.team})` : ""}
-                    </div>
-                    {(pt.messages ?? []).map((m) => (
-                      <div key={m.id} style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>↳ {m.body}</div>
-                    ))}
-                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                      <input
-                        value={portalReplyText[pt.id] ?? ""}
-                        onChange={(e) => setPortalReplyText((prev) => ({ ...prev, [pt.id]: e.target.value }))}
-                        placeholder={t(lang, "replyTabLabel")}
-                        style={{ flex: 1 }}
-                      />
-                      <button type="button" className="sc-btn" onClick={() => void submitPortalReply(pt.id)}>{t(lang, "sendMessageBtn")}</button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      {bill && (
+        <>
+          <section className="card">
+            <div className="line"><strong style={{ fontSize: 17 }}>{bill.clientName}</strong><span className={`pill ${bill.status === "active" ? "green" : bill.status === "expired" || bill.status === "blocked" ? "red" : "amber"}`}>{formatStatusLabel(bill.status, lang)}</span></div>
+            <div className="line"><span>{t(lang, "monthlyBillLabel")}</span><strong>{formatMoney(bill.monthlyBillPaisa, lang)}</strong></div>
+            <div className="line"><span>{t(lang, "dueBucketLabel")}</span><strong style={{ color: Number(bill.duePaisa) > 0 ? "var(--red)" : undefined }}>{formatMoney(bill.duePaisa, lang)}</strong></div>
+            <div className="line"><span>{t(lang, "expireDate")}</span><strong>{formatDisplayDate(bill.expiresOn, lang)}</strong></div>
+            {bill.supportPhone && <div className="line"><span>{t(lang, "supportContactLabel")}</span><a href={`tel:${bill.supportPhone}`}>{formatNum(bill.supportPhone, lang)}</a></div>}
+          </section>
+          {bill.pendingClaims > 0 && <div className="notice" role="status">{tf(lang, "c_pendingN", { n: formatNum(bill.pendingClaims, lang) })}</div>}
+          {tunnel && <TunnelCard tunnel={tunnel} user={user} slug={bill.slug} lang={lang} onChange={() => void loadTunnel(user, bill.slug)} />}
+          <Pay key={bill.slug + user} bill={bill} user={user} lang={lang} onBill={setBill} />
+          <AccountArea key={`a${bill.slug}${user}`} user={user} slug={bill.slug} lang={lang} />
+        </>
+      )}
     </main>
+  );
+}
+
+function Pay({ bill, user, lang, onBill }: { bill: Bill; user: string; lang: Lang; onBill: (b: Bill) => void }) {
+  const ways = (["bkash", "nagad"] as const).filter((p) => bill.payTo.some((x) => x.provider === p));
+  const [method, setMethod] = useState<Method>(ways[0] ?? "voucher");
+  const [mode, setMode] = useState<"recharge" | "due">("recharge");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const due = Number(bill.duePaisa);
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const el = e.currentTarget;
+    const f = new FormData(el);
+    const g = (k: string) => String(f.get(k) ?? "").trim();
+    setBusy(true);
+    setMsg(null);
+    try {
+      const r = await api<{ status: "paid" | "pending"; payment?: { amountPaidPaisa?: number; newExpiresOn?: string | null }; snapshot: Bill }>("/v1/public/expire-pay", {
+        method: "POST",
+        json: { pppoe: user, slug: bill.slug, method, ...(method === "voucher" ? { voucherCode: g("voucher") } : { payMode: mode, trxId: g("trx"), senderNumber: g("sender"), amountTaka: Number(g("amount")) }) },
+      });
+      el.reset();
+      onBill(r.snapshot);
+      setMsg({ ok: true, text: r.status === "paid" ? `${t(lang, "paymentSuccessReceipt")} · ${t(lang, "expireDate")}: ${formatDisplayDate(r.snapshot.expiresOn, lang)}` : t(lang, "c_pending") });
+    } catch (ex) {
+      setMsg({ ok: false, text: errText(lang, ex) });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="card">
+      <h3>{t(lang, "c_payTitle")}</h3>
+      <div className="tabs">{[...ways, "voucher" as const].map((m) => <button key={m} type="button" className={method === m ? "active" : ""} onClick={() => (setMethod(m), setMsg(null))}>{m === "voucher" ? t(lang, "c_voucher") : NAME[m]}</button>)}</div>
+      {!ways.length && <div className="notice" style={{ marginBottom: 12 }}>{t(lang, "c_noNumber")}</div>}
+      <form className="form" style={{ maxWidth: "none" }} onSubmit={submit}>
+        {method === "voucher" ? (
+          <label>{t(lang, "voucherCodeFieldLabel")}<input name="voucher" required minLength={4} maxLength={32} autoCapitalize="characters" autoComplete="off" /></label>
+        ) : (
+          <>
+            <p style={{ margin: 0, color: "var(--muted)" }}>{t(lang, "c_payStep")}</p>
+            {bill.payTo.filter((x) => x.provider === method).map((x) => <div key={x.phoneNumber}>{x.label && <span className="hint">{x.label}</span>}<CopyBox text={x.phoneNumber} lang={lang} /></div>)}
+            {due > 0 && <label>{t(lang, "c_payFor")}<select value={mode} onChange={(e) => setMode(e.target.value as typeof mode)}><option value="recharge">{t(lang, "c_forRecharge")} ({formatMoney(bill.monthlyBillPaisa, lang)})</option><option value="due">{t(lang, "c_forDue")} ({formatMoney(due, lang)})</option></select></label>}
+            <div className="row">
+              <label>TrxID<input name="trx" required pattern="[A-Za-z0-9]{6,32}" autoCapitalize="characters" autoComplete="off" /></label>
+              <label>{t(lang, "c_amount")}<input name="amount" type="number" min={1} step="0.01" required /></label>
+            </div>
+            <label>{t(lang, "c_sender")}<input name="sender" type="tel" required placeholder="01XXXXXXXXX" /></label>
+          </>
+        )}
+        {msg && <div className={msg.ok ? "success" : "error"} role={msg.ok ? "status" : "alert"}>{msg.text}</div>}
+        <button type="submit" className="sc-btn primary big" disabled={busy}>{t(lang, method === "voucher" ? "c_useVoucher" : "c_submit")}</button>
+      </form>
+    </section>
+  );
+}
+
+/** Payment history and tickets are private, so they open with the connection password. The pass lives in memory only. */
+function AccountArea({ user, slug, lang }: { user: string; slug: string; lang: Lang }) {
+  const [password, setPassword] = useState("");
+  const [token, setToken] = useState<string | null>(null);
+  const [acc, setAcc] = useState<Account | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const load = async (tk: string) => setAcc(await api<Account>("/v1/public/portal-account", { headers: { "x-portal-token": tk } }));
+  const run = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      setErr(null);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) (setToken(null), setAcc(null));
+      setErr(errText(lang, e));
+    }
+  };
+  const post = (path: string, json: object) => run(async () => {
+    await api(path, { method: "POST", json, headers: { "x-portal-token": token! } });
+    await load(token!);
+  });
+  if (!acc || !token) {
+    return (
+      <section className="card">
+        <h3>{t(lang, "c_account")}</h3>
+        <form className="form" style={{ maxWidth: "none" }} onSubmit={(e) => (e.preventDefault(), void run(async () => {
+          const r = await api<{ token: string }>("/v1/public/portal-login", { method: "POST", json: { pppoe: user, slug, password } });
+          setPassword("");
+          await load(r.token);
+          setToken(r.token);
+        }))}>
+          <p style={{ margin: 0, color: "var(--muted)" }}>{t(lang, "c_accountSub")}</p>
+          <label htmlFor="connpw">{t(lang, "c_connPw")}<PasswordField id="connpw" value={password} onChange={setPassword} lang={lang} autoComplete="current-password" /></label>
+          {err && <div className="error" role="alert">{err}</div>}
+          <button type="submit" className="sc-btn">{t(lang, "c_signIn")}</button>
+        </form>
+      </section>
+    );
+  }
+  return (
+    <>
+      <section className="card">
+        <h3>{t(lang, "c_history")}</h3>
+        {acc.claims.filter((c) => c.status !== "approved").map((c) => <div key={c.id} className="line"><span><code>{c.trxId}</code><span className="hint" style={{ display: "block" }}>{formatDateTime(c.createdAt, lang)}{c.reviewNote ? ` · ${c.reviewNote}` : ""}</span></span><span>{formatMoney(c.claimedAmountPaisa, lang)} <span className={`pill ${c.status === "pending" ? "amber" : "red"}`}>{formatStatusLabel(c.status, lang)}</span></span></div>)}
+        {acc.payments.map((p) => <div key={p.id} className="line"><span>{formatDateTime(p.receivedAt, lang)}<span className="hint" style={{ display: "block" }}>{[p.receiptNo, p.trxId].filter(Boolean).join(" · ")}</span></span><strong style={p.isReversed ? { textDecoration: "line-through", color: "var(--muted)" } : undefined}>{formatMoney(p.amountPaisa, lang)}</strong></div>)}
+        {!acc.payments.length && !acc.claims.length && <div className="hint">{t(lang, "noData")}</div>}
+      </section>
+      {acc.allowTickets && (
+        <section className="card">
+          <h3>{t(lang, "portalTicketsTabTitle")}</h3>
+          {err && <div className="error" role="alert" style={{ marginBottom: 12 }}>{err}</div>}
+          {acc.topics.length > 0 && (
+            <form className="form" style={{ maxWidth: "none" }} onSubmit={(e) => {
+              e.preventDefault();
+              const el = e.currentTarget;
+              const f = new FormData(el);
+              const body = String(f.get("body") ?? "").trim();
+              void post("/v1/public/portal-tickets", { topicId: f.get("topic"), subject: String(f.get("subject")).trim(), ...(body ? { body } : {}) }).then(() => el.reset());
+            }}>
+              <select name="topic" aria-label={t(lang, "h_subject")}>{acc.topics.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select>
+              <label>{t(lang, "subjectLabel")}<input name="subject" required minLength={3} maxLength={200} /></label>
+              <label>{t(lang, "descriptionLabel")}<textarea name="body" rows={2} maxLength={4000} /></label>
+              <button type="submit" className="sc-btn">{t(lang, "portalOpenTicketBtn")}</button>
+            </form>
+          )}
+          {acc.tickets.map((k) => (
+            <details key={k.id} className="line" style={{ display: "block" }}>
+              <summary style={{ cursor: "pointer" }}>{k.ticketNo} · {k.subject} <span className="pill gray">{formatStatusLabel(k.status, lang)}</span></summary>
+              <div className="thread" style={{ marginTop: 10 }}>{k.messages.map((m) => <div key={m.id} className={`msg${m.fromStaff ? "" : " ours"}`}>{m.body}<div className="hint">{formatDateTime(m.createdAt, lang)}</div></div>)}</div>
+              <form style={{ display: "flex", gap: 8 }} onSubmit={(e) => {
+                e.preventDefault();
+                const el = e.currentTarget;
+                void post(`/v1/public/portal-tickets/${k.id}/reply`, { body: String(new FormData(el).get("body")).trim() }).then(() => el.reset());
+              }}>
+                <input name="body" required maxLength={4000} aria-label={t(lang, "h_reply")} placeholder={t(lang, "h_reply")} style={{ flex: 1, minWidth: 0, padding: "8px 12px", borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }} />
+                <button type="submit" className="sc-btn">{t(lang, "h_send")}</button>
+              </form>
+            </details>
+          ))}
+        </section>
+      )}
+    </>
+  );
+}
+
+/** The ISP asks to open the customer's own router page. Only the customer, with their password, can say yes. */
+function TunnelCard({ tunnel, user, slug, lang, onChange }: { tunnel: Tunnel; user: string; slug: string; lang: Lang; onChange: () => void }) {
+  const [password, setPassword] = useState("");
+  const [gateway, setGateway] = useState("192.168.0.1");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const waiting = tunnel.status === "pending";
+  async function answer(what: "allow" | "deny" | "stop") {
+    setBusy(true);
+    setErr(null);
+    try {
+      const { agentToken } = await api<{ agentToken: string }>("/v1/public/remote-tunnel/verify", { method: "POST", json: { pppoe: user, slug, password } });
+      if (what === "stop") await api(`/v1/public/remote-tunnel/${agentToken}/stop`, { method: "POST" });
+      else await api(`/v1/public/remote-tunnel/${agentToken}/consent`, { method: "POST", json: what === "allow" ? { decision: "allow", gatewayIp: gateway.trim() || "192.168.0.1" } : { decision: "deny" } });
+      setPassword("");
+      onChange();
+    } catch (e) {
+      setErr(errText(lang, e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="card form" style={{ maxWidth: "none", borderColor: "var(--signal)" }}>
+      <h3 style={{ display: "flex", gap: 8, alignItems: "center", margin: 0 }}><Icon name="lock" />{lang === "bn" ? "রাউটার সাপোর্টের অনুরোধ" : "Router support request"}</h3>
+      <div>
+        {lang === "bn"
+          ? `${tunnel.companyName} থেকে ${tunnel.requestedByName} আপনার রাউটারের সেটিংস কিছুক্ষণের জন্য দেখার অনুমতি চাইছেন।`
+          : `${tunnel.requestedByName} from ${tunnel.companyName} asks to open your router settings for a short time.`}
+        {tunnel.reason && <div className="hint">{t(lang, "a_reason")}: {tunnel.reason}</div>}
+      </div>
+      <label htmlFor="tunpw">{t(lang, "tunnelPasswordLabel")}<PasswordField id="tunpw" value={password} onChange={setPassword} lang={lang} autoComplete="off" /><span className="hint">{t(lang, "tunnelPasswordHint")}</span></label>
+      {waiting && <label>{lang === "bn" ? "রাউটারের IP" : "Router IP"}<input value={gateway} onChange={(e) => setGateway(e.target.value)} /></label>}
+      {err && <div className="error" role="alert">{err}</div>}
+      <div className="modal-actions" style={{ marginTop: 0 }}>
+        {waiting ? (
+          <>
+            <button type="button" className="sc-btn" disabled={busy || !password} onClick={() => void answer("deny")}>{lang === "bn" ? "না" : "Deny"}</button>
+            <button type="button" className="sc-btn primary" disabled={busy || !password} onClick={() => void answer("allow")}>{lang === "bn" ? "অনুমতি দিন" : "Allow"}</button>
+          </>
+        ) : <button type="button" className="sc-btn danger" disabled={busy || !password} onClick={() => void answer("stop")}>{lang === "bn" ? "সেশন বন্ধ করুন" : "Stop session"}</button>}
+      </div>
+    </section>
   );
 }

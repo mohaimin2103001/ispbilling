@@ -91,7 +91,7 @@ async function features(tx: Tx) {
 type ClaimEngine = (tx: Tx, p: {
   tenantId: string; clientId: string; provider: "bkash" | "nagad"; trxId: string; senderNumber?: string | null; payMode: "recharge" | "due"; amountPaisa: number;
 }) => Promise<{ status: "paid" } | { status: "pending"; claimId: string }>;
-/** Lives in @isp/db portal-claims, which lands separately. */
+/** From @isp/db portal-claims: the same engine the web portal uses. */
 const claimEngine = () => (dbx as Record<string, unknown>)["submitPortalClaim"] as ClaimEngine | undefined;
 
 /* ───────── Before sign-in ───────── */
@@ -460,7 +460,7 @@ me.post(
   "/pay/claim",
   json(z.object({
     provider: z.enum(["bkash", "nagad"]),
-    trxId: z.string().trim().regex(/^[A-Za-z0-9]{6,20}$/),
+    trxId: z.string().trim().regex(/^[A-Za-z0-9]{6,32}$/),
     senderNumber: z.string().trim().max(20).optional(),
     payMode: z.enum(["recharge", "due"]),
     amountPaisa: z.number().int().min(100).max(1_000_000_000),

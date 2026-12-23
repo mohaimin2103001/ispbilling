@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
+import { checkDeviceHost, deviceLookup } from "./device-host.js";
 
 export type RouterOsErrorReason =
   | "unreachable"
@@ -126,6 +127,11 @@ export class RouterOsClient {
     const timeoutMs = opts.timeoutMs ?? 5000;
     const ep = normalizeRouterEndpoint(opts.host, opts.port);
     const useTls = opts.useTls ?? ep.port === 8729;
+    try {
+      checkDeviceHost(ep.host);
+    } catch (e) {
+      throw new RouterOsError("unreachable", (e as Error).message);
+    }
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const done = (err?: Error) => {
@@ -147,9 +153,10 @@ export class RouterOsClient {
             host: ep.host,
             port: ep.port,
             rejectUnauthorized: false,
+            lookup: deviceLookup,
             ...(isIp ? {} : { servername: ep.host }),
           })
-        : net.createConnection({ host: ep.host, port: ep.port });
+        : net.createConnection({ host: ep.host, port: ep.port, lookup: deviceLookup });
 
       this.socket = sock;
 
