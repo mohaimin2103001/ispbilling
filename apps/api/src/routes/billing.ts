@@ -234,7 +234,7 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
           offlineUsers: number | null;
         }[]>`
           SELECT id, name,
-                 CASE WHEN last_sync_at IS NULL OR last_sync_status = 'never' THEN 'unknown' ELSE status END AS status,
+                 status,
                  last_sync_at AS "lastSyncAt",
                  last_sync_status AS "lastSyncStatus",
                  CASE WHEN last_sync_at IS NULL THEN NULL ELSE total_users END AS "totalUsers",

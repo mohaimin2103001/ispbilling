@@ -104,7 +104,9 @@ export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerI
       UPDATE routers
       SET status = 'connected', identity = ${info.identity}, board_model = ${info.model},
           routeros_version = ${info.version}, uptime = ${info.uptime},
-          last_seen = now(), last_test_reason = 'ok'
+          last_seen = now(), last_test_reason = 'ok', last_poll_error = NULL,
+          -- Reachable again: let the poller read the online users on its next tick, not after the full interval.
+          last_polled_at = CASE WHEN poll_reachable IS TRUE THEN last_polled_at ELSE NULL END
       WHERE id = ${routerId}`;
     await resolveRouterConnectivityAlert(tx, tenantId, routerId);
 
@@ -114,7 +116,9 @@ export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerI
     const detail = e instanceof Error ? e.message : String(e);
     const classified = classifyRouterErrorReason(rawReasonKey, detail);
     await tx`
-      UPDATE routers SET status = 'failed', last_test_reason = ${classified.reasonKey} WHERE id = ${routerId}`;
+      UPDATE routers SET status = 'failed', poll_reachable = false, last_test_reason = ${classified.reasonKey},
+             last_poll_error = ${classified.reasonText}
+      WHERE id = ${routerId}`;
     await raiseOrUpdateNetworkAlert(tx, {
       tenantId,
       category: "mikrotik",
@@ -276,7 +280,10 @@ export async function syncRouterUsersLive(
   routerId: string,
   actorId: string | null,
   kek: Buffer,
+  // The background run passes false: new clients come in only when staff pick them.
+  opts: { importNew?: boolean } = {},
 ) {
+  const importNew = opts.importNew ?? true;
   const [router] = await tx<{ id: string; name: string; host: string; branch_id: string | null; pop_id: string | null; auto_heal: boolean }[]>`
     SELECT id, name, host, branch_id, pop_id, auto_heal FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
   if (!router) throw new Error("router not found");
@@ -297,6 +304,9 @@ export async function syncRouterUsersLive(
       throw new Error("sync_packages_first");
     }
     const selectedMap = new Map(selectedProfiles.map((p) => [p.profile_name, p.package_id]));
+    const blacklisted = await tx<{ pppoe_username: string }[]>`
+      SELECT pppoe_username::text FROM router_user_blacklist WHERE tenant_id = ${tenantId} AND router_id = ${routerId}`;
+    const blackSet = new Set(blacklisted.map((b) => b.pppoe_username.toLowerCase()));
 
     let importedCount = 0;
     let slotsLeft = await clientSlotsLeft(tx, tenantId);
@@ -359,6 +369,7 @@ export async function syncRouterUsersLive(
           skippedUnmatched.push({ pppoeUsername: uname, profile: prof || "(default)" });
           continue;
         }
+        if (!importNew || blackSet.has(uname.toLowerCase())) continue;
         // The plan is full: leave the rest on the router instead of failing the whole sync.
         if (slotsLeft <= 0) {
           errors.push({ pppoeUsername: uname, reasonKey: "plan_limit" });
@@ -995,7 +1006,12 @@ export async function fetchRouterSyncPreviewLive(
   const blackSet = new Set(blacklisted.map((b) => b.pppoe_username.toLowerCase()));
 
   const conn = await getRouterOpts(tx, tenantId, routerId, kek);
-  const secrets = await withRouterOs(conn, (api) => api.command(["/ppp/secret/print"]));
+  const { secrets, profiles } = await withRouterOs(conn, async (api) => ({
+    secrets: await api.command(["/ppp/secret/print"]),
+    profiles: await api.command(["/ppp/profile/print"]),
+  }));
+  const rateByProfile = new Map(profiles.map((p) => [p["name"] ?? "", p["rate-limit"] ?? null]));
+  const unmapped = new Map<string, number>();
 
   const items = [];
   for (const s of secrets) {
@@ -1005,6 +1021,7 @@ export async function fetchRouterSyncPreviewLive(
     if (existingSet.has(key) || blackSet.has(key)) continue;
     const prof = (s["profile"] ?? "").trim();
     const mapped = pkgByProfile.get(prof) ?? null;
+    if (!mapped && prof) unmapped.set(prof, (unmapped.get(prof) ?? 0) + 1);
     items.push({
       pppoeUsername: uname,
       comment: s["comment"] ?? "",
@@ -1020,6 +1037,13 @@ export async function fetchRouterSyncPreviewLive(
     hasSyncedPackages: selectedProfiles.length > 0,
     syncedPackageCount: selectedProfiles.length,
     totalSecrets: secrets.length,
+    // Profiles whose users cannot be saved until the profile has a package.
+    unmappedProfiles: [...unmapped]
+      .map(([profile, userCount]) => {
+        const rateLimit = rateByProfile.get(profile) ?? null;
+        return { profile, userCount, rateLimit, speedMbps: parseRateLimitMbps(rateLimit) };
+      })
+      .sort((a, b) => b.userCount - a.userCount),
     items,
   };
 }

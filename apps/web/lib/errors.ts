@@ -25,11 +25,20 @@ const BN: [RegExp, string][] = [
   [/^client not found/i, "ক্লায়েন্ট পাওয়া যায়নি"],
 ];
 
+/** Why a router or OLT could not be reached. These arrive as 502 but the fault is not on our side. */
+const DEVICE: Record<string, DictKey> = {
+  "Connection timed out": "alertReason_connection_timeout",
+  "Wrong username or password": "alertReason_bad_credentials",
+  "API port closed or API service disabled": "alertReason_api_disabled",
+  "Host unreachable": "alertReason_host_unreachable",
+};
+
 /** A message in the reader's language; falls back to what the server wrote. */
 export function errText(lang: Lang, e: unknown): string {
   if (e instanceof ApiError) {
     const key = `e_${e.code}`;
     if (e.code && key in SAAS) return t(lang, key as DictKey);
+    if (DEVICE[e.message]) return t(lang, DEVICE[e.message]!);
     const bn = lang === "bn" && BN.find(([re]) => re.test(e.message));
     if (bn) return bn[1];
     if (e.status === 0) return t(lang, "e_offline");

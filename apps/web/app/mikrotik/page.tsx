@@ -7,7 +7,8 @@ import { PasswordInput } from "../../components/PasswordInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
-import { t } from "../../lib/i18n";
+import { errText } from "../../lib/errors";
+import { t, tf } from "../../lib/i18n";
 
 interface RouterRow {
   id: string;
@@ -71,6 +72,20 @@ interface SyncPreviewItem {
   hasPackage: boolean;
   packageId: string | null;
   packageName: string | null;
+}
+
+interface UnmappedProfile {
+  profile: string;
+  userCount: number;
+  rateLimit: string | null;
+  speedMbps: number | null;
+}
+
+interface SyncPreview {
+  hasSyncedPackages: boolean;
+  syncedPackageCount: number;
+  unmappedProfiles: UnmappedProfile[];
+  items: SyncPreviewItem[];
 }
 
 interface UnknownClientItem {
@@ -181,7 +196,7 @@ export default function MikrotikPage() {
     missingInSoftware: string[];
   } | null>(null);
   const [mapChoice, setMapChoice] = useState<Record<string, string>>({});
-  const [allPackages, setAllPackages] = useState<{ id: string; name: string; pricePaisa: number; routerName?: string | null; totalClients?: number }[]>([]);
+  const [allPackages, setAllPackages] = useState<{ id: string; name: string; pricePaisa: number; mikrotikProfile?: string | null; routerName?: string | null; totalClients?: number }[]>([]);
   const [delPkg, setDelPkg] = useState<{ id: string; name: string; routerName?: string | null; totalClients?: number } | null>(null);
   const [deletingPkg, setDeletingPkg] = useState(false);
 
@@ -223,7 +238,9 @@ export default function MikrotikPage() {
   // Select Clients state (Part 15)
   const [scRouterId, setScRouterId] = useState("");
   const [scLoading, setScLoading] = useState(false);
-  const [scData, setScData] = useState<{ hasSyncedPackages: boolean; syncedPackageCount: number; items: SyncPreviewItem[] } | null>(null);
+  const [scData, setScData] = useState<SyncPreview | null>(null);
+  const [scPkgForm, setScPkgForm] = useState<Record<string, { name?: string; price?: string; speed?: string }>>({});
+  const [scPkgSaving, setScPkgSaving] = useState<string | null>(null);
   const [scSearch, setScSearch] = useState("");
   const [scSelected, setScSelected] = useState<Set<string>>(new Set());
   const [scPage, setScPage] = useState(1);
@@ -281,13 +298,25 @@ export default function MikrotikPage() {
   const canManage = !me || me.role === "merchant" || me.permissions.includes("mikrotik.manage");
   const canSync = !me || me.role === "merchant" || me.permissions.includes("mikrotik.sync");
 
-  const load = useCallback(() => {
-    api<{ items: RouterRow[]; summary?: RouterSummary }>("/v1/merchant/routers")
-      .then((r) => {
+  const loadRouters = useCallback(
+    () =>
+      api<{ items: RouterRow[]; summary?: RouterSummary }>("/v1/merchant/routers").then((r) => {
         setRouters(r.items);
         if (r.summary) setSummary(r.summary);
-      })
-      .catch((e: Error) => setErr(e.message));
+      }),
+    [],
+  );
+
+  // The server polls routers in the background; keep the list in step with it.
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (!document.hidden) loadRouters().catch(() => {});
+    }, 30_000);
+    return () => clearInterval(id);
+  }, [loadRouters]);
+
+  const load = useCallback(() => {
+    loadRouters().catch((e: Error) => setErr(e.message));
     api<{ items: RouterAlertRow[] }>("/v1/merchant/routers/alerts")
       .then((r) => setAlerts(r.items))
       .catch(() => {});
@@ -311,10 +340,13 @@ export default function MikrotikPage() {
       .catch(() => {});
   }, []);
 
-  const loadSelectClients = useCallback(async (routerId: string) => {
+  const loadSelectClients = useCallback(async (routerId: string, keepTicks = false) => {
     setScRouterId(routerId);
-    setScSelected(new Set());
-    setScPage(1);
+    if (!keepTicks) {
+      setScSelected(new Set());
+      setScPage(1);
+      setScPkgForm({});
+    }
     if (!routerId) {
       setScData(null);
       return;
@@ -322,13 +354,11 @@ export default function MikrotikPage() {
     setScLoading(true);
     setErr(null);
     try {
-      const res = await api<{ hasSyncedPackages: boolean; syncedPackageCount: number; items: SyncPreviewItem[] }>(
-        `/v1/merchant/routers/${routerId}/sync-preview`,
-      );
+      const res = await api<SyncPreview>(`/v1/merchant/routers/${routerId}/sync-preview`);
       setScData(res);
     } catch (ex) {
       setScData(null);
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     } finally {
       setScLoading(false);
     }
@@ -547,6 +577,7 @@ export default function MikrotikPage() {
     setErr(null);
     setMsg(null);
     try {
+      let savedId = editingId;
       if (editingId) {
         await api(`/v1/merchant/routers/${editingId}`, {
           method: "PATCH",
@@ -566,7 +597,7 @@ export default function MikrotikPage() {
           },
         });
       } else {
-        await api("/v1/merchant/routers", {
+        const created = await api<{ id: string }>("/v1/merchant/routers", {
           method: "POST",
           json: {
             name: name.trim(),
@@ -584,11 +615,14 @@ export default function MikrotikPage() {
             routerosVersion: testedVersion,
           },
         });
+        savedId = created.id;
       }
       setFormOpen(false);
       setMsgOk(true);
       setMsg(t(lang, "routerSavedMsg"));
       load();
+      // Saved without a passing test: check it now, so the list does not sit at "Unknown".
+      if (savedId && testedStatus !== "connected") void testSavedRouter(savedId);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
     } finally {
@@ -709,12 +743,49 @@ export default function MikrotikPage() {
     loadSelectClients(r.id);
   };
 
-  const saveSelectedClients = async () => {
-    if (!scRouterId || scSelected.size === 0) return;
-    if (!scData?.hasSyncedPackages) {
-      setErr(t(lang, "syncPackagesFirstNote"));
+  const scReady = (scData?.items ?? []).filter((u) => u.hasPackage && scSelected.has(u.pppoeUsername)).map((u) => u.pppoeUsername);
+
+  /** What the form shows for a profile: what was typed, else what we already know. Never a made-up price or speed. */
+  const scPkgValues = (p: UnmappedProfile) => {
+    const f = scPkgForm[p.profile] ?? {};
+    const name = f.name ?? p.profile;
+    const same = allPackages.find((x) => x.name.toLowerCase() === name.trim().toLowerCase());
+    return {
+      name,
+      same,
+      price: f.price ?? (same ? String(same.pricePaisa / 100) : ""),
+      speed: f.speed ?? (p.speedMbps ? String(p.speedMbps) : ""),
+    };
+  };
+
+  const addPackageForProfile = async (p: UnmappedProfile) => {
+    const v = scPkgValues(p);
+    const pkgName = v.name.trim();
+    if (v.same && v.same.mikrotikProfile !== p.profile) {
+      setErr(tf(lang, "sc_nameTaken", { name: v.same.name }));
       return;
     }
+    setScPkgSaving(p.profile);
+    setErr(null);
+    setMsg(null);
+    try {
+      await api(`/v1/merchant/routers/${scRouterId}/sync-packages-live`, {
+        method: "POST",
+        json: { profiles: [{ profileName: p.profile, aliasName: pkgName, priceTaka: Number(v.price), realSpeedMbps: Number(v.speed) }] },
+      });
+      setMsgOk(true);
+      setMsg(tf(lang, "sc_pkgAdded", { name: pkgName }));
+      load();
+      await loadSelectClients(scRouterId, true);
+    } catch (ex) {
+      setErr(errText(lang, ex));
+    } finally {
+      setScPkgSaving(null);
+    }
+  };
+
+  const saveSelectedClients = async () => {
+    if (!scRouterId || scReady.length === 0) return;
     setScSaving(true);
     setErr(null);
     setMsg(null);
@@ -723,6 +794,7 @@ export default function MikrotikPage() {
         imported?: number;
         importedCount?: number;
         importedUsernames?: string[];
+        skippedRows?: { pppoeUsername: string; reason: string }[];
         restoredCount?: number;
         removedTrashedCount?: number;
       }>(
@@ -730,20 +802,25 @@ export default function MikrotikPage() {
         {
           method: "POST",
           json: {
-            usernames: [...scSelected],
+            usernames: scReady,
             expiresOn: scExpiresOn,
           },
         },
       );
-      const savedCount = res.importedCount ?? res.imported ?? scSelected.size;
+      const savedCount = res.importedCount ?? res.imported ?? scReady.length;
       const namesPreview = (res.importedUsernames ?? []).slice(0, 5).join(", ");
       setMsgOk(true);
       setMsg(
         `${t(lang, "saveSelectedClientsBtn")}: ${formatNum(savedCount, lang)}${namesPreview ? ` (${namesPreview})` : ""} ✓`,
       );
+      const skipped = res.skippedRows ?? [];
       setScSelected(new Set());
       load();
-      loadSelectClients(scRouterId);
+      await loadSelectClients(scRouterId);
+      if (skipped.length > 0) {
+        const why = skipped.some((s) => s.reason.startsWith("Client limit")) ? ` ${t(lang, "e_plan_limit")}` : "";
+        setErr(`${tf(lang, "sc_notSaved", { n: formatNum(skipped.length, lang) })}.${why}`);
+      }
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
     } finally {
@@ -1024,7 +1101,7 @@ export default function MikrotikPage() {
                 </td>
                 <td>{formatNum(r.totalUsers, lang)}</td>
                 <td>
-                  {r.pollReachable === false ? (
+                  {r.pollReachable === false && r.unknownUsers > 0 ? (
                     <span className="pill amber">{formatNum(r.unknownUsers, lang)} {t(lang, "unknownCard")}</span>
                   ) : (
                     <span>{formatNum(r.onlineUsers, lang)} / {formatNum(r.offlineUsers, lang)}</span>
@@ -1047,7 +1124,7 @@ export default function MikrotikPage() {
                   {r.lastSyncAt ? formatDateTime(r.lastSyncAt, lang) : t(lang, "neverSynced")}
                 </td>
                 <td style={{ position: "relative" }}>
-                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", maxWidth: 230 }}>
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", width: 260 }}>
                     <button
                       type="button"
                       className="sc-btn"
@@ -1526,13 +1603,56 @@ export default function MikrotikPage() {
             )}
           </div>
 
-          {scRouterId && scData && !scData.hasSyncedPackages && (
-            <div className="banner" style={{ marginBottom: 12, color: "var(--amber)" }}>
-              {t(lang, "syncPackagesFirstNote")}
+          {scRouterId && canSync && (scData?.unmappedProfiles.length ?? 0) > 0 && (
+            <div style={{ marginBottom: 14, padding: 14, border: "1px solid var(--line)", borderRadius: 10, background: "var(--surface2)" }}>
+              <strong>{t(lang, "sc_needTitle")}</strong>
+              <p style={{ margin: "4px 0 12px", color: "var(--muted)", fontSize: 13 }}>{t(lang, "sc_needSub")}</p>
+              <div style={{ display: "grid", gap: 12 }}>
+                {scData!.unmappedProfiles.map((p) => {
+                  const v = scPkgValues(p);
+                  const set = (patch: { name?: string; price?: string; speed?: string }) =>
+                    setScPkgForm((prev) => ({ ...prev, [p.profile]: { ...prev[p.profile], ...patch } }));
+                  const ok = v.name.trim() !== "" && v.price !== "" && Number(v.price) >= 0 && Number.isInteger(Number(v.speed)) && Number(v.speed) > 0;
+                  return (
+                    <form
+                      key={p.profile}
+                      onSubmit={(e) => { e.preventDefault(); if (ok) addPackageForProfile(p); }}
+                      style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "end" }}
+                    >
+                      <div style={{ minWidth: 150, flex: "1 1 150px" }}>
+                        <code>{p.profile}</code>
+                        <div style={{ color: "var(--muted)", fontSize: 12.5, marginTop: 2 }}>
+                          {tf(lang, "sc_users", { n: formatNum(p.userCount, lang) })}
+                          {p.rateLimit ? ` · ${p.rateLimit}` : ""}
+                        </div>
+                      </div>
+                      <label style={{ display: "grid", gap: 4, fontSize: 12.5, flex: "1 1 160px" }}>
+                        {t(lang, "sc_pkgName")}
+                        <input style={{ width: "100%", minWidth: 0 }} value={v.name} maxLength={80} onChange={(e) => set({ name: e.target.value })} />
+                      </label>
+                      <label style={{ display: "grid", gap: 4, fontSize: 12.5, flex: "0 1 110px", minWidth: 90 }}>
+                        {t(lang, "priceTakaLabel")}
+                        <input style={{ width: "100%", minWidth: 0 }} type="number" min={0} value={v.price} onChange={(e) => set({ price: e.target.value })} />
+                      </label>
+                      <label style={{ display: "grid", gap: 4, fontSize: 12.5, flex: "0 1 110px", minWidth: 90 }}>
+                        {t(lang, "profileSpeedMbpsLabel")}
+                        <input style={{ width: "100%", minWidth: 0 }} type="number" min={1} step={1} value={v.speed} onChange={(e) => set({ speed: e.target.value })} />
+                      </label>
+                      <button type="submit" className="sc-btn primary" disabled={!ok || scPkgSaving !== null}>
+                        {scPkgSaving === p.profile ? t(lang, "saving") : t(lang, "sc_addPkg")}
+                      </button>
+                    </form>
+                  );
+                })}
+              </div>
             </div>
           )}
 
           {scLoading && <p style={{ color: "var(--muted)" }}>{t(lang, "loadingText")}</p>}
+
+          {scRouterId && !scLoading && !scData && (
+            <button type="button" className="sc-btn" onClick={() => loadSelectClients(scRouterId)}>{t(lang, "sc_retry")}</button>
+          )}
 
           {scRouterId && !scLoading && scData && (
             <>
@@ -1544,13 +1664,11 @@ export default function MikrotikPage() {
                         <input
                           type="checkbox"
                           checked={
-                            scPaged.some((r) => r.hasPackage) &&
-                            scPaged.filter((r) => r.hasPackage).every((r) => scSelected.has(r.pppoeUsername))
+                            scPaged.length > 0 && scPaged.every((r) => scSelected.has(r.pppoeUsername))
                           }
                           onChange={(e) => {
                             const next = new Set(scSelected);
                             for (const r of scPaged) {
-                              if (!r.hasPackage) continue;
                               if (e.target.checked) next.add(r.pppoeUsername);
                               else next.delete(r.pppoeUsername);
                             }
@@ -1569,13 +1687,12 @@ export default function MikrotikPage() {
                     {scPaged.map((u) => {
                       const checked = scSelected.has(u.pppoeUsername);
                       return (
-                        <tr key={u.pppoeUsername} style={!u.hasPackage ? { opacity: 0.55 } : undefined}>
+                        <tr key={u.pppoeUsername}>
                           <td>
                             <input
                               type="checkbox"
-                              disabled={!u.hasPackage}
                               checked={checked}
-                              title={!u.hasPackage ? t(lang, "syncPackagesFirstNote") : ""}
+                              aria-label={u.pppoeUsername}
                               onChange={(e) => {
                                 const next = new Set(scSelected);
                                 if (e.target.checked) next.add(u.pppoeUsername);
@@ -1590,7 +1707,7 @@ export default function MikrotikPage() {
                             {u.packageName ? (
                               <span className="pill green">{u.packageName}</span>
                             ) : (
-                              <span className="pill amber">{t(lang, "syncPackagesFirstNote")}</span>
+                              <span className="pill amber">{t(lang, "sc_needPkg")}</span>
                             )}
                           </td>
                           <td>{u.comment ?? "—"}</td>
@@ -1658,6 +1775,11 @@ export default function MikrotikPage() {
                     11:59 AM
                   </span>
                 </div>
+                {scSelected.size > scReady.length && (
+                  <span style={{ color: "var(--muted)", fontSize: 13 }}>
+                    {tf(lang, "sc_someNeedPkg", { n: formatNum(scSelected.size - scReady.length, lang) })}
+                  </span>
+                )}
                 <div style={{ display: "flex", gap: 8, marginLeft: "auto" }}>
                   <button
                     type="button"
@@ -1670,10 +1792,10 @@ export default function MikrotikPage() {
                   <button
                     type="button"
                     className="sc-btn primary"
-                    disabled={scSaving || scSelected.size === 0 || !scData.hasSyncedPackages}
+                    disabled={scSaving || scReady.length === 0}
                     onClick={saveSelectedClients}
                   >
-                    {scSaving ? t(lang, "saving") : `${t(lang, "saveSelectedClientsBtn")} (${formatNum(scSelected.size, lang)})`}
+                    {scSaving ? t(lang, "saving") : `${t(lang, "saveSelectedClientsBtn")} (${formatNum(scReady.length, lang)})`}
                   </button>
                 </div>
               </div>

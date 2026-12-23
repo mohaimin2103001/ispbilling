@@ -688,16 +688,15 @@ network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
              host(r.nat_public_ip) AS "natPublicIp",
              r.username, r.board_model AS "boardModel", r.routeros_version AS "routerosVersion",
              r.sync_interval_minutes AS "syncIntervalMinutes", r.auto_heal AS "autoHeal",
-             CASE WHEN r.last_sync_at IS NULL OR r.last_sync_status = 'never' THEN 'unknown' ELSE r.status END AS status,
-             (COALESCE(r.poll_reachable, false) AND r.last_sync_at IS NOT NULL AND COALESCE(r.last_sync_status, 'never') <> 'never') AS "pollReachable",
+             r.status, COALESCE(r.poll_reachable, false) AS "pollReachable",
              r.last_seen AS "lastSeen", r.last_sync_at AS "lastSyncAt", r.last_sync_status AS "lastSyncStatus",
              (SELECT COUNT(*)::int FROM clients cl WHERE cl.router_id = r.id AND cl.deleted_at IS NULL AND cl.approval_status = 'approved') AS "totalUsers",
-             CASE WHEN r.poll_reachable IS FALSE OR r.last_sync_at IS NULL OR r.last_sync_status = 'never' THEN 0 ELSE (
+             CASE WHEN r.poll_reachable IS NOT TRUE THEN 0 ELSE (
                SELECT COUNT(*)::int FROM open_sessions os
                JOIN clients cl ON cl.id = os.client_id
                WHERE os.router_id = r.id AND cl.deleted_at IS NULL
              ) END AS "onlineUsers",
-             CASE WHEN r.poll_reachable IS FALSE OR r.last_sync_at IS NULL OR r.last_sync_status = 'never' THEN (
+             CASE WHEN r.poll_reachable IS NOT TRUE THEN (
                SELECT COUNT(*)::int FROM clients cl WHERE cl.router_id = r.id AND cl.deleted_at IS NULL AND cl.approval_status = 'approved'
              ) ELSE 0 END AS "unknownUsers",
              (SELECT COUNT(*)::int FROM router_ppp_profiles rp WHERE rp.router_id = r.id AND rp.selected_for_sync = true AND rp.package_id IS NOT NULL) AS "syncedPackageCount"
@@ -1628,7 +1627,7 @@ network.get("/network-diagram", requirePermission("olt.view"), async (c) => {
       branchId: string | null;
     }[]>`
       SELECT id, name, board_model AS "boardModel",
-             CASE WHEN last_sync_at IS NULL OR last_sync_status = 'never' THEN 'unknown' ELSE status END AS status,
+             status,
              branch_id AS "branchId"
       FROM routers
       WHERE (${branchId}::uuid IS NULL OR branch_id = ${branchId})

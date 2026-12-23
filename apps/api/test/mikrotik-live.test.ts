@@ -4,6 +4,7 @@ import { generateKey } from "@isp/crypto";
 import {
   decodeRouterOsLength,
   encodeRouterOsSentence,
+  pollTenantRouters,
   runAutoExpire1159,
   seedDemoMerchant,
   tenantTx,
@@ -247,6 +248,10 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       expect(testConn.json.ok).toBe(true);
       expect(testConn.json.model).toBe("CCR1036-12G-4S");
       expect(testConn.json.version).toBe("7.14.2");
+      // A router that answers is connected, even before any user sync
+      const row = async (id: string) =>
+        ((await call("GET", "/v1/merchant/routers", { token })).json.items as Record<string, unknown>[]).find((r) => r["id"] === id)!;
+      expect(await row(routerId)).toMatchObject({ status: "connected", lastSyncAt: null, unknownUsers: 0 });
 
       // Bad credentials test returns exact reasonKey
       const badRouter = await call("POST", "/v1/merchant/routers", {
@@ -256,6 +261,7 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       const badConn = await call("POST", `/v1/merchant/routers/${badRouter.json.id}/test-live`, { token });
       expect(badConn.json.ok).toBe(false);
       expect(badConn.json.reasonKey).toBe("bad_credentials");
+      expect(await row(badRouter.json.id)).toMatchObject({ status: "failed", pollReachable: false });
 
       // Acceptance 2: Order rule blocks user import before any package is synced
       const earlyUserSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
@@ -271,6 +277,24 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
         body: { profiles: [{ profileName: "prof-10m", priceTaka: 500, realSpeedMbps: 10 }] },
       });
       expect(selSync.status).toBe(200);
+
+      // Select Clients names the profiles that still need a package, with their users and speed
+      const preview = await call("GET", `/v1/merchant/routers/${routerId}/sync-preview`, { token });
+      expect(preview.json.unmappedProfiles).toEqual([{ profile: "prof-other", userCount: 1, rateLimit: "5M/5M", speedMbps: 5 }]);
+
+      // The background run reads the router but never adds clients nobody picked
+      const clientCount = async () =>
+        Number((await db.admin`SELECT count(*) AS n FROM clients WHERE tenant_id = ${seed.tenantId} AND pppoe_username = 'existing_10m'`)[0]!["n"]);
+      await db.admin`UPDATE routers SET auto_heal = false WHERE id = ${badRouter.json.id}`;
+      await tenantTx(db.sql, { tenantId: seed.tenantId }, (tx) => pollTenantRouters(tx, seed.tenantId, kek, new Date(), { reconcileSecrets: true }));
+      expect(await clientCount()).toBe(0);
+      expect(await row(routerId)).toMatchObject({ status: "connected", pollReachable: true });
+
+      // A blacklisted user stays out of a full sync too
+      await call("POST", `/v1/merchant/routers/${routerId}/blacklist`, { token, body: { usernames: ["existing_10m"] } });
+      expect((await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token })).json.importedCount).toBe(0);
+      expect(await clientCount()).toBe(0);
+      await call("DELETE", `/v1/merchant/routers/${routerId}/blacklist/existing_10m`, { token });
 
       // Acceptance 3: User Sync imports only prof-10m user (existing_10m), lists prof-other (ignored_other) in skippedUnmatched
       const userSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
@@ -331,6 +355,23 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       const trashSync = await call("POST", `/v1/merchant/routers/${routerId}/sync-users-live`, { token });
       expect(trashSync.status).toBe(200);
       expect(fake.secrets.some((s) => s.name === "live_test_1")).toBe(false);
+
+      // Select Clients: give the last profile a package, then save the picked user with an expiry date
+      const pick = { usernames: ["ignored_other"], expiresOn: "2027-01-31" };
+      const early = await call("POST", `/v1/merchant/routers/${routerId}/select-clients-import`, { token, body: pick });
+      expect(early.json).toMatchObject({ importedCount: 0, skipped: 1 });
+      await call("POST", `/v1/merchant/routers/${routerId}/sync-packages-live`, {
+        token,
+        body: { profiles: [{ profileName: "prof-other", aliasName: "Bronze", priceTaka: 300, realSpeedMbps: 5 }] },
+      });
+      const picked = await call("POST", `/v1/merchant/routers/${routerId}/select-clients-import`, { token, body: pick });
+      expect(picked.json).toMatchObject({ importedCount: 1, skipped: 0 });
+      const [saved] = await db.admin`
+        SELECT p.name, c.expires_on::text AS expires FROM clients c JOIN packages p ON p.id = c.package_id
+        WHERE c.tenant_id = ${seed.tenantId} AND c.pppoe_username = 'ignored_other'`;
+      expect(saved).toMatchObject({ name: "Bronze", expires: "2027-01-31" });
+      const after = await call("GET", `/v1/merchant/routers/${routerId}/sync-preview`, { token });
+      expect(after.json.unmappedProfiles).toEqual([]);
 
       // Milestone 2: One-click create missing profile (prof-20m) + Bulk Push
       const createProf = await call("POST", `/v1/merchant/routers/${routerId}/create-profile`, {

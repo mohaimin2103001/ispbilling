@@ -1,7 +1,13 @@
 import net from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { generateKey } from "@isp/crypto";
-import { pollRouterActiveSessions, seedDemoMerchant, tenantTx } from "@isp/db";
+import {
+  pollRouterActiveSessions,
+  pollTenantRouters,
+  seedDemoMerchant,
+  tenantTx,
+  withRouterOs,
+} from "@isp/db";
 import { createApp } from "../src/app.js";
 import { startTestDb, type TestDb } from "../../../packages/db/test/harness.js";
 
@@ -284,5 +290,32 @@ describe("Online / Offline Live Sessions & Worker", () => {
     };
     expect(unkRes.counts.unknown).toBeGreaterThanOrEqual(1);
     expect(unkRes.items[0]!.status).toBe("unknown");
+  });
+
+  it("tries a router that was down again after two minutes, not after its whole interval", async () => {
+    const start = new Date();
+    const poll = (minutes: number) =>
+      tenantTx(db.admin, { tenantId }, (tx) =>
+        pollTenantRouters(tx, tenantId, kek, new Date(start.getTime() + minutes * 60_000), { respectSyncInterval: true, reconcileSecrets: true }),
+      );
+    const polledAt = async (id: string) =>
+      new Date((await db.admin`SELECT last_polled_at FROM routers WHERE id = ${id}`)[0]!["last_polled_at"] as Date).getTime();
+    await db.admin`UPDATE routers SET poll_reachable = (id = ${router2Id}), last_polled_at = ${start}, sync_interval_minutes = 30`;
+
+    await poll(1);
+    expect(await polledAt(routerId)).toBe(start.getTime());
+    await poll(2);
+    expect(await polledAt(routerId)).toBe(start.getTime() + 120_000);
+    expect(await polledAt(router2Id)).toBe(start.getTime());
+  });
+
+  it("gives up on a router that connects and then goes silent", async () => {
+    const silent = net.createServer((sock) => void sock.on("error", () => {}));
+    await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+    const port = (silent.address() as net.AddressInfo).port;
+    await expect(
+      withRouterOs({ host: "127.0.0.1", port, username: "admin", password: "pw", idleTimeoutMs: 200 }, (api) => api.command(["/ppp/active/print"])),
+    ).rejects.toThrow("Connection timed out");
+    silent.close();
   });
 });

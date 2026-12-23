@@ -615,13 +615,16 @@ export async function pollTenantRouters(
         NOT ${respect}::boolean
         OR r.last_polled_at IS NULL
         OR ${now}::timestamptz - r.last_polled_at >= make_interval(mins => r.sync_interval_minutes)
+        -- A router that was down is tried again soon, so a short outage does not show as "Failed" for the whole interval.
+        OR (r.poll_reachable IS FALSE AND ${now}::timestamptz - r.last_polled_at >= interval '2 minutes')
       )`;
   const results = [];
   for (const r of routers) {
-    results.push(await pollRouterActiveSessions(tx, tenantId, r.id, kek, now));
-    if (opts?.reconcileSecrets && r.auto_heal && r.has_synced_pkg) {
+    const polled = await pollRouterActiveSessions(tx, tenantId, r.id, kek, now);
+    results.push(polled);
+    if (polled.ok && opts?.reconcileSecrets && r.auto_heal && r.has_synced_pkg) {
       try {
-        await syncRouterUsersLive(tx, tenantId, r.id, null, kek);
+        await syncRouterUsersLive(tx, tenantId, r.id, null, kek, { importNew: false });
       } catch {
         // Already recorded on router row / router_sync_runs
       }

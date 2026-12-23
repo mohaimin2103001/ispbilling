@@ -493,6 +493,22 @@ export const SAAS = {
   q_done: ["পেমেন্ট জমা হয়েছে", "Payment recorded"],
   q_rejected: ["বাতিল হয়েছে", "Rejected"],
 
+  /* MikroTik: choosing which router users to add */
+  sc_needPkg: ["প্যাকেজ দরকার", "Needs a package"],
+  sc_needTitle: ["এই প্রোফাইলগুলোর প্যাকেজ নেই", "These profiles have no package yet"],
+  sc_needSub: [
+    "প্যাকেজের নাম, দাম ও গতি দিন। তারপর এই ইউজারদের সেভ করা যাবে। রাউটারে কিছু বদলাবে না।",
+    "Give each one a package name, price and speed, then its users can be saved. Nothing changes on the router.",
+  ],
+  sc_users: ["{n} জন ইউজার", "{n} users"],
+  sc_pkgName: ["প্যাকেজের নাম", "Package name"],
+  sc_addPkg: ["প্যাকেজ যোগ করুন", "Add package"],
+  sc_pkgAdded: ["{name} যোগ হয়েছে। এখন ইউজার বেছে সেভ করুন।", "{name} added. Now tick the users and save."],
+  sc_nameTaken: ["{name} নামে অন্য প্রোফাইলের প্যাকেজ আছে। আলাদা নাম দিন।", "{name} is already a package for another profile. Use a different name."],
+  sc_someNeedPkg: ["বাছাই করা {n} জনের প্যাকেজ নেই, তাই সেভ হবে না।", "{n} of the ticked users need a package first and will not be saved."],
+  sc_retry: ["আবার চেষ্টা করুন", "Try again"],
+  sc_notSaved: ["{n} জন সেভ হয়নি", "{n} not saved"],
+
   /* Errors the server names by code */
   e_email_taken: ["এই ইমেইলে আগে থেকেই অ্যাকাউন্ট আছে।", "An account with this email already exists."],
   e_phone_taken: ["এই মোবাইল নম্বরে আগে থেকেই অ্যাকাউন্ট আছে।", "This mobile number already has an account."],

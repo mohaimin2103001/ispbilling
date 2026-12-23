@@ -112,6 +112,8 @@ interface TicketItem {
   status: string;
 }
 
+const routerPill = (status: string) => (status === "connected" ? "green" : status === "failed" ? "red" : "amber");
+
 export default function DashboardPage() {
   const { lang, me } = useAppShell();
   const router = useRouter();
@@ -691,7 +693,7 @@ export default function DashboardPage() {
                 <div style={{ color: "var(--muted)", fontSize: 13 }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                     <strong style={{ color: "var(--ink)" }}>{activeRouter.name}</strong>
-                    <span className="pill amber" style={{ fontSize: 11 }}>{formatStatusLabel("unknown", lang)}</span>
+                    <span className={`pill ${routerPill(activeRouter.status)}`} style={{ fontSize: 11 }}>{formatStatusLabel(activeRouter.status, lang)}</span>
                   </div>
                   <p style={{ margin: "8px 0 0", fontSize: 12.5 }}>{t(lang, "neverSynced")}</p>
                 </div>
@@ -751,8 +753,8 @@ export default function DashboardPage() {
                       }}
                     >
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.name}</span>
-                      <span className={`pill ${r.lastSyncAt === null ? "amber" : r.lastSyncStatus === "done" ? "green" : "amber"}`} style={{ fontSize: 10, padding: "1px 6px" }}>
-                        {r.lastSyncAt === null ? formatStatusLabel("unknown", lang) : `${formatNum(r.onlineUsers ?? 0, lang)}/${formatNum(r.totalUsers ?? 0, lang)}`}
+                      <span className={`pill ${r.lastSyncAt === null ? routerPill(r.status) : r.lastSyncStatus === "done" ? "green" : "amber"}`} style={{ fontSize: 10, padding: "1px 6px" }}>
+                        {r.lastSyncAt === null ? formatStatusLabel(r.status, lang) : `${formatNum(r.onlineUsers ?? 0, lang)}/${formatNum(r.totalUsers ?? 0, lang)}`}
                       </span>
                     </button>
                   ))}

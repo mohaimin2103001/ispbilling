@@ -85,6 +85,8 @@ export interface RouterConnectOpts {
   password: string;
   useTls?: boolean;
   timeoutMs?: number;
+  /** Give up when a connected router sends nothing for this long, so one silent router cannot hold up the poller. */
+  idleTimeoutMs?: number;
 }
 
 export function normalizeRouterEndpoint(rawHost: string, defaultPort: number): { host: string; port: number } {
@@ -166,6 +168,7 @@ export class RouterOsClient {
         sock.on("connect", () => done());
       }
       sock.on("data", (chunk: Buffer) => this.onData(chunk));
+      sock.setTimeout(opts.idleTimeoutMs ?? 20_000, () => sock.destroy(new Error(`Connection timed out to ${ep.host}:${ep.port}`)));
       sock.on("error", (err: NodeJS.ErrnoException) => {
         let reason: RouterOsErrorReason = "unreachable";
         const code = String(err.code ?? "");
