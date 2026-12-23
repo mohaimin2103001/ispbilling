@@ -2621,7 +2621,7 @@ export default function ClientProfilePage() {
       )}
       {activeModal === "remoteTunnel" && data && clientId && (
         <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(640px, 95vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" style={{ width: "min(740px, 95vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
               <h3 style={{ margin: 0 }}>
                 🔌 {lang === "bn" ? "রিমোট রাউটার সেশন" : "Remote Router Session"} — {data.client.name}
@@ -2631,7 +2631,8 @@ export default function ClientProfilePage() {
 
             {tunnelData?.activeSession ? (() => {
               const s = tunnelData.activeSession;
-              const portalUrl = `/portal-expire/?pppoe=${encodeURIComponent(data.client.pppoeUsername || data.client.code)}`;
+              const portalPath = `/portal-expire/?pppoe=${encodeURIComponent(data.client.pppoeUsername || data.client.code)}`;
+              const fullPortalUrl = typeof window !== "undefined" ? `${window.location.origin}${portalPath}` : portalPath;
               const proxyUrl = `${API_BASE}/v1/public/remote-tunnel/proxy/${s.sessionToken}/`;
               return (
                 <div style={{ padding: 12, borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface2)", display: "grid", gap: 8, marginBottom: 14 }}>
@@ -2647,14 +2648,36 @@ export default function ClientProfilePage() {
                           : (lang === "bn" ? "Session চলছে" : "Active Tunnel")}
                     </span>
                   </div>
-                  <div style={{ fontSize: 12.5, display: "grid", gap: 4 }}>
+                  <div style={{ fontSize: 12.5, display: "grid", gap: 6 }}>
                     <div>{lang === "bn" ? "অনুরোধকারী" : "Requested By"}: <strong>{s.requestedByName}</strong> ({s.requestedByRole})</div>
-                    <div>Gateway IP: <code>{s.gatewayIp || "—"}</code>{s.routerBrand ? ` · ${s.routerBrand}` : ""}{s.wifiSsid ? ` · Wi-Fi: ${s.wifiSsid}` : ""}</div>
+                    <div>
+                      Gateway IP:{" "}
+                      {s.gatewayIp ? (
+                        <code>{s.gatewayIp}</code>
+                      ) : (
+                        <span style={{ color: "var(--muted)" }}>
+                          {lang === "bn" ? "অপেক্ষমাণ (গ্রাহক Allow করলে দেখাবে)" : "Pending (auto-detected on customer Allow)"}
+                        </span>
+                      )}
+                      {s.routerBrand ? ` · ${s.routerBrand}` : ""}
+                      {s.wifiSsid ? ` · Wi-Fi: ${s.wifiSsid}` : ""}
+                    </div>
                     <div>{lang === "bn" ? "মেয়াদ শেষ" : "Expires At"}: <strong>{formatDateTime(s.expiresAt, lang)}</strong></div>
                     {s.reason && <div>{lang === "bn" ? "কারণ" : "Reason"}: {s.reason}</div>}
-                    <div style={{ color: "var(--muted)" }}>
-                      {lang === "bn" ? "গ্রাহক পোর্টাল লিংক:" : "Customer Consent Portal:"}{" "}
-                      <Link href={portalUrl} target="_blank">{portalUrl}</Link>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span style={{ color: "var(--muted)" }}>{lang === "bn" ? "গ্রাহক পোর্টাল লিংক:" : "Customer Consent URL:"}</span>
+                      <a href={fullPortalUrl} target="_blank" rel="noreferrer" style={{ wordBreak: "break-all" }}>{fullPortalUrl}</a>
+                      <button
+                        type="button"
+                        className="sc-btn"
+                        style={{ padding: "2px 8px", minHeight: 24, fontSize: 11.5 }}
+                        onClick={async () => {
+                          await navigator.clipboard.writeText(fullPortalUrl);
+                          setNotice(lang === "bn" ? "কনসেন্ট লিংক কপি হয়েছে ✓" : "Consent URL copied ✓");
+                        }}
+                      >
+                        📋 {lang === "bn" ? "কপি" : "Copy"}
+                      </button>
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
@@ -2732,27 +2755,27 @@ export default function ClientProfilePage() {
 
             <div>
               <strong style={{ fontSize: 13 }}>{lang === "bn" ? "সেশন হিস্ট্রি (অপরিবর্তনীয় লগ)" : "Session History (Immutable Log)"}</strong>
-              <div className="table-wrap" style={{ marginTop: 6 }}>
-                <table className="tbl">
+              <div style={{ marginTop: 6, border: "1px solid var(--line)", borderRadius: 8, overflow: "hidden" }}>
+                <table className="tbl" style={{ width: "100%", fontSize: 12.5, minWidth: 0 }}>
                   <thead>
                     <tr>
-                      <th>{t(lang, "dateCol")}</th>
-                      <th>{lang === "bn" ? "স্টাফ" : "Staff"}</th>
-                      <th>Gateway</th>
-                      <th>{t(lang, "statusCol")}</th>
-                      <th>{lang === "bn" ? "বন্ধকারী" : "Ended By"}</th>
+                      <th style={{ padding: "7px 8px" }}>{t(lang, "dateCol")}</th>
+                      <th style={{ padding: "7px 8px" }}>{lang === "bn" ? "স্টাফ" : "Staff"}</th>
+                      <th style={{ padding: "7px 8px" }}>Gateway</th>
+                      <th style={{ padding: "7px 8px" }}>{t(lang, "statusCol")}</th>
+                      <th style={{ padding: "7px 8px" }}>{lang === "bn" ? "বন্ধকারী" : "Ended By"}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {(tunnelData?.history ?? []).length === 0 ? (
-                      <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>
+                      <tr><td colSpan={5} style={{ color: "var(--muted)", padding: "8px" }}>{t(lang, "noData")}</td></tr>
                     ) : (tunnelData?.history ?? []).map((h) => (
                       <tr key={h.id}>
-                        <td>{formatDateTime(h.createdAt, lang)}</td>
-                        <td>{h.requestedByName}</td>
-                        <td><code>{h.gatewayIp || "—"}</code></td>
-                        <td><span className={`pill ${h.status === "active" || h.status === "allowed" ? "green" : h.status === "denied" || h.status === "expired" ? "red" : "gray"}`}>{h.status}</span></td>
-                        <td>{h.endedBy || "—"}</td>
+                        <td style={{ padding: "7px 8px", whiteSpace: "nowrap" }}>{formatDateTime(h.createdAt, lang)}</td>
+                        <td style={{ padding: "7px 8px" }}>{h.requestedByName}</td>
+                        <td style={{ padding: "7px 8px" }}><code>{h.gatewayIp || "—"}</code></td>
+                        <td style={{ padding: "7px 8px" }}><span className={`pill ${h.status === "active" || h.status === "allowed" ? "green" : h.status === "denied" || h.status === "expired" ? "red" : "gray"}`}>{h.status}</span></td>
+                        <td style={{ padding: "7px 8px" }}>{h.endedBy || "—"}</td>
                       </tr>
                     ))}
                   </tbody>
