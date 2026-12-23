@@ -3,6 +3,7 @@ import { generateKey } from "@isp/crypto";
 import { pollTenantRouters, seedDemoMerchant, tenantTx } from "@isp/db";
 import { startTestDb } from "../../../packages/db/test/harness.js";
 import { createApp } from "../src/app.js";
+import { createTunnelGateway } from "../src/lib/tunnel-gateway.js";
 
 const kek = generateKey();
 console.log("Starting embedded PostgreSQL & applying migrations...");
@@ -26,6 +27,10 @@ serve({ fetch: app.fetch, port }, (info) => {
   console.log(`Health check: http://localhost:${info.port}/health`);
   console.log(`Demo Merchant login: merchant@autonovaq.test / DemoMerchant!2026`);
   console.log(`Seeded tenantId: ${seed.tenantId}, routerId: ${seed.routerId}, oltId: ${seed.oltId}`);
+});
+
+serve({ fetch: createTunnelGateway({ sql: db.sql }).fetch, port: Number(process.env.TUNNEL_PORT ?? 8788) }, (info) => {
+  console.log(`Router tunnel gateway on http://localhost:${info.port}`);
 });
 
 let polling = false;

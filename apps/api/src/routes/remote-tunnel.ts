@@ -8,11 +8,11 @@ import { z } from "zod";
 import type { AppEnv } from "../context.js";
 import {
   closeTunnelSession,
-  forwardTunnelRequest,
   hasTunnelAgent,
   registerTunnelAgent,
   resolveTunnelReply,
 } from "../lib/tunnel-broker.js";
+import { expireTunnelSession, tunnelOpenUrl } from "../lib/tunnel-gateway.js";
 import { assertClientInScope, requirePermission } from "../middleware.js";
 
 const MAX_CONCURRENT_TENANT_SESSIONS = 10;
@@ -37,7 +37,7 @@ remoteTunnelMerchant.get("/clients/:clientId/sessions", requirePermission("clien
     await assertClientInScope(tx, user, clientId);
     await tx`
       UPDATE remote_router_sessions
-      SET status = 'expired', ended_at = COALESCE(ended_at, now()), ended_by = COALESCE(ended_by, 'expired')
+      SET status = 'expired', ended_at = COALESCE(ended_at, expires_at), ended_by = COALESCE(ended_by, 'expired')
       WHERE client_id = ${clientId} AND status IN ('pending', 'allowed', 'active') AND expires_at <= now()`;
 
     const rows = await tx<{
@@ -71,6 +71,8 @@ remoteTunnelMerchant.get("/clients/:clientId/sessions", requirePermission("clien
 
     const mapped = rows.map((r) => ({
       ...r,
+      // The token opens the router page, so staff without the permission must not receive it.
+      sessionToken: user.permissions.has("clients.remote_router") ? r.sessionToken : "",
       agentConnected: hasTunnelAgent(r.id),
     }));
     const activeSession = mapped.find((r) => r.status === "pending" || r.status === "allowed" || r.status === "active") ?? null;
@@ -97,7 +99,7 @@ remoteTunnelMerchant.post(
       await assertClientInScope(tx, user, clientId);
       await tx`
         UPDATE remote_router_sessions
-        SET status = 'expired', ended_at = COALESCE(ended_at, now()), ended_by = COALESCE(ended_by, 'expired')
+        SET status = 'expired', ended_at = COALESCE(ended_at, expires_at), ended_by = COALESCE(ended_by, 'expired')
         WHERE status IN ('pending', 'allowed', 'active') AND expires_at <= now()`;
 
       const [existing] = await tx<{ id: string }[]>`
@@ -349,6 +351,12 @@ remoteTunnelPublic.get("/:agentToken/agent-stream", async (c) => {
       },
     );
 
+    // The phone lost its network: tell the office side at once instead of letting requests time out.
+    stream.onAbort(() => {
+      closed = true;
+      unregister();
+    });
+
     await stream.writeSSE({
       event: "connected",
       data: JSON.stringify({ sessionId: sess.session_id, gatewayIp: sess.gateway_ip, expiresAt: sess.expires_at }),
@@ -356,12 +364,16 @@ remoteTunnelPublic.get("/:agentToken/agent-stream", async (c) => {
 
     const expiresMs = new Date(sess.expires_at).getTime();
     while (!closed && Date.now() < expiresMs) {
-      await stream.sleep(15_000);
-      if (!closed) {
+      await stream.sleep(Math.min(15_000, Math.max(0, expiresMs - Date.now())));
+      if (!closed && Date.now() < expiresMs) {
         await stream.writeSSE({ event: "ping", data: String(Date.now()) });
       }
     }
     unregister();
+    if (!closed) {
+      await stream.writeSSE({ event: "expired", data: "{}" });
+      await expireTunnelSession(sql, sess.tenant_id, sess.session_id);
+    }
   });
 });
 
@@ -388,73 +400,13 @@ remoteTunnelPublic.post(
   },
 );
 
-remoteTunnelPublic.all("/proxy/:sessionToken/*", async (c) => {
+/** Router pages are served from their own isolated origin (see lib/tunnel-gateway.ts), never from the billing API. */
+remoteTunnelPublic.get("/proxy/:sessionToken/*", async (c) => {
   const sessionToken = c.req.param("sessionToken");
-  const [sess] = await c.get("deps").sql<{
-    session_id: string;
-    status: string;
-    gateway_ip: string | null;
-    expires_at: string;
-  }[]>`SELECT * FROM public_tunnel_by_session_token(${sessionToken})`;
+  const [sess] = await c.get("deps").sql<{ session_id: string }[]>`
+    SELECT session_id FROM public_tunnel_by_session_token(${sessionToken})`;
   if (!sess) return c.text("Remote router session not found", 404);
-  if (new Date(sess.expires_at).getTime() <= Date.now() || (sess.status !== "allowed" && sess.status !== "active")) {
-    return c.text("Remote router session is not active or has expired", 410);
-  }
-  if (!hasTunnelAgent(sess.session_id)) {
-    return c.html(
-      `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Waiting for Tunnel</title></head>
-      <body style="font-family:sans-serif;padding:32px;max-width:520px;margin:auto">
-        <h2>Waiting for Customer App Tunnel…</h2>
-        <p>Customer allowed the session (Gateway: <code>${sess.gateway_ip ?? "auto"}</code>), waiting for the customer app agent stream to connect.</p>
-        <p style="color:#64748b;font-size:13px">Auto-refreshing every 3 seconds…</p>
-      </body></html>`,
-      503,
-    );
-  }
-
-  const prefix = `/v1/public/remote-tunnel/proxy/${sessionToken}`;
-  const url = new URL(c.req.url);
-  const subPath = (url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : "/") || "/";
-  const forwardPath = `${subPath}${url.search}`;
-  const gatewayHost = sess.gateway_ip || "192.168.0.1";
-
-  const headers: Record<string, string> = {};
-  c.req.raw.headers.forEach((v, k) => {
-    const lk = k.toLowerCase();
-    if (lk === "host" || lk === "origin" || lk === "referer" || lk === "content-length" || lk === "connection") return;
-    headers[k] = v;
-  });
-  headers["host"] = gatewayHost;
-  headers["origin"] = `http://${gatewayHost}`;
-  headers["referer"] = `http://${gatewayHost}/`;
-
-  let bodyBase64: string | null = null;
-  if (c.req.method !== "GET" && c.req.method !== "HEAD") {
-    const buf = Buffer.from(await c.req.raw.arrayBuffer());
-    if (buf.length > 0) bodyBase64 = buf.toString("base64");
-  }
-
-  try {
-    const reply = await forwardTunnelRequest(sess.session_id, {
-      method: c.req.method,
-      path: forwardPath,
-      headers,
-      bodyBase64,
-    });
-    const outHeaders = new Headers();
-    for (const [k, v] of Object.entries(reply.headers)) {
-      const lk = k.toLowerCase();
-      if (lk === "transfer-encoding" || lk === "content-length" || lk === "content-encoding") continue;
-      if (lk === "location") {
-        const loc = v.startsWith("/") ? `${prefix}${v}` : v.replace(`http://${gatewayHost}`, prefix);
-        outHeaders.set(k, loc);
-      } else {
-        outHeaders.set(k, v);
-      }
-    }
-    const bodyBuf = Buffer.from(reply.bodyBase64, "base64");
-    return new Response(bodyBuf, { status: reply.status, headers: outHeaders });
-  } catch (ex) {
-    return c.text(ex instanceof Error ? ex.message : "Tunnel proxy failed", 502);
-  }
+  c.header("Cache-Control", "no-store");
+  c.header("Referrer-Policy", "no-referrer");
+  return c.redirect(tunnelOpenUrl(sess.session_id, sessionToken), 302);
 });

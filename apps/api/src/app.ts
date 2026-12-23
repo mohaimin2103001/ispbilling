@@ -14,6 +14,7 @@ import { clearedBilling } from "./routes/cleared-billing.js";
 import { clients } from "./routes/clients.js";
 import { clientsV2 } from "./routes/clients-v2.js";
 import { cti } from "./routes/cti.js";
+import { customerApp } from "./routes/customer-app.js";
 import { dec14Modules } from "./routes/dec14-modules.js";
 import { hooks } from "./routes/hooks.js";
 import { mikrotik } from "./routes/mikrotik.js";
@@ -88,6 +89,7 @@ export function createApp(deps: Deps) {
   merchant.route("/remote-tunnel", remoteTunnelMerchant);
   app.route("/v1/merchant", merchant);
   app.route("/v1/public/remote-tunnel", remoteTunnelPublic);
+  app.route("/v1/customer", customerApp);
 
   // §17 Hosted Expire Page public subscriber lookup + Quick Pay (scoped by PPPoE username + tenant slug)
   app.get("/v1/public/expire-lookup", async (c) => {
