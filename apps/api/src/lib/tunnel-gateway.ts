@@ -57,14 +57,19 @@ export function createTunnelGateway(deps: { sql: Sql }) {
   };
   const isLive = (s: TunnelRow) =>
     new Date(s.expires_at).getTime() > Date.now() && (s.status === "allowed" || s.status === "active");
-  const ended = (c: Context) =>
-    c.html(page("Session ended", "This remote router session has ended or expired. Request a new one from the client profile."), 410);
+  const notLive = (c: Context, s: TunnelRow) => {
+    if (s.status === "pending" && new Date(s.expires_at).getTime() > Date.now()) {
+      return c.html(page("Waiting for the customer", "They have not answered in their app yet. This page opens by itself when they allow it.", true), 503);
+    }
+    if (s.status === "denied") return c.html(page("The customer did not allow it", "Nothing was opened. Call them before you send a new request."), 410);
+    return c.html(page("Session ended", "This remote router session has ended or expired. Request a new one from the client profile."), 410);
+  };
 
   app.get("/__open", async (c) => {
     const token = c.req.query("t") ?? "";
     const s = await find(token);
     if (!s) return c.html(page("Session not found", "Open the router again from the client profile."), 404);
-    if (!isLive(s)) return ended(c);
+    if (!isLive(s)) return notLive(c, s);
     setCookie(c, TOKEN_COOKIE, token, {
       httpOnly: true,
       sameSite: "Lax",
@@ -80,7 +85,7 @@ export function createTunnelGateway(deps: { sql: Sql }) {
   app.all("*", async (c) => {
     const s = await find(getCookie(c, TOKEN_COOKIE));
     if (!s) return c.html(page("Session not found", "Open the router again from the client profile."), 404);
-    if (!isLive(s)) return ended(c);
+    if (!isLive(s)) return notLive(c, s);
     if (!hasTunnelAgent(s.session_id)) {
       return c.html(page("Connecting to the customer's phone", "The customer has allowed this session. This page opens by itself when their app connects.", true), 503);
     }

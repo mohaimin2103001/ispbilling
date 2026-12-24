@@ -249,7 +249,10 @@ describe("remote router tunnel, end to end", () => {
 
     const host = `${sessionLabel(s.id)}.localhost:8788`;
     const open = () => gateway.request(`http://${host}/__open?t=${s.sessionToken}`);
-    expect((await open()).status).toBe(410); // not allowed yet
+    const early = await open();
+    expect(early.status).toBe(503); // not allowed yet: waits, opens nothing, hands out no cookie
+    expect(await early.text()).toContain("Waiting for the customer");
+    expect(early.headers.get("set-cookie")).toBeNull();
     const stranger = await tokenFor("user_vip");
     expect((await call("POST", `/me/remote/${s.id}/allow`, stranger, { gatewayIp: "192.168.0.1" })).status).toBe(404);
     for (const ip of ["8.8.8.8", "127.0.0.1", "192.168.0.999", "169.254.169.254"]) {
