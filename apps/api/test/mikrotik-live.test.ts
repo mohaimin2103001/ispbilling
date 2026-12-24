@@ -312,7 +312,7 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
           name: "Live Test Client",
           phone: "+8801711888777",
           packageId: seed.packageIds[0],
-          expireDate: "2026-12-01",
+          expireDate: "2026-12-01", connectionDate: "2026-11-01",
           routerId,
         },
       });
@@ -357,6 +357,9 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       expect(fake.secrets.some((s) => s.name === "live_test_1")).toBe(false);
 
       // Select Clients: give the last profile a package, then save the picked user with an expiry date
+      for (const [name, comment] of Object.entries({ pick_own: "Rahim / OWN-77", pick_auto: "", pick_taken: "", pick_dup1: "", pick_dup2: "" })) {
+        fake.secrets.push({ ".id": `*${name}`, name, password: "pw", service: "pppoe", profile: "prof-other", comment, disabled: "no" });
+      }
       const pick = { usernames: ["ignored_other"], expiresOn: "2027-01-31" };
       const early = await call("POST", `/v1/merchant/routers/${routerId}/select-clients-import`, { token, body: pick });
       expect(early.json).toMatchObject({ importedCount: 0, skipped: 1 });
@@ -373,6 +376,25 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       const after = await call("GET", `/v1/merchant/routers/${routerId}/sync-preview`, { token });
       expect(after.json.unmappedProfiles).toEqual([]);
 
+      // Client IDs chosen while importing: own ID, automatic ID, an ID that is taken and one given twice
+      const [firstClient] = await db.admin`SELECT code FROM clients WHERE tenant_id = ${seed.tenantId} AND pppoe_username = 'ignored_other'`;
+      const withIds = await call("POST", `/v1/merchant/routers/${routerId}/select-clients-import`, {
+        token,
+        body: {
+          usernames: ["pick_auto", "pick_own", "pick_taken", "pick_dup1", "pick_dup2"],
+          expiresOn: "2027-01-31",
+          codes: { pick_own: " OWN-77 ", pick_auto: "", pick_taken: String(firstClient!.code).toLowerCase(), pick_dup1: "SAME-1", pick_dup2: "same-1" },
+        },
+      });
+      expect(withIds.status).toBe(201);
+      expect(withIds.json).toMatchObject({ importedCount: 2, skipped: 3 });
+      expect(Object.fromEntries(withIds.json.skippedRows.map((r: { pppoeUsername: string; reasonKey: string }) => [r.pppoeUsername, r.reasonKey])))
+        .toEqual({ pick_taken: "code_taken", pick_dup1: "code_duplicate", pick_dup2: "code_duplicate" });
+      const saved2 = await db.admin`SELECT id, pppoe_username::text AS u, code, name FROM clients WHERE tenant_id = ${seed.tenantId} AND pppoe_username::text LIKE 'pick_%' ORDER BY 2`;
+      expect(saved2.map((r) => r.u)).toEqual(["pick_auto", "pick_own"]);
+      expect(saved2[0]!.code).toBeTruthy();
+      expect(saved2[1]).toMatchObject({ code: "OWN-77", name: "Rahim" });
+
       // Milestone 2: One-click create missing profile (prof-20m) + Bulk Push
       const createProf = await call("POST", `/v1/merchant/routers/${routerId}/create-profile`, {
         token,
@@ -381,12 +403,52 @@ describe("MikroTik Live RouterOS API — Owner Acceptance Tests", () => {
       expect(createProf.status).toBe(201);
       expect(fake.profiles.some((p) => p.name === "prof-20m")).toBe(true);
 
-      const bulk = await call("POST", `/v1/merchant/routers/${routerId}/bulk-push`, { token });
+      // Nothing is pushed unless the clients are named
+      const before = JSON.stringify(fake.secrets);
+      expect((await call("POST", `/v1/merchant/routers/${routerId}/bulk-push`, { token })).status).toBe(400);
+      expect((await call("POST", `/v1/merchant/routers/${routerId}/bulk-push`, { token, body: { clientIds: [] } })).status).toBe(400);
+
+      // The check before a push reads only and names every change; it never shows a password
+      const check = await call("POST", `/v1/merchant/routers/${routerId}/push-preview`, { token, body: {} });
+      expect(check.status).toBe(200);
+      const rowOf = (login: string) => check.json.items.find((r: { login: string }) => r.login === login);
+      expect(rowOf("pick_own")).toMatchObject({ action: "same", changes: [], blocked: null, comment: "Rahim / OWN-77", onThisRouter: true });
+      expect(rowOf("pick_auto")).toMatchObject({ action: "update", changes: ["comment"], currentComment: "", comment: `pick_auto / ${saved2[0]!.code}` });
+      expect(Object.keys(rowOf("pick_own")).some((k) => /pw|password/i.test(k))).toBe(false);
+      expect(JSON.stringify(fake.secrets)).toBe(before);
+
+      const bulk = await call("POST", `/v1/merchant/routers/${routerId}/bulk-push`, { token, body: { clientIds: [saved2[0]!.id] } });
       expect(bulk.status).toBe(200);
-      expect(bulk.json.pushed).toBeGreaterThan(0);
+      expect(bulk.json).toMatchObject({ created: 0, updated: 1, pushed: 1, failed: 0 });
+      // Only the picked user changed, and its MikroTik comment is "name / client ID"
+      expect(fake.secrets.find((x) => x.name === "pick_auto")?.comment).toBe(`pick_auto / ${saved2[0]!.code}`);
+      const others = (list: { name: string }[]) => list.filter((x) => x.name !== "pick_auto");
+      expect(others(fake.secrets)).toEqual(others(JSON.parse(before)));
       expect(typeof bulk.json.created).toBe("number");
       expect(typeof bulk.json.skipped).toBe("number");
       expect(typeof bulk.json.failed).toBe("number");
+
+      // Every list takes the same page sizes and sorts on the server, by each column, whole list first
+      const listOf = async (path: string) => {
+        const r = await call("GET", `/v1/merchant/${path}`, { token });
+        expect(r.status, path).toBe(200);
+        return r.json as { items: Record<string, string>[]; total: number; totalPages: number };
+      };
+      const all = await listOf("clients?pageSize=10000&sort=code&dir=asc");
+      expect(all.items.length).toBe(all.total);
+      expect(all.totalPages).toBe(1);
+      const down = await listOf("clients?pageSize=1&sort=pppoe&dir=desc");
+      expect(down.items.length).toBe(1);
+      expect(down.items[0]!.pppoeUsername).toBe(all.items.map((r) => r.pppoeUsername!.toLowerCase()).sort().at(-1));
+      for (const key of ["code", "pppoe", "zone", "package", "bill", "expires", "status", "no;such--column"]) {
+        await listOf(`clients?pageSize=500&dir=desc&sort=${encodeURIComponent(key)}`);
+      }
+      for (const key of ["name", "pppoe", "package", "ip", "mac", "router", "since", "upload", "download", "status", "nope"]) {
+        await listOf(`online?pageSize=500&sort=${key}&dir=desc`);
+      }
+      for (const key of ["pppoe", "name", "ip", "publicIp", "mac", "router", "olt", "started", "ended", "duration", "nope"]) {
+        await listOf(`ip-logs/history?pageSize=500&sort=${key}&dir=desc`);
+      }
 
       // Verify RADIUS endpoints are removed (RouterOS API only)
       const noRadius = await call("GET", "/v1/merchant/radius/nas", { token });

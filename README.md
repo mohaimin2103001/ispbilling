@@ -65,7 +65,7 @@ Automated tests (unit, embedded PostgreSQL integration, and HTTP e2e including l
 
 ### Not built yet
 
-Live MikroTik RouterOS API polling/sync (`apps/api/src/worker.ts`), UDP SNMPv2c OLT 30-min polling, and Outbox Command Queue retry worker run out of the box. Still intentionally excluded or future-phase: Hotspot / RADIUS, IP Pool, 2FA/OTP, Free/standalone Voice SMS, IP Phone/PBX, Live Team Chat, and Native Mobile Apps. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Live MikroTik RouterOS API polling/sync (`apps/api/src/worker.ts`), UDP SNMPv2c OLT 30-min polling, and Outbox Command Queue retry worker run out of the box. Still intentionally excluded or future-phase: RADIUS, IP Pool, 2FA/OTP, Free/standalone Voice SMS, IP Phone/PBX, Live Team Chat, and Native Mobile Apps. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Run locally
 

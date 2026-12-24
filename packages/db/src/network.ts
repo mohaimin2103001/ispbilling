@@ -5,7 +5,6 @@ import {
   detectOnuVendorFromMac,
   diagnoseOltDownCause,
   isWeakOpticalSignal,
-  lookupBangladeshMacVendor,
 } from "@isp/domain";
 import {
   raiseOrUpdateNetworkAlert,
@@ -13,6 +12,7 @@ import {
   resolveOltConnectivityAlert,
 } from "./alerts.js";
 import { appendActivity, enqueue } from "./ledger.js";
+import { markOltOnusUnknown } from "./live-status.js";
 import type { Tx } from "./tenant.js";
 
 /* ───────── Module 4: MikroTik & Sync ───────── */
@@ -169,6 +169,8 @@ export interface RawOnuReading {
   txPowerDbm?: number | null;
   /** customer devices behind the ONU */
   cpeMacs?: string[];
+  /** VLAN of each of those devices, when the OLT says it */
+  cpeVlans?: Record<string, number>;
 }
 
 export interface OltSyncOptions {
@@ -206,6 +208,7 @@ export async function syncOltOnus(
   if (!oltReachable) {
     // Never wipe existing ONUs when OLT is unreachable; record olt_down alert cleanly
     await tx`UPDATE olts SET status = 'offline', last_sync_at = now(), last_sync_status = 'failed' WHERE id = ${oltId}`;
+    await markOltOnusUnknown(tx, oltId);
     await tx`
       INSERT INTO olt_alerts (tenant_id, olt_id, alert_type, message_key, details)
       VALUES (${tenantId}, ${oltId}, 'olt_down', 'olt_pop_down', '{}'::jsonb)`;
@@ -227,10 +230,11 @@ export async function syncOltOnus(
 
   await resolveOltConnectivityAlert(tx, tenantId, oltId);
 
-  const prevOnus = await tx<{ id: string; pon_port: string; onu_index: number; recently_online: boolean }[]>`
-    SELECT id, pon_port, onu_index, COALESCE(last_seen_at > now() - interval '7 days', false) AS recently_online
+  const prevOnus = await tx<{ id: string; pon_port: string; onu_index: number; client_id: string | null; recently_online: boolean }[]>`
+    SELECT id, pon_port, onu_index, client_id, COALESCE(last_seen_at > now() - interval '7 days', false) AS recently_online
     FROM olt_onus WHERE olt_id = ${oltId}`;
   const prevKeys = new Set(prevOnus.map((u) => `${u.pon_port}|${u.onu_index}`));
+  const linkedBefore = new Map(prevOnus.map((u) => [`${u.pon_port}|${u.onu_index}`, u.client_id]));
   const recentlyOnline = new Set(prevOnus.filter((u) => u.recently_online).map((u) => `${u.pon_port}|${u.onu_index}`));
   const nextKeys = new Set(readings.map((r) => `${r.ponPort}|${r.onuIndex}`));
   let newCount = 0;
@@ -258,28 +262,23 @@ export async function syncOltOnus(
   }[]>`
     SELECT id, pppoe_username, mac_address, last_caller_id_mac
     FROM clients
-    WHERE tenant_id = ${tenantId} AND deleted_at IS NULL`;
-  const macToClient = new Map<string, { id: string; source: string }>();
-  const userToClient = new Map<string, string>();
-  for (const c of clientsWithMeta) {
-    userToClient.set(c.pppoe_username.toLowerCase(), c.id);
-    if (c.last_caller_id_mac) {
-      const n = c.last_caller_id_mac.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
-      if (n) macToClient.set(n, { id: c.id, source: "caller_id_mac" });
-    }
-    if (c.mac_address) {
-      const n = c.mac_address.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
-      if (n && !macToClient.has(n)) macToClient.set(n, { id: c.id, source: "mac" });
-    }
-  }
-  const openSessRows = await tx<{ client_id: string | null; mac_address: string | null }[]>`
-    SELECT client_id, mac_address FROM open_sessions WHERE tenant_id = ${tenantId} AND client_id IS NOT NULL AND mac_address IS NOT NULL`;
-  for (const os of openSessRows) {
-    if (os.client_id && os.mac_address) {
-      const n = os.mac_address.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
-      if (n && !macToClient.has(n)) macToClient.set(n, { id: os.client_id, source: "caller_id_mac" });
-    }
-  }
+    WHERE tenant_id = ${tenantId} AND deleted_at IS NULL
+    ORDER BY last_seen_at DESC NULLS LAST`;
+  const macKey = (m: string) => m.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+  const userToClient = new Map(clientsWithMeta.map((c) => [c.pppoe_username.toLowerCase(), c.id]));
+  // Whoever is logged in from a device now owns it; after that, whoever used it last.
+  // null = in use by a MikroTik user who is not in the client list, so nobody else may claim it.
+  const macToClient = new Map<string, { id: string; source: string } | null>();
+  const claim = (mac: string | null, id: string | null, source: string) => {
+    const key = macKey(mac ?? "");
+    if (key && !macToClient.has(key)) macToClient.set(key, id ? { id, source } : null);
+  };
+  const openSessRows = await tx<{ client_id: string | null; mac_address: string }[]>`
+    SELECT client_id, mac_address FROM open_sessions
+    WHERE tenant_id = ${tenantId} AND mac_address IS NOT NULL ORDER BY client_id NULLS LAST, last_seen_at DESC`;
+  for (const s of openSessRows) claim(s.mac_address, s.client_id, "caller_id_mac");
+  for (const c of clientsWithMeta) claim(c.last_caller_id_mac, c.id, "caller_id_mac");
+  for (const c of clientsWithMeta) claim(c.mac_address, c.id, "mac");
 
   // ONUs that left the OLT must not stay "online" for ever.
   if (opts.fullRead && readings.length > 0) {
@@ -304,10 +303,12 @@ export async function syncOltOnus(
     const vendor = macVendor !== "Unknown" ? macVendor : (r.vendorName ?? macVendor);
     const cpeMacs = r.cpeMacs ?? [];
     // Behind a switch there are several devices: prefer the one that belongs to a known client.
-    const knownCpe = cpeMacs.find((m) => macToClient.has(m.replace(/[^0-9a-fA-F]/g, "").toLowerCase()));
+    // With several clients, stay with the one shown before.
+    const before = linkedBefore.get(`${r.ponPort}|${r.onuIndex}`);
+    const ownerOf = (m: string) => macToClient.get(macKey(m)) ?? undefined;
+    const knownCpe = cpeMacs.find((m) => before && ownerOf(m)?.id === before) ?? cpeMacs.find(ownerOf);
     const routerMac = r.routerMac ?? knownCpe ?? cpeMacs[0] ?? null;
-    const effRouterMac = routerMac ?? r.macAddress ?? null;
-    const effRouterVendor = effRouterMac ? lookupBangladeshMacVendor(effRouterMac) : null;
+    const vlan = (routerMac ? r.cpeVlans?.[routerMac] : undefined) ?? r.vlan ?? null;
 
     const ponList = ponGroups.get(r.ponPort) ?? [];
     const ponOnlineCount = ponList.filter((x) => x.status === "online").length;
@@ -331,8 +332,7 @@ export async function syncOltOnus(
             nearestOfflineDistanceMeters: nearestDist,
           });
 
-    const normOnuMac = (effRouterMac ?? "").replace(/[^0-9a-fA-F]/g, "").toLowerCase();
-    const macHit = normOnuMac ? macToClient.get(normOnuMac) : undefined;
+    const macHit = ownerOf(routerMac ?? r.macAddress ?? "");
     const descUserId = r.description ? (userToClient.get(r.description.trim().toLowerCase()) ?? null) : null;
     const autoClientId = macHit?.id ?? descUserId ?? null;
     const autoMatchSource = macHit ? macHit.source : descUserId ? "description" : null;
@@ -341,14 +341,14 @@ export async function syncOltOnus(
       INSERT INTO olt_onus (
         tenant_id, olt_id, pon_port, onu_index, mac_address, serial_number, vendor, vlan, ip_address,
         status, rx_power_dbm, tx_power_dbm, weak_signal, distance_meters, distance_m,
-        voltage_v, temperature_c, onu_model, router_mac, router_vendor, match_source,
+        voltage_v, temperature_c, onu_model, router_mac, match_source,
         last_down_cause, offline_reason, is_extra_user, client_id, last_seen_at, cpe_macs, last_synced_at, updated_at
       )
       VALUES (
         ${tenantId}, ${oltId}, ${r.ponPort}, ${r.onuIndex}, ${r.macAddress ?? null}, ${r.serialNumber ?? null},
-        ${vendor}, ${r.vlan ?? null}, ${r.ipAddress ?? null},
+        ${vendor}, ${vlan}, ${r.ipAddress ?? null},
         ${r.status}, ${rx}, ${txPwr}, ${weak}, ${r.distanceMeters ?? null}, ${r.distanceMeters ?? null},
-        ${r.voltageV ?? null}, ${r.temperatureC ?? null}, ${r.onuModel ?? null}, ${effRouterMac}, ${effRouterVendor},
+        ${r.voltageV ?? null}, ${r.temperatureC ?? null}, ${r.onuModel ?? null}, ${routerMac},
         ${autoMatchSource ?? "unmatched"},
         ${diag ? diag.causeKey : null}, ${r.offlineReason ?? (diag ? diag.causeKey : null)}, ${isExtraUser},
         ${autoClientId}, ${r.status === "online" ? new Date() : null}, ${cpeMacs}, now(), now()
@@ -359,8 +359,11 @@ export async function syncOltOnus(
         vendor = CASE WHEN EXCLUDED.vendor <> 'Unknown' THEN EXCLUDED.vendor ELSE COALESCE(olt_onus.vendor, EXCLUDED.vendor) END,
         vlan = COALESCE(EXCLUDED.vlan, olt_onus.vlan),
         ip_address = COALESCE(EXCLUDED.ip_address, olt_onus.ip_address),
-        client_id = COALESCE(olt_onus.client_id, EXCLUDED.client_id),
-        match_source = CASE WHEN olt_onus.client_id IS NOT NULL THEN COALESCE(olt_onus.match_source, 'manual') ELSE EXCLUDED.match_source END,
+        -- A link made by hand stays. An automatic one follows the router to wherever it is plugged in.
+        client_id = CASE WHEN olt_onus.client_id IS NOT NULL AND COALESCE(olt_onus.match_source, 'manual') = 'manual' THEN olt_onus.client_id
+                         ELSE COALESCE(EXCLUDED.client_id, olt_onus.client_id) END,
+        match_source = CASE WHEN olt_onus.client_id IS NOT NULL AND (EXCLUDED.client_id IS NULL OR COALESCE(olt_onus.match_source, 'manual') = 'manual')
+                            THEN COALESCE(olt_onus.match_source, 'manual') ELSE EXCLUDED.match_source END,
         status = EXCLUDED.status,
         rx_power_dbm = EXCLUDED.rx_power_dbm,
         tx_power_dbm = EXCLUDED.tx_power_dbm,
@@ -371,7 +374,6 @@ export async function syncOltOnus(
         temperature_c = COALESCE(EXCLUDED.temperature_c, olt_onus.temperature_c),
         onu_model = COALESCE(EXCLUDED.onu_model, olt_onus.onu_model),
         router_mac = COALESCE(EXCLUDED.router_mac, olt_onus.router_mac),
-        router_vendor = COALESCE(EXCLUDED.router_vendor, olt_onus.router_vendor),
         last_down_cause = EXCLUDED.last_down_cause,
         offline_reason = EXCLUDED.offline_reason,
         is_extra_user = CASE WHEN EXCLUDED.status = 'online' THEN false ELSE EXCLUDED.is_extra_user END,
@@ -519,6 +521,33 @@ export async function syncOltOnus(
     }
     synced++;
   }
+
+  const liveMacs = readings.filter((r) => r.status === "online").flatMap((r) => r.cpeMacs ?? []);
+  if (opts.fullRead && liveMacs.length > 0) {
+    // A router seen behind one ONU now is no longer behind the dead one it was moved from.
+    await tx`
+      UPDATE olt_onus
+      SET cpe_macs = ARRAY(SELECT m FROM unnest(cpe_macs) AS m WHERE m <> ALL(${liveMacs}::text[])),
+          router_mac = CASE WHEN router_mac = ANY(${liveMacs}::text[]) THEN NULL ELSE router_mac END
+      WHERE tenant_id = ${tenantId} AND status <> 'online'
+        AND (cpe_macs && ${liveMacs}::text[] OR router_mac = ANY(${liveMacs}::text[]))`;
+    await tx`
+      UPDATE olt_onus o
+      SET client_id = NULL, match_source = 'unmatched', router_mac = NULLIF(o.router_mac, upper(c.last_caller_id_mac))
+      FROM clients c
+      WHERE o.tenant_id = ${tenantId} AND c.id = o.client_id AND o.match_source IN ('caller_id_mac', 'mac')
+        AND upper(c.last_caller_id_mac) = ANY(${liveMacs}::text[]) AND upper(c.last_caller_id_mac) <> ALL(o.cpe_macs)`;
+  }
+  // Live sessions show the OLT and PON they come through, also for users who logged in before this OLT was added.
+  await tx`
+    UPDATE open_sessions s
+    SET olt_id = ${oltId}, olt_name = ${olt.name}, pon_port = d.pon_port
+    FROM (
+      SELECT DISTINCT ON (m) m, pon_port FROM olt_onus, unnest(cpe_macs) AS m
+      WHERE olt_id = ${oltId} AND status = 'online' ORDER BY m, last_synced_at DESC
+    ) d
+    WHERE s.tenant_id = ${tenantId} AND upper(s.mac_address) = d.m
+      AND (s.olt_id, s.pon_port) IS DISTINCT FROM (${oltId}::uuid, d.pon_port)`;
 
   for (const ponPort of ponGroups.keys()) {
     if (!alertedFiberPons.has(ponPort)) {

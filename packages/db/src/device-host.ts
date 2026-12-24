@@ -48,3 +48,27 @@ export const deviceLookup: net.LookupFunction = (host, options, cb) => {
 export function checkDeviceHost(host: string): void {
   if (guard && isBlockedAddress(host.replace(/^\[|\]$/g, ""))) throw new DeviceHostError(host);
 }
+
+/* ───────── Addresses of outside companies (SMS, voice): these are on the internet, never on a private network ───────── */
+const privateNets = new net.BlockList();
+for (const [a, p] of [["10.0.0.0", 8], ["172.16.0.0", 12], ["192.168.0.0", 16], ["100.64.0.0", 10], ["192.0.0.0", 24], ["198.18.0.0", 15]] as const) privateNets.addSubnet(a, p, "ipv4");
+for (const [a, p] of [["fc00::", 7], ["64:ff9b::", 96]] as const) privateNets.addSubnet(a, p, "ipv6");
+
+export function isPrivateAddress(ip: string): boolean {
+  const v = net.isIP(ip);
+  return v !== 0 && (isBlockedAddress(ip) || privateNets.check(ip, v === 4 ? "ipv4" : "ipv6"));
+}
+
+export const publicLookup: net.LookupFunction = (host, options, cb) => {
+  dns.lookup(host, options, (err, address, family) => {
+    if (!err && guard) {
+      const list = Array.isArray(address) ? address.map((a) => a.address) : [address as unknown as string];
+      if (list.some(isPrivateAddress)) return cb(new DeviceHostError(host), "", 4);
+    }
+    cb(err, address as never, family);
+  });
+};
+
+export function checkPublicHost(host: string): void {
+  if (guard && isPrivateAddress(host.replace(/^\[|\]$/g, ""))) throw new DeviceHostError(host);
+}

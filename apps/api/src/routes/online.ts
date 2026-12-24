@@ -1,20 +1,37 @@
 import { zValidator } from "@hono/zod-validator";
-import { disconnectClientSession, pollTenantRouters, tenantTx } from "@isp/db";
+import { isResellerRole } from "@isp/authz";
+import { disconnectClientSession, pollTenantRouters, tenantTx, type Tx } from "@isp/db";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import type { AppEnv } from "../context.js";
-import { requirePermission } from "../middleware.js";
+import type { AppEnv, AuthUser } from "../context.js";
+import { orderBy, pageSizeOf } from "../lib/lists.js";
+import { assertClientInScope, requirePermission } from "../middleware.js";
 
 export const online = new Hono<AppEnv>();
+
+const ONLINE_SORT = {
+  name: 'lower("clientName")',
+  pppoe: 'lower("pppoeUsername")',
+  package: 'lower("packageName")',
+  ip: '"assignedIp"::inet',
+  mac: 'upper("macAddress")',
+  router: 'lower("routerName")',
+  since: ['"startedAt"', '"lastSeenAt"'],
+  upload: '"uploadBytes"::numeric',
+  download: '"downloadBytes"::numeric',
+  status: "status",
+};
 
 online.get("/", requirePermission("clients.view"), async (c) => {
   const filterRaw = c.req.query("filter") ?? "all";
   const filter = filterRaw === "online" || filterRaw === "offline" ? filterRaw : "all";
   const q = (c.req.query("q") ?? "").trim();
   const page = Math.max(1, Number.parseInt(c.req.query("page") ?? "1", 10) || 1);
-  const pageSize = Math.min(200, Math.max(1, Number.parseInt(c.req.query("pageSize") ?? "50", 10) || 50));
+  const pageSize = pageSizeOf(c.req.query("pageSize"), 50);
   const offset = (page - 1) * pageSize;
+  const order = orderBy(ONLINE_SORT, c.req.query("sort"), c.req.query("dir"),
+    `CASE status WHEN 'online' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END, "startedAt" DESC NULLS LAST, "clientName" ASC, "rowKey"`);
   const user = c.get("user");
 
   const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
@@ -47,7 +64,7 @@ online.get("/", requirePermission("clients.view"), async (c) => {
           c.name AS client_name,
           c.pppoe_username,
           host(os.assigned_ip) AS assigned_ip,
-          COALESCE(os.mac_address, c.mac_address, '') AS mac_address,
+          COALESCE(os.mac_address, c.last_caller_id_mac, c.mac_address, '') AS mac_address,
           CASE
             WHEN r.poll_reachable IS FALSE THEN 'unknown'
             WHEN os.id IS NOT NULL THEN 'online'
@@ -81,6 +98,8 @@ online.get("/", requirePermission("clients.view"), async (c) => {
       macAddress: string | null;
       routerId: string | null;
       routerName: string | null;
+      oltName: string | null;
+      ponPort: string | null;
       startedAt: Date | null;
       lastSeenAt: Date | null;
       uploadBytes: string;
@@ -106,9 +125,9 @@ online.get("/", requirePermission("clients.view"), async (c) => {
           c.pppoe_username::text AS "pppoeUsername",
           p.name AS "packageName",
           host(os.assigned_ip) AS "assignedIp",
-          COALESCE(os.mac_address, c.mac_address) AS "macAddress",
+          COALESCE(os.mac_address, c.last_caller_id_mac, c.mac_address) AS "macAddress",
           COALESCE(os.router_id, c.router_id) AS "routerId",
-          r.name AS "routerName",
+          r.name AS "routerName", os.olt_name AS "oltName", os.pon_port AS "ponPort",
           os.started_at AS "startedAt",
           COALESCE(os.last_seen_at, c.last_seen_at, c.last_logout_at) AS "lastSeenAt",
           COALESCE(os.upload_bytes, 0)::text AS "uploadBytes",
@@ -138,10 +157,7 @@ online.get("/", requirePermission("clients.view"), async (c) => {
           OR COALESCE("assignedIp", '') ILIKE ${like}
           OR COALESCE("macAddress", '') ILIKE ${like}
         )
-      ORDER BY
-        CASE status WHEN 'online' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END,
-        "startedAt" DESC NULLS LAST,
-        "clientName" ASC
+      ORDER BY ${tx.unsafe(order)}
       LIMIT ${pageSize} OFFSET ${offset}`;
 
     const total = Number(tot?.total ?? 0);
@@ -171,6 +187,15 @@ const sessionActionSchema = z
     message: "sessionId or clientId is required",
   });
 
+/** A session may be named by its own id or by the client: both must be this user's. */
+async function assertSessionInScope(tx: Tx, user: AuthUser, b: { sessionId?: number | undefined; clientId?: string | undefined }) {
+  if (b.clientId) await assertClientInScope(tx, user, b.clientId);
+  if (!b.sessionId) return;
+  const [s] = await tx<{ client_id: string | null }[]>`SELECT client_id FROM open_sessions WHERE id = ${b.sessionId}`;
+  if (s?.client_id) await assertClientInScope(tx, user, s.client_id);
+  else if (s && isResellerRole(user.role)) throw new HTTPException(404, { message: "Active session not found" });
+}
+
 online.post(
   "/disconnect",
   requirePermission("clients.session_clear"),
@@ -179,15 +204,17 @@ online.post(
     const user = c.get("user");
     const b = c.req.valid("json");
     try {
-      const res = await tenantTx(c.get("deps").sql, user, (tx) =>
-        disconnectClientSession(tx, user.tenantId, user.userId, c.get("deps").kek, {
+      const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+        await assertSessionInScope(tx, user, b);
+        return disconnectClientSession(tx, user.tenantId, user.userId, c.get("deps").kek, {
           sessionId: b.sessionId,
           clientId: b.clientId,
           mode: "disconnect",
-        }),
-      );
+        });
+      });
       return c.json(res);
     } catch (e) {
+      if (e instanceof HTTPException) throw e;
       if (e instanceof Error && e.message === "active_session_not_found") {
         throw new HTTPException(404, { message: "Active session not found" });
       }
@@ -203,19 +230,21 @@ online.post(
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
-    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
-      disconnectClientSession(tx, user.tenantId, user.userId, c.get("deps").kek, {
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertSessionInScope(tx, user, b);
+      return disconnectClientSession(tx, user.tenantId, user.userId, c.get("deps").kek, {
         sessionId: b.sessionId,
         clientId: b.clientId,
         mode: "session_clear",
-      }),
-    );
+      });
+    });
     return c.json(res);
   },
 );
 
 online.post("/poll", requirePermission("mikrotik.sync"), async (c) => {
   const user = c.get("user");
+  if (isResellerRole(user.role)) throw new HTTPException(403, { message: "Forbidden: not available for resellers" });
   const results = await tenantTx(c.get("deps").sql, user, (tx) =>
     pollTenantRouters(tx, user.tenantId, c.get("deps").kek),
   );

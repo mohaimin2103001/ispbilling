@@ -1,10 +1,15 @@
 "use client";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ClientBulkBar, PickPage, PickRow, usePicks } from "../../components/ClientBulkBar";
 import { QrCodeSvg } from "../../components/QrCodeSvg";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
-import { t } from "../../lib/i18n";
+import { downloadCsv } from "../../lib/csv";
+import { errText } from "../../lib/errors";
+import { t, tf } from "../../lib/i18n";
+import { TableBox, useTableRows } from "../../components/TableBox";
 
 interface RankRow {
   clientId: string;
@@ -34,13 +39,23 @@ interface WinBackRow {
 }
 
 export default function VouchersAndRankingPage() {
-  const { lang } = useAppShell();
+  const { lang, me } = useAppShell();
   const [tab, setTab] = useState<"ranking" | "winback" | "issue" | "printed" | "referrals" | "locks">("ranking");
   const [ranks, setRanks] = useState<RankRow[]>([]);
   const [winBack, setWinBack] = useState<WinBackRow[]>([]);
   const [batches, setBatches] = useState<any>({ batches: [], vouchers: [], locks: [] });
   const [referrals, setReferrals] = useState<any[]>([]);
-  const [pickedIds, setPickedIds] = useState<string[]>([]);
+  const picks = usePicks();
+  const pickedIds = [...picks.ids];
+  const [list, setList] = useState<"ranking" | "winback">("ranking");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
+  const rankTable = useTableRows(ranks, {
+    code: (r) => r.code, name: (r) => r.name, login: (r) => r.pppoeUsername, score: (r) => r.score, band: (r) => r.band, tickets: (r) => r.tickets90d,
+  });
+  const backTable = useTableRows(winBack, {
+    code: (r) => r.code, name: (r) => r.name, login: (r) => r.pppoeUsername, phone: (r) => r.phone, expires: (r) => r.expiresOn, days: (r) => r.daysAgo, status: (r) => r.status,
+  });
 
   // Issue form
   const [kind, setKind] = useState<"pppoe_offer" | "printed">("pppoe_offer");
@@ -70,29 +85,45 @@ export default function VouchersAndRankingPage() {
 
   useEffect(() => { load(); }, [load]);
 
-  const togglePick = (id: string) =>
-    setPickedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  /** Ticks made in one list do not carry over to the other. */
+  const openList = (next: "ranking" | "winback") => {
+    if (next !== list) {
+      picks.set([]);
+      setList(next);
+    }
+    setTab(next);
+  };
 
   async function submitIssue(e: FormEvent) {
     e.preventDefault();
     setNotice(null);
-    const res = await api<{ issuedCount: number; skippedRotation: string[]; vouchers: typeof issuedOnce }>("/v1/merchant/vouchers/issue", {
-      method: "POST",
-      json: {
-        kind,
-        title,
-        offerText: offerText || undefined,
-        discountType,
-        discountValueTakaOrPct: Number(discountVal),
-        validityDays: kind === "printed" ? 365 : Number(validityDays || 15),
-        clientIds: kind === "pppoe_offer" ? pickedIds : undefined,
-        quantity: kind === "printed" ? Number(qty || 10) : undefined,
-      },
-    });
-    setIssuedOnce(res.vouchers ?? []);
-    setLastIssuedMeta({ title, discountType, discountVal });
-    setNotice(`${t(lang, "savedMsg")} (${formatNum(res.issuedCount, lang)} · ${formatNum(res.skippedRotation.length, lang)})`);
-    load();
+    setErr(null);
+    setBusy(true);
+    try {
+      const res = await api<{ issuedCount: number; skippedRotation: string[]; vouchers: typeof issuedOnce }>("/v1/merchant/vouchers/issue", {
+        method: "POST",
+        json: {
+          kind,
+          title,
+          offerText: offerText || undefined,
+          discountType,
+          discountValueTakaOrPct: Number(discountVal),
+          validityDays: kind === "printed" ? 365 : Number(validityDays || 15),
+          clientIds: kind === "pppoe_offer" ? pickedIds : undefined,
+          quantity: kind === "printed" ? Number(qty || 10) : undefined,
+        },
+      });
+      setIssuedOnce(res.vouchers ?? []);
+      setLastIssuedMeta({ title, discountType, discountVal });
+      const n = formatNum(res.issuedCount, lang);
+      setNotice(kind === "printed" ? `${t(lang, "savedMsg")} (${n})` : tf(lang, "vch_issued", { n, s: formatNum(res.skippedRotation.length, lang) }));
+      if (kind === "pppoe_offer") picks.set([]);
+      load();
+    } catch (ex) {
+      setErr(ex);
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -100,45 +131,64 @@ export default function VouchersAndRankingPage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
         <h2 style={{ margin: 0 }}>{t(lang, "vouchersNav")}</h2>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          <button type="button" className={`sc-btn ${tab === "ranking" ? "primary" : ""}`} onClick={() => setTab("ranking")}>{t(lang, "clientRankingTitle")}</button>
-          <button type="button" className={`sc-btn ${tab === "winback" ? "primary" : ""}`} onClick={() => setTab("winback")}>
+          <button type="button" className={`sc-btn ${tab === "ranking" ? "primary" : ""}`} onClick={() => openList("ranking")}>{t(lang, "clientRankingTitle")}</button>
+          <button type="button" className={`sc-btn ${tab === "winback" ? "primary" : ""}`} onClick={() => openList("winback")}>
             {t(lang, "winBackTabTitle")} ({formatNum(winBack.length, lang)})
           </button>
           <button type="button" className={`sc-btn ${tab === "issue" ? "primary" : ""}`} onClick={() => { setKind("pppoe_offer"); setTab("issue"); }}>{t(lang, "pppoeOfferIssueBtn")}</button>
           <button type="button" className={`sc-btn ${tab === "printed" ? "primary" : ""}`} onClick={() => { setKind("printed"); setTab("printed"); }}>{t(lang, "bearerPrintedBtn")}</button>
           <button type="button" className={`sc-btn ${tab === "referrals" ? "primary" : ""}`} onClick={() => setTab("referrals")}>{t(lang, "referralsTitle")}</button>
           <button type="button" className={`sc-btn ${tab === "locks" ? "primary" : ""}`} onClick={() => setTab("locks")}>{t(lang, "lockedClientsTitle")} ({formatNum(batches.locks.length, lang)})</button>
+          {(me?.role === "merchant" || me?.permissions.includes("settings.manage")) && <SectionTrash section="vouchers" lang={lang} onRestored={load} />}
         </div>
       </div>
 
       {notice && <div className="notice" style={{ marginBottom: 12 }}>{notice}</div>}
+      {err !== null && <div className="error" role="alert" style={{ marginBottom: 12 }}>{errText(lang, err)}</div>}
 
       {tab === "ranking" && (
         <div className="card">
           <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <button type="button" className="sc-btn" onClick={() => setPickedIds(ranks.filter((r) => r.score !== null).slice(0, 10).map((r) => r.clientId))}>{t(lang, "top10Btn")}</button>
-            <button type="button" className="sc-btn" onClick={() => setPickedIds(ranks.filter((r) => r.score !== null).slice(0, 30).map((r) => r.clientId))}>{t(lang, "top30Btn")}</button>
+            <button type="button" className="sc-btn" onClick={() => picks.set(ranks.filter((r) => r.score !== null).slice(0, 10).map((r) => r.clientId))}>{t(lang, "top10Btn")}</button>
+            <button type="button" className="sc-btn" onClick={() => picks.set(ranks.filter((r) => r.score !== null).slice(0, 30).map((r) => r.clientId))}>{t(lang, "top30Btn")}</button>
             <button type="button" className="sc-btn primary" disabled={pickedIds.length === 0} onClick={() => { setKind("pppoe_offer"); setTab("issue"); }}>
               {t(lang, "pppoeOfferIssueBtn")} ({formatNum(pickedIds.length, lang)})
             </button>
           </div>
-          <div className="table-wrap">
+          <TableBox
+            pager={rankTable.pager}
+            sort={rankTable.sort}
+            left={
+              <ClientBulkBar
+                picks={picks}
+                allIds={ranks.map((r) => r.clientId)}
+                onDone={load}
+                onExport={() => downloadCsv("client-ranking", [
+                  [t(lang, "clientIdCol"), t(lang, "nameCol"), "PPPoE", t(lang, "packageCol"), t(lang, "scoreCol"), t(lang, "bandCol"), t(lang, "tickets90dCol")],
+                  ...ranks.filter((r) => picks.ids.has(r.clientId)).map((r) => [
+                    r.code, r.name, r.pppoeUsername, r.packageName, r.score,
+                    r.band === "insufficient_data" ? t(lang, "insufficientDataLabel") : formatStatusLabel(r.band, lang), r.tickets90d,
+                  ]),
+                ])}
+              />
+            }
+          >
             <table>
               <thead>
                 <tr>
-                  <th>{t(lang, "pickCol")}</th>
-                  <th>{t(lang, "clientIdCol")}</th>
-                  <th>{t(lang, "nameCol")}</th>
-                  <th>PPPoE</th>
-                  <th>{t(lang, "scoreCol")}</th>
-                  <th>{t(lang, "bandCol")}</th>
-                  <th>{t(lang, "tickets90dCol")}</th>
+                  <th><PickPage picks={picks} ids={rankTable.shown.map((r) => r.clientId)} /></th>
+                  <th data-key="code">{t(lang, "clientIdCol")}</th>
+                  <th data-key="name">{t(lang, "nameCol")}</th>
+                  <th data-key="login">PPPoE</th>
+                  <th data-key="score">{t(lang, "scoreCol")}</th>
+                  <th data-key="band">{t(lang, "bandCol")}</th>
+                  <th data-key="tickets">{t(lang, "tickets90dCol")}</th>
                 </tr>
               </thead>
               <tbody>
-                {ranks.map((r) => (
+                {rankTable.shown.map((r) => (
                   <tr key={r.clientId}>
-                    <td><input type="checkbox" checked={pickedIds.includes(r.clientId)} onChange={() => togglePick(r.clientId)} /></td>
+                    <td><PickRow picks={picks} id={r.clientId} label={r.name} /></td>
                     <td>{formatNum(r.code, lang)}</td>
                     <td>{r.name}</td>
                     <td><code>{r.pppoeUsername}</code></td>
@@ -157,7 +207,7 @@ export default function VouchersAndRankingPage() {
                 {ranks.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -178,24 +228,40 @@ export default function VouchersAndRankingPage() {
               {t(lang, "issueWinBackOfferBtn")} ({formatNum(pickedIds.length, lang)})
             </button>
           </div>
-          <div className="table-wrap">
+          <TableBox
+            pager={backTable.pager}
+            sort={backTable.sort}
+            left={
+              <ClientBulkBar
+                picks={picks}
+                allIds={winBack.map((r) => r.clientId)}
+                onDone={load}
+                onExport={() => downloadCsv("win-back", [
+                  [t(lang, "clientIdCol"), t(lang, "nameCol"), "PPPoE", t(lang, "phone"), t(lang, "packageCol"), t(lang, "expireCol"), t(lang, "daysAgoCol"), t(lang, "dueAmountCol"), t(lang, "statusCol")],
+                  ...winBack.filter((r) => picks.ids.has(r.clientId)).map((r) => [
+                    r.code, r.name, r.pppoeUsername, r.phone, r.packageName, r.expiresOn, r.daysAgo, Number(r.duePaisa) / 100, formatStatusLabel(r.status, lang),
+                  ]),
+                ])}
+              />
+            }
+          >
             <table>
               <thead>
                 <tr>
-                  <th>{t(lang, "pickCol")}</th>
-                  <th>{t(lang, "clientIdCol")}</th>
-                  <th>{t(lang, "nameCol")}</th>
-                  <th>PPPoE</th>
-                  <th>{t(lang, "phone")}</th>
-                  <th>{t(lang, "expireCol")}</th>
-                  <th>{t(lang, "daysAgoCol")}</th>
-                  <th>{t(lang, "statusCol")}</th>
+                  <th><PickPage picks={picks} ids={backTable.shown.map((r) => r.clientId)} /></th>
+                  <th data-key="code">{t(lang, "clientIdCol")}</th>
+                  <th data-key="name">{t(lang, "nameCol")}</th>
+                  <th data-key="login">PPPoE</th>
+                  <th data-key="phone">{t(lang, "phone")}</th>
+                  <th data-key="expires">{t(lang, "expireCol")}</th>
+                  <th data-key="days">{t(lang, "daysAgoCol")}</th>
+                  <th data-key="status">{t(lang, "statusCol")}</th>
                 </tr>
               </thead>
               <tbody>
-                {winBack.map((wb) => (
+                {backTable.shown.map((wb) => (
                   <tr key={wb.clientId}>
-                    <td><input type="checkbox" checked={pickedIds.includes(wb.clientId)} onChange={() => togglePick(wb.clientId)} /></td>
+                    <td><PickRow picks={picks} id={wb.clientId} label={wb.name} /></td>
                     <td>{formatNum(wb.code, lang)}</td>
                     <td>{wb.name}</td>
                     <td><code>{wb.pppoeUsername}</code></td>
@@ -208,7 +274,7 @@ export default function VouchersAndRankingPage() {
                 {winBack.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -239,7 +305,7 @@ export default function VouchersAndRankingPage() {
                 </label>
               )}
             </div>
-            <button type="submit" className="sc-btn primary" disabled={kind === "pppoe_offer" && pickedIds.length === 0}>
+            <button type="submit" className="sc-btn primary" disabled={busy || (kind === "pppoe_offer" && pickedIds.length === 0)}>
               {kind === "printed" ? t(lang, "bearerPrintedBtn") : `${t(lang, "pppoeOfferIssueBtn")} (${formatNum(pickedIds.length, lang)})`}
             </button>
           </form>
@@ -272,7 +338,7 @@ export default function VouchersAndRankingPage() {
             </div>
           )}
 
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -298,7 +364,7 @@ export default function VouchersAndRankingPage() {
                 {batches.vouchers.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -332,7 +398,7 @@ export default function VouchersAndRankingPage() {
             </div>
             <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
           </form>
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead><tr><th>{t(lang, "referrerClientLabel")}</th><th>{t(lang, "referredClientLabel")}</th><th>{t(lang, "requestedCol")}</th><th>{t(lang, "awardedAdvanceCol")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
               <tbody>
@@ -348,19 +414,19 @@ export default function VouchersAndRankingPage() {
                 {referrals.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
       {tab === "locks" && (
-        <div className="table-wrap">
+        <TableBox>
           <table>
             <thead><tr><th>{t(lang, "clientIdCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "failedAttemptsCol")}</th><th>{t(lang, "actionsCol")}</th></tr></thead>
             <tbody>
               {batches.locks.map((l: any) => (
                 <tr key={l.clientId}>
                   <td>{formatNum(l.code, lang)}</td>
-                  <td>{l.name}</td>
+                  <td>{l.clientName}</td>
                   <td><code>{l.pppoeUsername}</code></td>
                   <td>{formatNum(l.failedAttempts, lang)}</td>
                   <td>
@@ -373,7 +439,7 @@ export default function VouchersAndRankingPage() {
               {batches.locks.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       )}
     </Shell>
   );

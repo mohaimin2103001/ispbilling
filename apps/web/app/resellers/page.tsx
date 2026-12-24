@@ -1,67 +1,21 @@
 "use client";
 import { floatMenu } from "../../lib/floatMenu";
-import { Icon } from "../../components/Icon";
-import { formatDisplayDate, formatMoney, formatNum } from "../../lib/format";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { CopyIdField } from "../../components/CopyIdBadge";
+import { formatDisplayDate, formatMoney, formatNum, formatPercent } from "../../lib/format";
+import { useCallback, useEffect, useState } from "react";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { t } from "../../lib/i18n";
-
-interface ResellerItem {
-  id: string;
-  name: string;
-  email: string;
-  role: string;
-  parentUserId?: string | null;
-  billingModel: string;
-  maxExtendDays: number;
-  maxDiscountPaisa: number;
-  freeLineLimit: number;
-  clientCount: number;
-  balancePaisa: number;
-  panelStatus: string;
-  joinDate?: string | null;
-  nextInvoiceDate?: string | null;
-  extendedUntil?: string | null;
-  monthlyFeePaisa?: number;
-  phone?: string | null;
-  address?: string | null;
-  nidNumber?: string | null;
-  docNid?: boolean;
-  docTradeLicense?: boolean;
-  docPhoto?: boolean;
-  permEdit?: boolean;
-  permProfile?: boolean;
-  permBillingReports?: boolean;
-  permClients?: boolean;
-  permClientTransfer?: boolean;
-  permLoginAs?: boolean;
-  permCanAddOlt?: boolean;
-  useOwnGateway?: boolean;
-  hasOwnMikrotik?: boolean;
-  permMikrotikAdd?: boolean;
-  isMacPartner?: boolean;
-  permCustomClientId?: boolean;
-  clientIdCustomName?: string | null;
-  clientIdStart?: string | null;
-  clientIdPrefix?: string | null;
-  promiseDays?: number;
-  allowedRouterId?: string | null;
-  allowedPackageIds?: string[];
-  allowedOltIds?: string[];
-}
+import { t, tf } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
+import { errText } from "../../lib/errors";
+import { ResellerForm } from "./ResellerForm";
+import type { ResellerItem } from "./types";
 
 export default function ResellersPage() {
   const [items, setItems] = useState<ResellerItem[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [routers, setRouters] = useState<{ id: string; name: string }[]>([]);
-  const [packages, setPackages] = useState<{ id: string; name: string; pricePaisa: number; routerId?: string | null; routerIds?: string[] }[]>([]);
-  const [olts, setOlts] = useState<{ id: string; name: string }[]>([]);
-
-  // Create / Edit Reseller Modal
-  const [showForm, setShowForm] = useState(false);
+  /** The form: a new reseller, one under `parent`, or `editing`. */
+  const [form, setForm] = useState<{ editing: ResellerItem | null; parent: ResellerItem | null } | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [openMenuUp, setOpenMenuUp] = useState(false);
 
@@ -74,44 +28,6 @@ export default function ResellersPage() {
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [openMenuId]);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [parentId, setParentId] = useState<string | null>(null);
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [showResPass, setShowResPass] = useState(false);
-  const [phone, setPhone] = useState("");
-  const [address, setAddress] = useState("");
-  const [nidNumber, setNidNumber] = useState("");
-  const [maxExtendDays, setMaxExtendDays] = useState(3);
-  const [freeLineLimit, setFreeLineLimit] = useState(5);
-  const [maxDiscountTaka, setMaxDiscountTaka] = useState(0);
-
-  // Documents Checklist (Point 37)
-  const [docNid, setDocNid] = useState(false);
-  const [docTradeLicense, setDocTradeLicense] = useState(false);
-  const [docPhoto, setDocPhoto] = useState(false);
-
-  // Permissions (Points 38–41)
-  const [permEdit, setPermEdit] = useState(true);
-  const [permProfile, setPermProfile] = useState(true);
-  const [permBillingReports, setPermBillingReports] = useState(true);
-  const [permClients, setPermClients] = useState(true);
-  const [permClientTransfer, setPermClientTransfer] = useState(false);
-  const [permLoginAs, setPermLoginAs] = useState(true);
-  const [permCanAddOlt, setPermCanAddOlt] = useState(true);
-  const [useOwnGateway, setUseOwnGateway] = useState(false);
-  const [hasOwnMikrotik, setHasOwnMikrotik] = useState(false);
-  const [permMikrotikAdd, setPermMikrotikAdd] = useState(false);
-  const [isMacPartner, setIsMacPartner] = useState(false);
-  const [permCustomClientId, setPermCustomClientId] = useState(false);
-  const [clientIdCustomName, setClientIdCustomName] = useState("");
-  const [clientIdStart, setClientIdStart] = useState("100");
-  const [promiseDays, setPromiseDays] = useState(0);
-  const [allowedRouterId, setAllowedRouterId] = useState("");
-  const [allowedPackageIds, setAllowedPackageIds] = useState<string[]>([]);
-  const [allowedOltIds, setAllowedOltIds] = useState<string[]>([]);
-
   // Collect Payment Modal (Point 44: shares live balance with Billing Reseller Due)
   const [payRow, setPayRow] = useState<ResellerItem | null>(null);
   const [payAmt, setPayAmt] = useState("");
@@ -141,112 +57,42 @@ export default function ResellersPage() {
   }[]>([]);
 
   const load = useCallback(() => {
-    if (!me || me.role === "reseller" || me.role === "sub_reseller" || me.role === "retailer" || (me.role !== "merchant" && !me.permissions.includes("resellers.view"))) {
+    if (!me || me.role === "sub_reseller" || me.role === "retailer" || (me.role !== "merchant" && !me.permissions.includes("resellers.view"))) {
       return;
     }
     api<{ items: ResellerItem[] }>("/v1/merchant/resellers").then((r) => setItems(r.items)).catch(() => {});
     api<{ items: typeof csvPending }>("/v1/merchant/reseller-csv-pending").then((r) => setCsvPending(r.items ?? [])).catch(() => {});
-    api<{ routers: typeof routers; packages: typeof packages; olts: typeof olts }>("/v1/merchant/resellers/eligible-packages")
-      .then((d) => { setRouters(d.routers); setPackages(d.packages); setOlts(d.olts); })
-      .catch(() => {});
   }, [me]);
 
   useEffect(() => { load(); }, [load]);
 
-  const openCreate = (pId: string | null = null) => {
-    setEditingId(null);
-    setParentId(pId);
-    setName(""); setEmail(""); setPassword(""); setPhone(""); setAddress(""); setNidNumber("");
-    setMaxExtendDays(3); setFreeLineLimit(5); setMaxDiscountTaka(0);
-    setDocNid(false); setDocTradeLicense(false); setDocPhoto(false);
-    setPermEdit(true); setPermProfile(true); setPermBillingReports(true); setPermClients(true);
-    setPermClientTransfer(false); setPermLoginAs(true); setPermCanAddOlt(true);
-    setUseOwnGateway(false); setHasOwnMikrotik(false); setPermMikrotikAdd(false);
-    setIsMacPartner(false); setPermCustomClientId(false); setClientIdCustomName(""); setClientIdStart("100"); setPromiseDays(0);
-    setAllowedRouterId(""); setAllowedPackageIds([]); setAllowedOltIds([]);
-    setErr(null);
-    setShowForm(true);
-  };
+  const isMerchant = me?.role === "merchant";
+  const canManage = isMerchant || !!me?.permissions.includes("resellers.manage");
+  /** A reseller sees itself and its sub-resellers here, and can add one. */
+  const asReseller = me?.role === "reseller";
 
-  const openEdit = (r: ResellerItem) => {
-    setEditingId(r.id);
-    setParentId(r.parentUserId ?? null);
-    setName(r.name); setEmail(r.email); setPassword(""); setPhone(r.phone ?? ""); setAddress(r.address ?? ""); setNidNumber(r.nidNumber ?? "");
-    setMaxExtendDays(Math.min(5, r.maxExtendDays ?? 3)); setPromiseDays(r.promiseDays ?? 0);
-    setFreeLineLimit(r.freeLineLimit ?? 5); setMaxDiscountTaka(Math.round((r.maxDiscountPaisa || 0) / 100));
-    setDocNid(!!r.docNid); setDocTradeLicense(!!r.docTradeLicense); setDocPhoto(!!r.docPhoto);
-    setPermEdit(r.permEdit ?? true); setPermProfile(r.permProfile ?? true); setPermBillingReports(r.permBillingReports ?? true);
-    setPermClients(r.permClients ?? true); setPermClientTransfer(!!r.permClientTransfer); setPermLoginAs(r.permLoginAs ?? true);
-    setPermCanAddOlt(r.permCanAddOlt ?? true); setUseOwnGateway(!!r.useOwnGateway);
-    setHasOwnMikrotik(!!r.hasOwnMikrotik); setPermMikrotikAdd(!!r.permMikrotikAdd);
-    setIsMacPartner(!!r.isMacPartner); setPermCustomClientId(!!r.permCustomClientId);
-    setClientIdCustomName(r.clientIdCustomName ?? ""); setClientIdStart(r.clientIdStart ?? "100");
-    setAllowedRouterId(r.allowedRouterId ?? "");
-    setAllowedPackageIds(r.allowedPackageIds ?? []);
-    setAllowedOltIds(r.allowedOltIds ?? []);
-    setErr(null);
-    setShowForm(true);
-  };
-
-  const submitForm = async (e: FormEvent) => {
-    e.preventDefault();
+  const toTrash = async (r: ResellerItem) => {
+    if (!window.confirm(tf(lang, "rs_toTrashAsk", { n: r.name }))) return;
     setErr(null);
     try {
-      const payload = {
-        name,
-        phone: phone || null,
-        address: address || null,
-        nidNumber: nidNumber || null,
-        maxExtendDays: Math.min(5, Math.max(0, maxExtendDays)),
-        promiseDays: Math.min(maxExtendDays, Math.max(0, promiseDays)),
-        freeLineLimit: Math.min(5, Math.max(0, freeLineLimit)),
-        maxDiscountTaka,
-        docNid, docTradeLicense, docPhoto,
-        permEdit, permProfile, permBillingReports, permClients,
-        permClientTransfer, permLoginAs, permCanAddOlt, useOwnGateway,
-        hasOwnMikrotik, permMikrotikAdd: hasOwnMikrotik ? true : permMikrotikAdd,
-        isMacPartner,
-        permCustomClientId,
-        clientIdCustomName: clientIdCustomName || null,
-        clientIdStart: clientIdStart || null,
-        allowedRouterId: allowedRouterId || null,
-        allowedPackageIds: hasOwnMikrotik ? [] : allowedPackageIds,
-        allowedOltIds,
-      };
-      if (editingId) {
-        await api(`/v1/merchant/resellers/${editingId}`, { method: "PATCH", json: payload });
-        setMsg(`${name}: ${t(lang, "updatedMsg")} ✓`);
-      } else {
-        const parentRow = parentId ? items.find((x) => x.id === parentId) : null;
-        const childRole = !parentId ? "reseller" : parentRow?.role === "sub_reseller" ? "retailer" : "sub_reseller";
-        await api("/v1/merchant/resellers", {
-          method: "POST",
-          json: { ...payload, email, password, role: childRole, parentUserId: parentId },
-        });
-        setMsg(`${name}: ${t(lang, "createdMsg")} ✓`);
-      }
-      setShowForm(false);
+      await api(`/v1/merchant/resellers/${r.id}`, { method: "DELETE" });
+      setMsg(tf(lang, "rs_trashed", { n: r.name }));
       load();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+    } catch (e) {
+      setErr(errText(lang, e));
     }
   };
+  const rateText = (r: ResellerItem) => {
+    const p = formatPercent(r.sharePercent, lang);
+    if (r.shareMode === "package") return tf(lang, "rs_ratePackage", { n: formatNum(r.packageRates.length, lang) });
+    return r.shareMode === "global" ? tf(lang, "rs_rateGlobal", { p }) : r.shareMode === "collection" ? tf(lang, "rs_rateCollection", { p }) : t(lang, "rs_modeNone");
+  };
 
-  const directResellers = items.filter((r) => !r.parentUserId);
+  const directResellers = items.filter((r) => !r.parentUserId || !items.some((x) => x.id === r.parentUserId));
   const subMap = new Map<string, ResellerItem[]>();
   for (const r of items) {
     if (r.parentUserId) subMap.set(r.parentUserId, [...(subMap.get(r.parentUserId) ?? []), r]);
   }
-  const pkgMatchesRouter = (p: { routerId?: string | null; routerIds?: string[] }, rId: string) =>
-    p.routerIds && p.routerIds.length > 0 ? p.routerIds.includes(rId) : p.routerId === rId;
-  const filteredRouterPackages = allowedRouterId
-    ? packages.filter((p) => pkgMatchesRouter(p, allowedRouterId))
-    : packages;
-
-  const toggleArr = (arr: string[], id: string, setFn: (v: string[]) => void) => {
-    setFn(arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
-  };
-
   const renderRow = (r: ResellerItem, depth = 0) => {
     const subs = subMap.get(r.id) ?? [];
     const isExp = expanded.has(r.id);
@@ -285,7 +131,12 @@ export default function ResellersPage() {
         <td>
           <span className={`pill ${docsCount === 3 ? "green" : "amber"}`}>{formatNum(docsCount, lang)}/{formatNum(3, lang)}</span>
         </td>
-        <td>{formatNum(r.maxExtendDays, lang)}{t(lang, "daysShortUnit")} · {formatNum(r.freeLineLimit, lang)}</td>
+        <td style={{ fontSize: 13 }}>
+          <div>{r.popName ?? <span className="pill amber">{t(lang, "rs_noPop")}</span>}{r.zoneName ? ` · ${r.zoneName}` : ""}</div>
+          <div style={{ color: "var(--muted)" }}>{rateText(r)}</div>
+          {r.hasOwnMikrotik && <div style={{ color: "var(--muted)" }}>{tf(lang, "rs_ownRouters", { n: formatNum(r.ownRouterCount, lang) })}</div>}
+        </td>
+        <td>{formatNum(r.promiseDays ?? 0, lang)} {t(lang, "daysShortUnit")} · {formatNum(r.freeLineLimit, lang)}</td>
         <td style={{ fontSize: 12 }}>
           <div>{formatDisplayDate(r.joinDate ?? null, lang)}</div>
           <div style={{ color: "var(--muted)" }}>→ {formatDisplayDate(r.extendedUntil ?? r.nextInvoiceDate ?? null, lang)}</div>
@@ -296,18 +147,18 @@ export default function ResellersPage() {
         <td>
           {r.panelStatus === "pending" ? (
             <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
-              <span className="pill amber">Pending</span>
+              <span className="pill amber">{t(lang, "rs_pending")}</span>
               {me?.role === "merchant" && (
                 <button
                   type="button"
                   className="sc-btn primary"
                   onClick={async () => {
                     await api(`/v1/merchant/resellers/${r.id}/approve`, { method: "POST" });
-                    setMsg(`${r.name}: Approved ✓`);
+                    setMsg(tf(lang, "rs_approved", { n: r.name }));
                     load();
                   }}
                 >
-                  Approve
+                  {t(lang, "rs_approve")}
                 </button>
               )}
             </div>
@@ -329,7 +180,7 @@ export default function ResellersPage() {
           )}
         </td>
         <td style={{ textAlign: "right" }}>
-          <div data-reseller-menu="true" style={{ position: "relative", display: "inline-block" }}>
+          {(canManage || (r.id === me?.id && asReseller)) && <div data-reseller-menu="true" style={{ position: "relative", display: "inline-block" }}>
             <button
               type="button"
               className="sc-btn"
@@ -351,8 +202,8 @@ export default function ResellersPage() {
                           className={`action-menu-dropdown ${openMenuUp ? "open-up" : "open-down"}`}
                 style={{ display: "grid", gap: 4, padding: 8, minWidth: 190 }}
               >
-                <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); openEdit(r); }}>{t(lang, "editBtn")}</button>
-                <button
+                {canManage && <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setForm({ editing: r, parent: items.find((x) => x.id === r.parentUserId) ?? null }); }}>{t(lang, "editBtn")}</button>}
+                {canManage && <button
                   type="button"
                   className="sc-btn"
                   onClick={() => {
@@ -366,7 +217,7 @@ export default function ResellersPage() {
                   }}
                 >
                   {t(lang, "proRataInvoiceBtn")}
-                </button>
+                </button>}
                 {me?.role === "merchant" && (
                   <button
                     type="button"
@@ -395,7 +246,7 @@ export default function ResellersPage() {
                     {t(lang, "loginAsBtn")}
                   </button>
                 )}
-                <button
+                {canManage && <button
                   type="button"
                   className="sc-btn"
                   onClick={async () => {
@@ -406,30 +257,31 @@ export default function ResellersPage() {
                     setMsg(`${r.name} Telegram ✓`);
                   }}
                 >
-                  TG
-                </button>
-                {(r.role === "reseller" || r.role === "sub_reseller") && (
-                  <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); openCreate(r.id); }}>
+                  Telegram
+                </button>}
+                {(r.role === "reseller" || r.role === "sub_reseller") && (canManage || r.id === me?.id) && (
+                  <button type="button" className="sc-btn" onClick={() => { setOpenMenuId(null); setForm({ editing: null, parent: r }); }}>
                     {r.role === "sub_reseller" ? (lang === "bn" ? "+ রিটেইলার" : "+ Retailer") : t(lang, "subPrefixBtn")}
                   </button>
                 )}
-                <button
+                {canManage && <button type="button" className="sc-btn danger" onClick={() => { setOpenMenuId(null); void toTrash(r); }}>{t(lang, "rs_toTrash")}</button>}
+                {canManage && <button
                   type="button"
                   className="sc-btn primary"
                   disabled={r.balancePaisa <= 0}
                   onClick={() => { setOpenMenuId(null); setPayRow(r); setPayAmt(String(Math.round(r.balancePaisa / 100))); setErr(null); }}
                 >
                   {t(lang, "collectPaymentBtn")}
-                </button>
+                </button>}
               </div>
             )}
-          </div>
+          </div>}
         </td>
       </tr>
     );
   };
 
-  if (me && (me.role === "reseller" || me.role === "sub_reseller" || me.role === "retailer" || (me.role !== "merchant" && !me.permissions.includes("resellers.view")))) {
+  if (me && (me.role === "sub_reseller" || me.role === "retailer" || (me.role !== "merchant" && !me.permissions.includes("resellers.view")))) {
     return (
       <Shell>
         <div className="error" style={{ marginTop: 20 }}>{lang === "bn" ? "এই পেজ দেখার অনুমতি নেই" : "Access denied"}</div>
@@ -441,13 +293,16 @@ export default function ResellersPage() {
     <Shell>
       <div className="toolbar" style={{ alignItems: "center" }}>
         <h2 style={{ marginRight: "auto" }}>{t(lang, "allResellerNav")}</h2>
-        <button type="button" className="sc-btn primary" onClick={() => openCreate(null)}>+ {t(lang, "addResellerTitle")}</button>
+        <button type="button" className="sc-btn primary" onClick={() => setForm({ editing: null, parent: asReseller ? (items.find((x) => x.id === me?.id) ?? null) : null })} disabled={asReseller && !items.length}>
+          {t(lang, asReseller ? "addSubResellerTitle" : "addResellerTitle")}
+        </button>
       </div>
 
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
-      <div className="table-wrap">
+      {/* An open tree keeps every sub-reseller under its parent, so it is not sorted. */}
+      <TableBox sortable={expanded.size === 0}>
         <table>
           <thead>
             <tr>
@@ -455,7 +310,8 @@ export default function ResellersPage() {
               <th>{t(lang, "roleLabel")}</th>
               <th>{t(lang, "clientsCountCol")}</th>
               <th>{t(lang, "documentsCol")}</th>
-              <th>{t(lang, "capsCol")}</th>
+              <th>{t(lang, "rs_popRate")}</th>
+              <th>{t(lang, "rs_limits")}</th>
               <th>{t(lang, "joinNextBillCol")}</th>
               <th>{t(lang, "dueBalanceCol")}</th>
               <th>{t(lang, "panelCol")}</th>
@@ -474,15 +330,15 @@ export default function ResellersPage() {
               };
               return directResellers.flatMap((r) => renderTree(r, 0));
             })()}
-            {directResellers.length === 0 && <tr><td colSpan={9} style={{ color: "var(--muted)" }}>{t(lang, "noResellersYet")}</td></tr>}
+            {directResellers.length === 0 && <tr><td colSpan={10} style={{ color: "var(--muted)" }}>{t(lang, "noResellersYet")}</td></tr>}
           </tbody>
         </table>
-      </div>
+      </TableBox>
 
       {csvPending.length > 0 && (
         <div className="card" style={{ marginTop: 16 }}>
           <h3>{t(lang, "resellerCsvPendingTitle")} ({formatNum(csvPending.length, lang)})</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
+          <TableBox style={{ marginTop: 10 }}>
             <table>
               <thead>
                 <tr>
@@ -522,7 +378,7 @@ export default function ResellersPage() {
                               load();
                             }}
                           >
-                            Approve
+                            {t(lang, "approveBtn")}
                           </button>
                           <button
                             type="button"
@@ -539,7 +395,7 @@ export default function ResellersPage() {
                               load();
                             }}
                           >
-                            Reject
+                            {t(lang, "rejectBtn")}
                           </button>
                         </div>
                       )}
@@ -548,152 +404,23 @@ export default function ResellersPage() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
-      {showForm && (
-        <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(680px, 96vw)", maxHeight: "92vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-              <h3 style={{ margin: 0 }}>{editingId ? t(lang, "editResellerTitle") : parentId ? t(lang, "addSubResellerTitle") : t(lang, "addResellerTitle")}</h3>
-              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowForm(false)}>×</button>
-            </div>
-            {editingId && <CopyIdField idValue={editingId} lang={lang} />}
-            <form className="form" style={{ maxWidth: "100%" }} onSubmit={submitForm}>
-              <div className="wiz-grid">
-                <label>{t(lang, "nameCol")} *<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
-                {!editingId && <label>{t(lang, "emailInputLabel")} *<input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>}
-                {!editingId && (
-                  <label>{t(lang, "passwordMin10")} *
-                    <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-                      <input required type={showResPass ? "text" : "password"} autoComplete="new-password" minLength={10} value={password} onChange={(e) => setPassword(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
-                      <button type="button" aria-label={showResPass ? "Hide" : "Show"} onClick={() => setShowResPass((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}><Icon name={showResPass ? "eyeOff" : "eye"} size={16} /></button>
-                    </div>
-                  </label>
-                )}
-                <label>{t(lang, "phone")}<input value={phone} onChange={(e) => setPhone(e.target.value)} /></label>
-                <label>{t(lang, "branchAddressLabel")}<input value={address} onChange={(e) => setAddress(e.target.value)} /></label>
-                <label>{t(lang, "nidNumberLabel")}<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} /></label>
-                <label>{t(lang, "promiseCapLabel")}
-                  <select value={maxExtendDays} onChange={(e) => setMaxExtendDays(Number(e.target.value))}>
-                    {[0, 1, 2, 3, 4, 5].map((d) => <option key={d} value={d}>{formatNum(d, lang)} {t(lang, "daysShortUnit")}</option>)}
-                  </select>
-                </label>
-                <label>{t(lang, "promiseDaysLabel")}
-                  <input type="number" min={0} max={maxExtendDays} value={promiseDays} onChange={(e) => setPromiseDays(Number(e.target.value))} />
-                </label>
-                <label>{t(lang, "freeLineLimit05Label")}<input type="number" min={0} max={5} value={freeLineLimit} onChange={(e) => setFreeLineLimit(Number(e.target.value))} /></label>
-                <label>{t(lang, "maxDiscountTakaLabel")}<input type="number" min={0} value={maxDiscountTaka} onChange={(e) => setMaxDiscountTaka(Number(e.target.value))} /></label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permCustomClientId} onChange={(e) => setPermCustomClientId(e.target.checked)} />
-                  <span>{t(lang, "customClientIdLabel")} Series</span>
-                </label>
-                {permCustomClientId && (
-                  <>
-                    <label>Prefix / Custom ASCII Name<input value={clientIdCustomName} onChange={(e) => setClientIdCustomName(e.target.value)} placeholder="Himel -> H" /></label>
-                    <label>{t(lang, "clientIdStartLabel")}<input value={clientIdStart} onChange={(e) => setClientIdStart(e.target.value)} placeholder="100" /></label>
-                  </>
-                )}
-              </div>
-
-              {/* Point 37: Documents Checklist */}
-              <div className="card" style={{ padding: 12 }}>
-                <strong>{t(lang, "docsChecklistTitle")}</strong>
-                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginTop: 8 }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docNid} onChange={(e) => setDocNid(e.target.checked)} /> {t(lang, "nidCardLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docTradeLicense} onChange={(e) => setDocTradeLicense(e.target.checked)} /> {t(lang, "tradeLicenseLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={docPhoto} onChange={(e) => setDocPhoto(e.target.checked)} /> {t(lang, "photoLabel")}</label>
-                </div>
-              </div>
-
-              {/* Points 38–41: Permission Matrix & MikroTik / Package / OLT Permit */}
-              <div className="card" style={{ padding: 12 }}>
-                <strong>{t(lang, "permsGatewayTitle")}</strong>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8, fontSize: 13 }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permEdit} onChange={(e) => setPermEdit(e.target.checked)} /> {t(lang, "permEditClientLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permProfile} onChange={(e) => setPermProfile(e.target.checked)} /> {t(lang, "permProfileViewLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permBillingReports} onChange={(e) => setPermBillingReports(e.target.checked)} /> {t(lang, "permBillingReportsLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permClients} onChange={(e) => setPermClients(e.target.checked)} /> {t(lang, "permClientListLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permClientTransfer} onChange={(e) => setPermClientTransfer(e.target.checked)} /> {t(lang, "permTransferReturnLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permLoginAs} onChange={(e) => setPermLoginAs(e.target.checked)} /> {t(lang, "permLoginAsLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permCanAddOlt} onChange={(e) => setPermCanAddOlt(e.target.checked)} /> {t(lang, "permAddOltLabel")}</label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={useOwnGateway} onChange={(e) => setUseOwnGateway(e.target.checked)} /> {t(lang, "permOwnGatewayLabel")}</label>
-                </div>
-              </div>
-
-              <div className="card" style={{ padding: 12 }}>
-                <div style={{ display: "flex", gap: 16, flexWrap: "wrap", marginBottom: 8 }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={isMacPartner} onChange={(e) => setIsMacPartner(e.target.checked)} />
-                    <strong>{t(lang, "macPartnerLabel")}</strong>
-                  </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={hasOwnMikrotik} onChange={(e) => setHasOwnMikrotik(e.target.checked)} />
-                    <strong>{t(lang, "hasOwnMikrotikLabel")}</strong>
-                  </label>
-                </div>
-
-                {hasOwnMikrotik ? (
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 8 }}>
-                    <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={permMikrotikAdd} onChange={(e) => setPermMikrotikAdd(e.target.checked)} />
-                    {t(lang, "grantMikrotikAddMsg")}
-                  </label>
-                ) : (
-                  <div style={{ marginTop: 10 }}>
-                    <label>{t(lang, "step1SelectRouterLabel")}
-                      <select
-                        value={allowedRouterId}
-                        onChange={(e) => {
-                          const nextId = e.target.value;
-                          setAllowedRouterId(nextId);
-                          if (nextId) {
-                            setAllowedPackageIds((prev) => prev.filter((pid) => packages.some((pk) => pk.id === pid && pkgMatchesRouter(pk, nextId))));
-                          }
-                        }}
-                      >
-                        <option value="">{t(lang, "allMerchantRoutersOpt")}</option>
-                        {routers.map((rt) => <option key={rt.id} value={rt.id}>{rt.name}</option>)}
-                      </select>
-                    </label>
-                    <div style={{ fontSize: 12.5, fontWeight: 700, marginTop: 8 }}>{t(lang, "step2PackagePermitLabel")}</div>
-                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
-                      {filteredRouterPackages.length === 0 ? (
-                        <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                          {lang === "bn" ? "এই MikroTik-এ কোনো প্যাকেজ নেই" : "No packages found for this MikroTik"}
-                        </span>
-                      ) : filteredRouterPackages.map((pk) => (
-                        <label key={pk.id} style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5 }}>
-                          <input type="checkbox" style={{ width: 15, minHeight: 15 }} checked={allowedPackageIds.includes(pk.id)} onChange={() => toggleArr(allowedPackageIds, pk.id, setAllowedPackageIds)} />
-                          {pk.name} ({formatMoney(pk.pricePaisa, lang)})
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {olts.length > 0 && (
-                  <div style={{ marginTop: 10 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 700 }}>{t(lang, "oltPermitLabel")}</div>
-                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
-                      {olts.map((o) => (
-                        <label key={o.id} style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12.5 }}>
-                          <input type="checkbox" style={{ width: 15, minHeight: 15 }} checked={allowedOltIds.includes(o.id)} onChange={() => toggleArr(allowedOltIds, o.id, setAllowedOltIds)} />
-                          {o.name}
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                <button type="button" className="sc-btn" onClick={() => setShowForm(false)}>{t(lang, "cancel")}</button>
-                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {form && (
+        <ResellerForm
+          key={form.editing?.id ?? form.parent?.id ?? "new"}
+          lang={lang}
+          editing={form.editing}
+          parent={form.parent}
+          onClose={() => setForm(null)}
+          onSaved={(name) => {
+            setMsg(tf(lang, asReseller ? "rs_sentPending" : "rs_saved", { n: name }));
+            setForm(null);
+            load();
+          }}
+        />
       )}
 
       {cycleRow && (

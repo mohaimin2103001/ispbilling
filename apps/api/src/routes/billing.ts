@@ -1,5 +1,5 @@
 import { isResellerRole } from "@isp/authz";
-import {
+import { keepDeleted,
   appendActivity,
   applyClientAdvance,
   changeClientBillingCycle,
@@ -8,6 +8,7 @@ import {
   depositClientAdvance,
   enqueue,
   getNetworkAlertsSummary,
+  messageRoute,
   pushClientSecretLive,
   rechargeClientV2,
   tenantTx,
@@ -18,6 +19,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import { MONEY_KINDS, monthlyMoney, moneyRows, unpaidClients, type MoneyKind } from "../lib/monthly-collection.js";
 import { assertClientInScope, getBranchScope, getResellerScopeIds, normalizeSearchQuery, requirePermission } from "../middleware.js";
 
 export const billing = new Hono<AppEnv>();
@@ -238,8 +240,8 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
                  last_sync_at AS "lastSyncAt",
                  last_sync_status AS "lastSyncStatus",
                  CASE WHEN last_sync_at IS NULL THEN NULL ELSE total_users END AS "totalUsers",
-                 CASE WHEN last_sync_at IS NULL THEN NULL ELSE online_users END AS "onlineUsers",
-                 CASE WHEN last_sync_at IS NULL THEN NULL ELSE offline_users END AS "offlineUsers"
+                 CASE WHEN last_sync_at IS NULL OR poll_reachable IS FALSE THEN NULL ELSE online_users END AS "onlineUsers",
+                 CASE WHEN last_sync_at IS NULL OR poll_reachable IS FALSE THEN NULL ELSE offline_users END AS "offlineUsers"
           FROM routers
           WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope})
           ORDER BY name`;
@@ -287,110 +289,15 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
           WHERE na.category = 'olt' AND na.state IN ('active', 'acknowledged')
           ORDER BY na.started_at DESC LIMIT 10`;
 
-    const [targetRow] = await tx<{
-      billable_clients: string;
-      target_paisa: string;
-      achieved_paisa: string;
-      due_collected_paisa: string;
-      advance_collected_paisa: string;
-      connection_fee_paisa: string;
-      store_sales_paisa: string;
-      reseller_collected_paisa: string;
-      reseller_due_paisa: string;
-    }[]>`
-      SELECT
-        (SELECT COUNT(*) FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_inactive = false AND cl.client_type <> 'free'
-             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS billable_clients,
-        (SELECT COALESCE(SUM(GREATEST(0, pk.price_paisa - cl.discount_paisa)), 0)
-           FROM clients cl
-           JOIN packages pk ON pk.id = cl.package_id
-           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved' AND cl.is_inactive = false AND cl.client_type <> 'free'
-             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS target_paisa,
-        (SELECT COALESCE(SUM(p.amount_paisa), 0)
-           FROM payments p
-           JOIN clients cl ON cl.id = p.client_id
-           WHERE p.is_reversed = false AND p.is_test = false
-             AND to_char(p.received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
-             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS achieved_paisa,
-        (SELECT COALESCE(SUM(
-             COALESCE((al.diff->>'payDuePaisa')::bigint, 0) +
-             COALESCE((al.diff->>'duePaidPaisa')::bigint, 0)
-           ), 0)
-           FROM activity_log al
-           JOIN clients cl ON cl.id::text = al.entity_id
-           WHERE al.entity = 'client'
-             AND al.action IN ('payment.recharged', 'payment.second_recharge_to_advance', 'payment.collected_v2', 'payment.due_collected')
-             AND to_char(al.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
-             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS due_collected_paisa,
-        (SELECT COALESCE(SUM(
-             COALESCE((al.diff->>'addedToAdvancePaisa')::bigint, 0) +
-             COALESCE((al.diff->>'advanceAddedPaisa')::bigint, 0)
-           ), 0)
-           FROM activity_log al
-           JOIN clients cl ON cl.id::text = al.entity_id
-           WHERE al.entity = 'client'
-             AND al.action IN ('payment.recharged', 'payment.second_recharge_to_advance', 'payment.advance_deposited', 'payment.collected_v2')
-             AND to_char(al.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
-             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS advance_collected_paisa,
-        (SELECT COALESCE(SUM(COALESCE(cl.connection_fee_paisa, 0)), 0)
-           FROM clients cl
-           WHERE cl.deleted_at IS NULL AND cl.approval_status = 'approved'
-             AND to_char(cl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
-             AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope})
-             AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))) AS connection_fee_paisa,
-        (SELECT COALESCE(SUM(ROUND(ABS(sl.qty) * COALESCE(sl.sell_price_paisa, 0))), 0)
-           FROM stock_ledger sl
-           WHERE sl.reason = 'sell'
-             AND to_char(sl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')) AS store_sales_paisa,
-        (SELECT COALESCE(SUM(rl.amount_paisa), 0)
-           FROM reseller_ledger rl
-           JOIN users u ON u.id = rl.reseller_id
-           WHERE rl.kind = 'payment'
-             AND to_char(rl.created_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = to_char(now() AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM')
-             AND (${!isRes} OR u.parent_user_id = ${user.userId})) AS reseller_collected_paisa,
-        (SELECT COALESCE(SUM(GREATEST(0, bal)), 0)
-           FROM (
-             SELECT COALESCE(SUM(CASE WHEN rl.kind = 'invoice' THEN rl.amount_paisa WHEN rl.kind = 'payment' THEN -rl.amount_paisa ELSE rl.amount_paisa END), 0) AS bal
-             FROM users u
-             LEFT JOIN reseller_ledger rl ON rl.reseller_id = u.id
-             WHERE u.role IN ('reseller', 'sub_reseller', 'retailer')
-               AND u.active = true
-               AND (${!isRes} OR u.parent_user_id = ${user.userId})
-             GROUP BY u.id
-           ) sub) AS reseller_due_paisa`;
+    const targetVsAchievement = await monthlyMoney(tx, user, today.slice(0, 7));
+    const voice = isRes ? null : await messageRoute(tx, user.tenantId, "voice");
 
     const [branchRow] = branchScope
       ? await tx<{ id: string; name: string }[]>`SELECT id, name FROM branches WHERE id = ${branchScope} LIMIT 1`
       : [];
 
-    return { t: t!, week, forecast, routers, routerSync, oltAlerts, networkAlertsSummary, activeNetworkAlerts, targetRow: targetRow!, activeBranch: branchRow ?? null };
+    return { t: t!, week, forecast, routers, routerSync, oltAlerts, networkAlertsSummary, activeNetworkAlerts, targetVsAchievement, voice, activeBranch: branchRow ?? null };
   });
-
-  const targetPaisa = Number(stats.targetRow.target_paisa ?? 0);
-  const achievedPaisa = Number(stats.targetRow.achieved_paisa ?? 0);
-  const dueCollectedPaisa = Math.min(achievedPaisa, Math.max(0, Number(stats.targetRow.due_collected_paisa ?? 0)));
-  const advanceCollectedPaisa = Math.min(
-    Math.max(0, achievedPaisa - dueCollectedPaisa),
-    Math.max(0, Number(stats.targetRow.advance_collected_paisa ?? 0)),
-  );
-  const monthlyBillCollectedPaisa = Math.max(0, achievedPaisa - dueCollectedPaisa - advanceCollectedPaisa);
-  const remainingPaisa = Math.max(0, targetPaisa - monthlyBillCollectedPaisa);
-  const targetPercent = targetPaisa > 0 ? Math.min(100, Math.round((monthlyBillCollectedPaisa / targetPaisa) * 100)) : 0;
-  const openDuePaisa = Number(stats.t.due ?? 0);
-  const dueTargetPaisa = dueCollectedPaisa + openDuePaisa;
-  const duePercent = dueTargetPaisa > 0 ? Math.min(100, Math.round((dueCollectedPaisa / dueTargetPaisa) * 100)) : 0;
-  const connectionFeePaisa = Number(stats.targetRow.connection_fee_paisa ?? 0);
-  const storeSalesPaisa = Number(stats.targetRow.store_sales_paisa ?? 0);
-  const resellerCollectedPaisa = Number(stats.targetRow.reseller_collected_paisa ?? 0);
-  const resellerDuePaisa = Number(stats.targetRow.reseller_due_paisa ?? 0);
-  const resellerTargetPaisa = resellerCollectedPaisa + resellerDuePaisa;
-  const resellerPercent = resellerTargetPaisa > 0 ? Math.min(100, Math.round((resellerCollectedPaisa / resellerTargetPaisa) * 100)) : 0;
 
   return c.json({
     role: user.role,
@@ -410,6 +317,8 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
     dueClients: Number(stats.t.due_clients),
     totalDuePaisa: Number(stats.t.due),
     smsBalancePaisa: Number(stats.t.sms_balance),
+    // SMS and voice are paid from the same balance; with the merchant's own voice gateway it has no part in it.
+    voice: stats.voice && { source: stats.voice.source, pulsePaisa: stats.voice.ratePaisa, pulseSec: stats.voice.pulseSec },
     routers: stats.routers,
     routerSync: stats.routerSync,
     oltAlerts: stats.oltAlerts,
@@ -427,27 +336,32 @@ billing.get("/dashboard", requirePermission("dashboard.view"), async (c) => {
     },
     rangeSeries: stats.week.map((w) => ({ day: w.day, totalPaisa: Number(w.total) })),
     last7Days: stats.week.map((w) => ({ day: w.day, totalPaisa: Number(w.total) })),
-    targetVsAchievement: {
-      month: today.slice(0, 7),
-      billableClients: Number(stats.targetRow.billable_clients ?? 0),
-      targetPaisa,
-      achievedPaisa,
-      monthlyBillCollectedPaisa,
-      dueCollectedPaisa,
-      dueTargetPaisa,
-      duePercent,
-      openDuePaisa,
-      advanceCollectedPaisa,
-      connectionFeePaisa,
-      storeSalesPaisa,
-      resellerCollectedPaisa,
-      resellerDuePaisa,
-      resellerTargetPaisa,
-      resellerPercent,
-      remainingPaisa,
-      percent: targetPercent,
-    },
+    targetVsAchievement: stats.targetVsAchievement,
   });
+});
+
+/** The lines behind each number of the dashboard's monthly box. */
+billing.get("/monthly-report", requirePermission("billing.view"), zValidator("query", z.object({
+  kind: z.enum(["all", "unpaid", ...MONEY_KINDS]).default("all"),
+  month: z.string().regex(/^20\d{2}-(0[1-9]|1[0-2])$/).optional(),
+})), async (c) => {
+  const user = c.get("user");
+  const { kind, month: asked } = c.req.valid("query");
+  const thisMonth = dhakaToday().slice(0, 7);
+  const month = asked ?? thisMonth;
+  const current = month === thisMonth;
+  const isRes = isResellerRole(user.role);
+  const kinds = MONEY_KINDS.filter((k: MoneyKind) =>
+    k === "sales" ? !isRes && user.permissions.has("inventory.view") : k === "reseller" ? user.permissions.has("resellers.view") : true);
+  if (kind !== "all" && kind !== "unpaid" && !kinds.includes(kind)) throw new HTTPException(403, { message: "missing permission for this report" });
+  // Who still has to pay is only known for the month that is running.
+  if (kind === "unpaid" && !current) throw new HTTPException(422, { message: "only this month has a list of unpaid clients" });
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => ({
+    summary: await monthlyMoney(tx, user, month),
+    items: kind === "unpaid" ? [] : await moneyRows(tx, user, month, kind === "all" ? kinds : [kind]),
+    unpaid: kind === "unpaid" ? await unpaidClients(tx, user, month) : [],
+  }));
+  return c.json({ month, current, kind, kinds, ...out });
 });
 
 billing.post(
@@ -672,7 +586,7 @@ billing.get("/discounts", requirePermission("billing.view"), async (c) => {
            d.reason, d.created_at AS "createdAt"
     FROM client_discounts d
     LEFT JOIN users u ON u.id = d.given_by
-    ORDER BY d.created_at DESC LIMIT 200`);
+    ORDER BY d.created_at DESC LIMIT 5000`);
   return c.json({ items: rows });
 });
 
@@ -773,7 +687,14 @@ billing.patch(
 );
 
 billing.delete("/coupons/:id", requirePermission("settings.manage"), async (c) => {
-  await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`DELETE FROM coupons WHERE id = ${c.req.param("id")}`);
+  const user = c.get("user");
+  const id = c.req.param("id");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cp] = await tx<{ code: string }[]>`SELECT code::text AS code FROM coupons WHERE id = ${id}`;
+    if (!cp) return;
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "vouchers", table: "coupons", id, name: cp.code });
+    await tx`DELETE FROM coupons WHERE id = ${id}`;
+  });
   return c.json({ ok: true });
 });
 
@@ -884,7 +805,7 @@ billing.get("/client-reports", requirePermission("billing.view"), async (c) => {
         AND (${q.collectedBy || null}::uuid IS NULL OR py.collector_id = ${q.collectedBy || null}::uuid)
         AND (${q.clientType || null}::text IS NULL OR c.client_type = ${q.clientType || null})
       ORDER BY py.received_at DESC
-      LIMIT 300`;
+      LIMIT 5000`;
     const totalAmountPaisa = items.reduce((s, r) => s + Number(r.amountPaisa), 0);
     const totalDiscountPaisa = items.reduce((s, r) => s + Number(r.discountPaisa), 0);
     return {

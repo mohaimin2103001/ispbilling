@@ -6,13 +6,23 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../../components/ClientStatusDot";
 import { DateInput } from "../../../components/DateInput";
+import { MacAddress } from "../../../components/MacAddress";
+import { OnuInfoModal } from "../../../components/OnuInfoModal";
 import { LiveBandwidthChart } from "../../../components/LiveBandwidthChart";
 import { RechargeModal } from "../../../components/RechargeModal";
+import { ClientSmsModal } from "../../../components/SmsCompose";
+import { ClientDocuments } from "./ClientDocuments";
+import { ClientItems } from "./ClientItems";
+import { FiberTypeSelect } from "../../../components/StockParts";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { BD_DIVISIONS, getDistrictsForDivision, getThanasForDistrict } from "../../../lib/bdGeo";
+import { activityText } from "../../../lib/activityText";
 import { api, API_BASE } from "../../../lib/api";
-import { formatBytes, formatDateTime, formatDisplayDate, formatLastOnline, formatMoney, formatNum, formatStatusLabel, isValidTimestamp } from "../../../lib/format";
+import { errText } from "../../../lib/errors";
+import { formatBytes, formatDateTime, formatDisplayDate, formatDurationSince, formatLastOnline, formatMoney, formatNum, formatStatusLabel, isValidTimestamp } from "../../../lib/format";
 import { t, type Lang } from "../../../lib/i18n";
+import { disconnectReasonText } from "../../../lib/onu";
+import { TableBox } from "../../../components/TableBox";
 
 interface ClientTicketItem {
   id: string;
@@ -102,8 +112,10 @@ interface ProfileResponse {
   opticalHistory?: { granularity: string; rxPowerDbm: number | null; txPowerDbm: number | null; recordedAt: string }[];
   money: { billPaisa: number; duePaisa: number; advancePaisa: number };
   googleMapsUrl: string | null;
-  sessionState: { state: string; lastLogoutAt?: string | null; terminateCause?: string | null; probableReasonKey?: string; assignedIp?: string | null };
+  sessionState: { state: string; lastLogoutAt?: string | null; terminateCause?: string | null; probableReasonKey?: string; assignedIp?: string | null; startedAt?: string; uploadBytes?: number; downloadBytes?: number };
   onu?: {
+    id: string;
+    vendor?: string | null;
     disabledOnOlt?: boolean;
     oltName?: string | null;
     ponPort?: string | null;
@@ -162,6 +174,7 @@ export default function ClientProfilePage() {
   const [clientId, setClientId] = useState<string | null>(null);
   const [data, setData] = useState<ProfileResponse | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [showLaser, setShowLaser] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [routerWarn, setRouterWarn] = useState(false);
 
@@ -238,6 +251,7 @@ export default function ClientProfilePage() {
 
   // Hardware / Fiber / Identity Edit Modal (Part 8, 12, 14)
   const [hwFiber, setHwFiber] = useState("");
+  const [hwFiberItem, setHwFiberItem] = useState("");
   const [hwOnuVendor, setHwOnuVendor] = useState("");
   const [hwOnuMac, setHwOnuMac] = useState("");
   const [hwRouterVendor, setHwRouterVendor] = useState("");
@@ -263,9 +277,9 @@ export default function ClientProfilePage() {
   const [editPhone, setEditPhone] = useState("");
   const [editAltPhone, setEditAltPhone] = useState("");
   const [editEmail, setEditEmail] = useState("");
+  const [editConnected, setEditConnected] = useState("");
   const [editPppoeOrMac, setEditPppoeOrMac] = useState("");
   const [editNotes, setEditNotes] = useState("");
-  const [smsBody, setSmsBody] = useState("");
 
   // Recharge / Due / Advance / Discount states
   const [amt, setAmt] = useState("");
@@ -277,7 +291,9 @@ export default function ClientProfilePage() {
   const [discType, setDiscType] = useState<"this_month" | "permanent">("this_month");
 
   // Transfer & Location hierarchy options
-  const [resellers, setResellers] = useState<{ id: string; name: string }[]>([]);
+  const [resellers, setResellers] = useState<{ id: string; name: string; parentUserId?: string | null }[]>([]);
+  /** A reseller's POP, and a sub-reseller's zone, are fixed. */
+  const [place, setPlace] = useState<{ popId: string; zoneId: string | null } | null>(null);
   const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
   const [zones, setZones] = useState<{ id: string; popId: string; name: string }[]>([]);
   const [areas, setAreas] = useState<{ id: string; popId: string; zoneId: string | null; name: string }[]>([]);
@@ -310,7 +326,7 @@ export default function ClientProfilePage() {
         const curId = String(res.client?.packageId ?? "");
         setNewPkgId((prev) => (prev && elig.some((p) => p.id === prev) ? prev : elig.some((p) => p.id === curId) ? curId : ""));
       })
-      .catch((e: Error) => setErr(e.message))
+      .catch((e: unknown) => setErr(errText(lang, e)))
       .finally(() => setRefreshing(false));
     api<{ items: IpLogItem[] }>(`/v1/merchant/ip-logs/client/${id}`)
       .then((r) => setIpLogs(r.items))
@@ -343,8 +359,8 @@ export default function ClientProfilePage() {
     setClientId(id);
     load(id);
     api<{ items: typeof resellers }>("/v1/merchant/resellers").then((r) => setResellers(r.items)).catch(() => {});
-    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy/options")
-      .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); })
+    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas; place: typeof place }>("/v1/merchant/hierarchy/options")
+      .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); setPlace(r.place); })
       .catch(() => {});
     if (act === "due" || act === "advance" || act === "discount" || act === "transfer" || act === "extend" || act === "package" || act === "password" || act === "cycle" || act === "location" || act === "sms") {
       setActiveModal(act);
@@ -363,24 +379,6 @@ export default function ClientProfilePage() {
     return () => clearTimeout(timer);
   }, [activeModal, clientSearch, clientId]);
 
-  const uploadDoc = async (docType: "photo" | "nid" | "nid_front" | "nid_back", file?: File) => {
-    if (!file || !clientId) return;
-    const r = new FileReader();
-    r.onload = async () => {
-      try {
-        await api(`/v1/merchant/clients/${clientId}/documents`, {
-          method: "POST",
-          json: { docType, dataUrl: String(r.result ?? "") },
-        });
-        setNotice(`${docType}: ${t(lang, "uploadedBadge")}`);
-        load(clientId);
-      } catch (ex) {
-        setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-      }
-    };
-    r.readAsDataURL(file);
-  };
-
   const addNote = async (e: FormEvent) => {
     e.preventDefault();
     if (!clientId || !noteBody.trim()) return;
@@ -392,7 +390,7 @@ export default function ClientProfilePage() {
       setNoteBody("");
       load(clientId);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -428,7 +426,7 @@ export default function ClientProfilePage() {
       });
       setNotice(`${t(lang, "clickToCallBtn")}: ${res.message ?? res.status}`);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     } finally {
       setCallingNow(false);
     }
@@ -441,7 +439,7 @@ export default function ClientProfilePage() {
       setFormKind(kind);
       setSubForm(r.subscriber);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -460,7 +458,7 @@ export default function ClientProfilePage() {
       }
       if (method === "DELETE") { router.push("/clients/"); return; }
       if (clientId) load(clientId);
-    } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+    } catch (ex) { setErr(errText(lang, ex)); }
   };
 
   const formatMissingFieldLabel = (key: string) => {
@@ -540,7 +538,7 @@ export default function ClientProfilePage() {
             )}
             <div style={{ flex: 1, minWidth: 240 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <ClientStatusDot online={Boolean(data.client.isOnline)} lang={lang} />
+                <ClientStatusDot online={data.client.isOnline ?? null} lang={lang} />
                 <strong style={{ fontSize: 17 }}>{data.client.name}</strong>
                 <span className="pill gray" style={{ fontFamily: "monospace" }}>{data.client.code}</span>
                 <span className="pill green">{formatStatusLabel(data.client.status, lang)}</span>
@@ -554,7 +552,7 @@ export default function ClientProfilePage() {
                     : (
                       <>
                         PPPoE: <code>{data.client.pppoeUsername}</code>{" · "}
-                        Pass: <code>{revealedPass ?? "••••••"}</code>{" "}
+                        {t(lang, "lg_pass")}: <code>{revealedPass ?? "••••••"}</code>{" "}
                         <button
                           type="button"
                           style={{ background: "none", border: 0, cursor: "pointer", padding: 0 }}
@@ -564,7 +562,7 @@ export default function ClientProfilePage() {
                             try {
                               const res = await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" });
                               setRevealedPass(res.password);
-                            } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                            } catch (ex) { setErr(errText(lang, ex)); }
                           }}
                         >
                           <Icon name="eye" size={15} />
@@ -578,7 +576,7 @@ export default function ClientProfilePage() {
                               const pw = revealedPass ?? (await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" })).password;
                               await navigator.clipboard.writeText(pw);
                               setNotice(`${t(lang, "pppoePassword")}: ${lang === "bn" ? "কপি হয়েছে" : "Copied"}`);
-                            } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                            } catch (ex) { setErr(errText(lang, ex)); }
                           }}
                         >
                           <Icon name="copy" size={15} />
@@ -590,7 +588,7 @@ export default function ClientProfilePage() {
                 {(() => {
                   const lo = formatLastOnline(
                     {
-                      isOnline: Boolean(data.client.isOnline),
+                      isOnline: data.client.isOnline ?? null,
                       lastSeenAt: data.client.lastSeenAt ?? null,
                       lastLogoutAt: data.sessionState?.lastLogoutAt ?? null,
                       createdAt: data.client.createdAt ?? null,
@@ -653,6 +651,7 @@ export default function ClientProfilePage() {
                     setEditPhone(String(data.client.phone ?? ""));
                     setEditAltPhone(String(data.client.altPhone ?? ""));
                     setEditEmail(String(data.client.email ?? ""));
+                    setEditConnected(String(data.client.connectionDate ?? ""));
                     setEditPppoeOrMac(
                       data.client.isMacUser
                         ? String(data.client.macAddress ?? "")
@@ -668,11 +667,11 @@ export default function ClientProfilePage() {
                   {t(lang, "editBtn")}
                 </button>
               )}
-              <button
+              {me?.role !== "sub_reseller" && me?.role !== "retailer" && <button
                 type="button"
                 className="sc-btn"
                 onClick={() => {
-                  setTargetResellerId(String(data.client.resellerId ?? "__merchant__"));
+                  setTargetResellerId(String(data.client.subResellerId ?? data.client.resellerId ?? "__merchant__"));
                   setTargetPopId(String(data.client.popId ?? ""));
                   setTargetZoneId(String(data.client.zoneId ?? ""));
                   setTargetAreaId(String(data.client.areaId ?? ""));
@@ -682,7 +681,7 @@ export default function ClientProfilePage() {
                 }}
               >
                 {t(lang, "transferOwnerBtn")}
-              </button>
+              </button>}
             </div>
           </div>
 
@@ -975,7 +974,7 @@ export default function ClientProfilePage() {
                     setErr(null);
                     setActiveModal("hardware");
                   }}>{t(lang, "hardwareFiberBtnLabel")}</button>
-                  <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setSmsBody(""); setErr(null); setActiveModal("sms"); }}>{t(lang, "sendSmsTitle")}</button>
+                  <button type="button" className="sc-btn" onClick={() => { setProfMenuOpen(false); setErr(null); setActiveModal("sms"); }}>{t(lang, "sendSmsTitle")}</button>
                   <button type="button" className="sc-btn" style={{ color: "var(--red)" }} onClick={() => {
                     setProfMenuOpen(false);
                     setConfirmAction({
@@ -1023,48 +1022,57 @@ export default function ClientProfilePage() {
                   {t(lang, "editBtn")}
                 </button>
               </div>
-              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 13, marginTop: 8, marginBottom: 6 }}>
-                <span>MikroTik: <strong>{data.client.isMacNoRouter ? "MAC" : (data.connectionPath.routerName ?? t(lang, "noMikrotikBadge"))}</strong></span>
-                <span>OLT: <strong>{data.connectionPath.oltName ?? (lang === "bn" ? "সেট করা নেই" : "Not set")}</strong></span>
-                <span>PON: <strong>{data.connectionPath.ponPort ?? (lang === "bn" ? "সেট করা নেই" : "Not set")}</strong></span>
-                <span>ONU: <strong>{data.connectionPath.onuSerial ?? (lang === "bn" ? "সেট করা নেই" : "Not set")}</strong></span>
-              </div>
-              <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 13, marginBottom: 6 }}>
-                {data.client.isMacUser ? (
-                  <span>MAC: <code>{data.client.macAddress || "—"}</code></span>
-                ) : (
+              <dl className="fact-grid" style={{ margin: "10px 0" }}>
+                <div><dt>{t(lang, "mikrotikRouter")}</dt><dd>{data.client.isMacNoRouter ? "MAC" : (data.connectionPath.routerName ?? t(lang, "noMikrotikBadge"))}</dd></div>
+                {!data.client.isMacUser && (
                   <>
-                    <span>PPPoE: <code>{data.client.pppoeUsername}</code></span>
-                    <span>
-                      Pass: <code>{revealedPass ?? "••••••"}</code>{" "}
-                      <button
-                        type="button"
-                        style={{ background: "none", border: 0, cursor: "pointer", padding: 0 }}
-                        title={t(lang, "revealPassBtn")}
-                        onClick={async () => {
-                          if (revealedPass) { setRevealedPass(null); return; }
-                          try {
-                            const res = await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" });
-                            setRevealedPass(res.password);
-                          } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
-                        }}
-                      >
-                        <Icon name="eye" size={15} />
-                      </button>
-                    </span>
+                    <div>
+                      <dt>{t(lang, "pppoeCol")}</dt>
+                      <dd><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><ClientStatusDot online={data.client.isOnline ?? null} lang={lang} />{data.client.pppoeUsername}</span></dd>
+                    </div>
+                    <div>
+                      <dt>{t(lang, "pppoePassword")}</dt>
+                      <dd>
+                        <code>{revealedPass ?? "••••••"}</code>{" "}
+                        <button
+                          type="button"
+                          style={{ background: "none", border: 0, cursor: "pointer", padding: 0 }}
+                          title={t(lang, "revealPassBtn")}
+                          aria-label={t(lang, "revealPassBtn")}
+                          onClick={async () => {
+                            if (revealedPass) { setRevealedPass(null); return; }
+                            try {
+                              const res = await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" });
+                              setRevealedPass(res.password);
+                            } catch (ex) { setErr(errText(lang, ex)); }
+                          }}
+                        >
+                          <Icon name="eye" size={15} />
+                        </button>
+                      </dd>
+                    </div>
                   </>
                 )}
-                <span>{t(lang, "billDayLabel")}: <strong>{formatNum(Number(data.client.billDay ?? 1), lang)}</strong></span>
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 6, fontSize: 13, marginBottom: 8 }}>
-                <div>{t(lang, "onuVendorLabel")}: <strong>{data.client.onuVendor || "—"}</strong></div>
-                <div>{t(lang, "onuMacLabel")}: <code>{data.client.onuMac || "—"}</code></div>
-                <div>{t(lang, "homeRouterVendorLabel")}: <strong>{data.client.routerMacVendor || data.client.homeRouterVendor || "—"}</strong></div>
-                <div>{t(lang, "routerMacCol")}: <code>{data.client.lastCallerIdMac || "—"}</code></div>
-                <div>{t(lang, "homeRouterRemoteIpLabel")}: <code>{data.client.homeRouterRemoteIp || "—"}</code></div>
-                {data.sessionState?.assignedIp && (
-                  <div>{lang === "bn" ? "সক্রিয় IP" : "Session IP"}: <code>{data.sessionState.assignedIp}</code></div>
+                <div><dt>{t(lang, "packageLabel")}</dt><dd>{data.client.packageName}</dd></div>
+                <div><dt>{t(lang, "macCol")}</dt><dd><MacAddress mac={data.client.macAddress ?? data.client.lastCallerIdMac} lang={lang} /></dd></div>
+                <div><dt>{t(lang, "ipCol")}</dt><dd>{data.sessionState.assignedIp ?? "—"}</dd></div>
+                {!data.client.isMacUser && (
+                  <>
+                    <div><dt>{t(lang, "net_callerId")}</dt><dd><MacAddress mac={data.client.lastCallerIdMac} lang={lang} /></dd></div>
+                    <div><dt>{t(lang, "homeRouterVendorLabel")}</dt><dd>{data.client.routerMacVendor || data.client.homeRouterVendor || "—"}</dd></div>
+                    <div><dt>{t(lang, "net_reason")}</dt><dd>{disconnectReasonText(data.client.lastDisconnectReason, lang)}</dd></div>
+                    <div><dt>{t(lang, "net_logout")}</dt><dd>{data.client.lastLogoutAt ? formatDateTime(data.client.lastLogoutAt, lang) : "—"}</dd></div>
+                    <div><dt>{t(lang, "net_usage")}</dt><dd>{data.sessionState.startedAt ? `${formatBytes(data.sessionState.uploadBytes, lang)} / ${formatBytes(data.sessionState.downloadBytes, lang)}` : "—"}</dd></div>
+                    <div><dt>{t(lang, "uptimeCol")}</dt><dd>{data.sessionState.startedAt ? <>{formatDurationSince(data.sessionState.startedAt, lang)}<div style={{ fontSize: 11.5, color: "var(--muted)" }}>{formatDateTime(data.sessionState.startedAt, lang)}</div></> : "—"}</dd></div>
+                  </>
                 )}
+                <div><dt>{t(lang, "billDayLabel")}</dt><dd>{formatNum(Number(data.client.billDay ?? 1), lang)}</dd></div>
+                <div><dt>{t(lang, "cd_label")}</dt><dd>{data.client.connectionDate ? formatDisplayDate(data.client.connectionDate, lang) : "—"}</dd></div>
+              </dl>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 6, fontSize: 13, marginBottom: 8 }}>
+                <div>{t(lang, "onuVendorLabel")}: <strong>{data.client.onuVendor || data.onu?.vendor || "—"}</strong></div>
+                <div>{t(lang, "onuMacLabel")}: <MacAddress mac={data.client.onuMac || data.onu?.macAddress} lang={lang} /></div>
+                <div>{t(lang, "homeRouterRemoteIpLabel")}: <code>{data.client.homeRouterRemoteIp || "—"}</code></div>
                 <div>{t(lang, "fiberMetersLabel")}: <strong>{data.client.fiberMetersUsed != null ? `${formatNum(Number(data.client.fiberMetersUsed), lang)} m` : "—"}</strong></div>
                 <div>{lang === "bn" ? "TX পাওয়ার (dBm)" : "Tx Power (dBm)"}: <strong>{data.onu?.txPowerDbm != null ? `${formatNum(data.onu.txPowerDbm, lang)} dBm` : "—"}</strong></div>
               </div>
@@ -1074,6 +1082,9 @@ export default function ClientProfilePage() {
                   <strong>{lang === "bn" ? "EPON / OLT তথ্য" : "EPON / OLT Info"}</strong>
                   <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                     {data.onu?.disabledOnOlt && <span className="pill red">{t(lang, "disabledOnOltBadge")}</span>}
+                    {data.onu && canPerm("olt.view") && (
+                      <button type="button" className="sc-btn" onClick={() => setShowLaser(true)}>{t(lang, "laser_title")}</button>
+                    )}
                     <Link href="/olt/" style={{ fontSize: 12 }}>{lang === "bn" ? "OLT পেজে যান →" : "Open OLT →"}</Link>
                   </div>
                 </div>
@@ -1081,8 +1092,8 @@ export default function ClientProfilePage() {
                   <span>OLT: <strong style={{ color: "var(--fg)" }}>{data.onu?.oltName ?? data.connectionPath.oltName ?? "—"}</strong></span>
                   <span>PON: <strong style={{ color: "var(--fg)" }}>{data.onu?.ponPort ?? data.connectionPath.ponPort ?? "—"}</strong></span>
                   <span>ONU: <strong style={{ color: "var(--fg)" }}>{data.onu?.onuIndex != null ? `#${data.onu.onuIndex}` : "—"}</strong></span>
-                  <span>Serial/MAC: <code style={{ color: "var(--fg)" }}>{data.onu?.serialNumber || data.onu?.macAddress || data.client.onuMac || "—"}</code></span>
-                  {data.onu?.status && <span>Status: <strong style={{ color: "var(--fg)" }}>{data.onu.status}</strong></span>}
+                  <span>{t(lang, "lg_serial")}: <code style={{ color: "var(--fg)" }}>{data.onu?.serialNumber || data.onu?.macAddress || data.client.onuMac || "—"}</code></span>
+                  {data.onu?.status && <span>{t(lang, "statusCol")}: <strong style={{ color: "var(--fg)" }}>{formatStatusLabel(data.onu.status, lang)}</strong></span>}
                 </div>
               </div>
               {/* One-Click Client Router Login */}
@@ -1163,7 +1174,7 @@ export default function ClientProfilePage() {
               )}
               <p>
                 {t(lang, "sessionLabel")}: <strong>{formatStatusLabel(data.sessionState.state, lang)}</strong> ·{" "}
-                {t(lang, "lastLogoutReasonLabel")}: <strong>{fmtLogoutReason(data.sessionState.terminateCause, lang)}</strong>
+                {t(lang, "lastLogoutReasonLabel")}: <strong>{(data.sessionState.terminateCause ?? "unknown") === "unknown" && data.client.lastDisconnectReason ? disconnectReasonText(data.client.lastDisconnectReason, lang) : fmtLogoutReason(data.sessionState.terminateCause, lang)}</strong>
               </p>
               {data.opticalHistory && data.opticalHistory.length > 0 && (
                 <div style={{ marginTop: 10 }}>
@@ -1183,53 +1194,9 @@ export default function ClientProfilePage() {
               )}
             </div>
 
-            {/* Identity & Documents Card (NID Preview + Photo + Docs) */}
-            <div className="card">
-              <h3>{t(lang, "documentsChecklistTitle")}</h3>
-              {data.client.nidNumber && (
-                <div style={{ fontSize: 13, marginTop: 4 }}>{t(lang, "nidNumberLabel")}: <strong>{data.client.nidNumber}</strong></div>
-              )}
-              {((data.client.nidDocDataUrl && String(data.client.nidDocDataUrl).startsWith("data:image/")) ||
-                (data.client.tradeLicenseDocBase64 && String(data.client.tradeLicenseDocBase64).startsWith("data:image/"))) && (
-                <div style={{ marginTop: 8, display: "flex", gap: 10, flexWrap: "wrap" }}>
-                  {data.client.nidDocDataUrl && String(data.client.nidDocDataUrl).startsWith("data:image/") && (
-                    <img
-                      src={String(data.client.nidDocDataUrl)}
-                      alt="NID Front"
-                      style={{ maxHeight: 110, borderRadius: 8, border: "1px solid var(--line)" }}
-                    />
-                  )}
-                  {data.client.tradeLicenseDocBase64 && String(data.client.tradeLicenseDocBase64).startsWith("data:image/") && (
-                    <img
-                      src={String(data.client.tradeLicenseDocBase64)}
-                      alt="NID Back"
-                      style={{ maxHeight: 110, borderRadius: 8, border: "1px solid var(--line)" }}
-                    />
-                  )}
-                </div>
-              )}
-              <div style={{ display: "grid", gap: 10, marginTop: 10 }}>
-                {([
-                  ["photo", t(lang, "photoDocLabel"), data.documents.photo, "image/*"],
-                  ["nid_front", lang === "bn" ? "NID সামনের অংশ" : "NID Front", data.documents.nid, "image/*,.pdf"],
-                  ["nid_back", lang === "bn" ? "NID পেছনের অংশ" : "NID Back", data.documents.tradeLicense, "image/*,.pdf"],
-                ] as const).map(([key, label, ok, accept]) => (
-                  <div key={key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <span>
-                      {label}:{" "}
-                      <span className={`pill ${ok ? "green" : "amber"}`}>
-                        {ok ? t(lang, "uploadedBadge") : t(lang, "notUploadedBadge")}
-                      </span>
-                    </span>
-                    <label className="sc-btn" style={{ cursor: "pointer" }}>
-                      {t(lang, "uploadBtn")}
-                      <input type="file" accept={accept} style={{ display: "none" }} onChange={(e) => uploadDoc(key, e.target.files?.[0])} />
-                    </label>
-                  </div>
-                ))}
-              </div>
-            </div>
           </div>
+
+          <ClientDocuments lang={lang} client={data.client} has={data.documents} canEdit={canPerm("clients.edit")} onSaved={(label) => { setNotice(`${label}: ${t(lang, "uploadedBadge")}`); load(clientId!); }} />
 
           <div className="grid-2" style={{ marginTop: 16 }}>
             {/* Bandwidth Usage (On-Demand Real-Time SSE + 14-Day SVG Graph + Monthly Totals) */}
@@ -1298,13 +1265,13 @@ export default function ClientProfilePage() {
                 {(data.usage.liveRxBps != null || data.usage.liveTxBps != null) && (
                   <div>
                     <strong>{t(lang, "bwLiveTrafficTitle")}:</strong>{" "}
-                    Download {data.usage.liveRxBps != null ? `${formatNum(Math.round(data.usage.liveRxBps / 1000), lang)} Kbps` : "—"} ·{" "}
-                    Upload {data.usage.liveTxBps != null ? `${formatNum(Math.round(data.usage.liveTxBps / 1000), lang)} Kbps` : "—"}
+                    {t(lang, "lg_down")} {data.usage.liveRxBps != null ? `${formatNum(Math.round(data.usage.liveRxBps / 1000), lang)} Kbps` : "—"} ·{" "}
+                    {t(lang, "lg_up")} {data.usage.liveTxBps != null ? `${formatNum(Math.round(data.usage.liveTxBps / 1000), lang)} Kbps` : "—"}
                   </div>
                 )}
-                <div><strong>{t(lang, "thisMonthLabel")}:</strong> Upload {formatBytes(data.usage.thisMonthUploadBytes, lang)} · Download {formatBytes(data.usage.thisMonthDownloadBytes, lang)}</div>
-                <div><strong>{t(lang, "lastMonthLabel")}:</strong> Upload {formatBytes(data.usage.lastMonthUploadBytes, lang)} · Download {formatBytes(data.usage.lastMonthDownloadBytes, lang)}</div>
-                <div><strong>{t(lang, "lifetimeLabel")}:</strong> Upload {formatBytes(data.usage.lifetimeUploadBytes, lang)} · Download {formatBytes(data.usage.lifetimeDownloadBytes, lang)}</div>
+                <div><strong>{t(lang, "thisMonthLabel")}:</strong> {t(lang, "lg_up")} {formatBytes(data.usage.thisMonthUploadBytes, lang)} · {t(lang, "lg_down")} {formatBytes(data.usage.thisMonthDownloadBytes, lang)}</div>
+                <div><strong>{t(lang, "lastMonthLabel")}:</strong> {t(lang, "lg_up")} {formatBytes(data.usage.lastMonthUploadBytes, lang)} · {t(lang, "lg_down")} {formatBytes(data.usage.lastMonthDownloadBytes, lang)}</div>
+                <div><strong>{t(lang, "lifetimeLabel")}:</strong> {t(lang, "lg_up")} {formatBytes(data.usage.lifetimeUploadBytes, lang)} · {t(lang, "lg_down")} {formatBytes(data.usage.lifetimeDownloadBytes, lang)}</div>
               </div>
               {totalUsage > 0 && (
                 <div className="bars" style={{ marginTop: 12, height: 80 }}>
@@ -1384,6 +1351,8 @@ export default function ClientProfilePage() {
             </div>
           </div>
 
+          <ClientItems clientId={clientId!} lang={lang} version={data.client.fiberMetersUsed ?? null} onChanged={() => load(clientId!)} />
+
           {/* Client Tickets History (Part 8 & Part 12) */}
           <div className="card" style={{ marginTop: 16 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
@@ -1392,7 +1361,7 @@ export default function ClientProfilePage() {
                 {t(lang, "createTicketBtn")}
               </button>
             </div>
-            <div className="table-wrap">
+            <TableBox>
               <table>
                 <thead>
                   <tr>
@@ -1421,13 +1390,13 @@ export default function ClientProfilePage() {
                   )}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
           </div>
 
           {/* Payment History with Received By, Receipt & Replace */}
           <div id="section-payments" className="card" style={{ marginTop: 16 }}>
             <h3>{t(lang, "paymentHistoryTitle")}</h3>
-            <div className="table-wrap" style={{ marginTop: 10 }}>
+            <TableBox style={{ marginTop: 10 }}>
               <table>
                 <thead>
                   <tr>
@@ -1485,7 +1454,7 @@ export default function ClientProfilePage() {
                   {data.payments.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
           </div>
 
           {/* Client Financial Ledger (Bill / Due / Advance only — no Balance column) */}
@@ -1498,7 +1467,7 @@ export default function ClientProfilePage() {
                 <span className="pill green">{t(lang, "advanceBucketLabel")}: <strong>{formatMoney(data.money.advancePaisa, lang)}</strong></span>
               </div>
             </div>
-            <div className="table-wrap" style={{ marginTop: 10 }}>
+            <TableBox style={{ marginTop: 10 }}>
               <table className="tbl">
                 <thead>
                   <tr>
@@ -1537,7 +1506,7 @@ export default function ClientProfilePage() {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
           </div>
 
           {/* Client Notes */}
@@ -1573,7 +1542,7 @@ export default function ClientProfilePage() {
           <div className="grid-2" style={{ marginTop: 16 }}>
             <div id="section-ip" className="card">
               <h3>{t(lang, "ipLogBtn")}</h3>
-              <div className="table-wrap" style={{ marginTop: 10 }}>
+              <TableBox style={{ marginTop: 10 }}>
                 <table>
                   <thead>
                     <tr><th>IP</th><th>MAC</th><th>{t(lang, "dateCol")}</th><th>{t(lang, "lastLogoutReasonLabel")}</th></tr>
@@ -1582,7 +1551,7 @@ export default function ClientProfilePage() {
                     {ipLogs.map((s) => (
                       <tr key={s.id}>
                         <td><code>{s.assignedIp ?? "—"}</code></td>
-                        <td><code>{s.macAddress ?? "—"}</code></td>
+                        <td><MacAddress mac={s.macAddress} lang={lang} /></td>
                         <td style={{ fontSize: 12 }}>{formatDateTime(s.startedAt, lang)}</td>
                         <td>{fmtLogoutReason(s.terminateCause, lang)}</td>
                       </tr>
@@ -1590,12 +1559,12 @@ export default function ClientProfilePage() {
                     {ipLogs.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
 
             <div id="section-activity" className="card">
               <h3>{t(lang, "activityHistoryTitle")}</h3>
-              <div className="table-wrap" style={{ marginTop: 10 }}>
+              <TableBox style={{ marginTop: 10 }}>
                 <table>
                   <thead>
                     <tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "actionsCol")}</th></tr>
@@ -1604,13 +1573,13 @@ export default function ClientProfilePage() {
                     {(data.activities ?? []).map((a) => (
                       <tr key={a.id}>
                         <td style={{ fontSize: 12 }}>{formatDateTime(a.createdAt, lang)}</td>
-                        <td><code>{a.action}</code></td>
+                        <td title={a.action}>{activityText(a.action, lang)}</td>
                       </tr>
                     ))}
                     {(data.activities ?? []).length === 0 && <tr><td colSpan={2} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
           </div>
         </>
@@ -1628,7 +1597,7 @@ export default function ClientProfilePage() {
             pppoeUsername: data.client.pppoeUsername ? String(data.client.pppoeUsername) : null,
             isMacUser: Boolean(data.client.isMacUser),
             macAddress: data.client.macAddress ? String(data.client.macAddress) : null,
-            isOnline: Boolean(data.client.isOnline),
+            isOnline: data.client.isOnline ?? null,
             status: data.client.status ? String(data.client.status) : undefined,
             billDay: data.client.billDay ? Number(data.client.billDay) : undefined,
             monthlyBillPaisa: Math.max(0, Number(data.client.packagePricePaisa) - Number(data.client.discountPaisa ?? 0)),
@@ -1675,7 +1644,7 @@ export default function ClientProfilePage() {
                 setActiveModal(null);
                 setNotice(`${t(lang, "dueBucketLabel")} ✓`);
                 load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              } catch (ex) { setErr(errText(lang, ex)); }
             }}>
               <label>{t(lang, "amountTakaLabel")}<input type="number" min="0" value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
               <label>{t(lang, "promiseDateCol")}<DateInput value={promiseDate} onChange={setPromiseDate} /></label>
@@ -1720,7 +1689,7 @@ export default function ClientProfilePage() {
                     setActiveModal(null);
                     setNotice(`${t(lang, "depositAdvanceMode")} ✓ (${formatNum(res.coverage.months, lang)} ${t(lang, "monthsUnitWord")} ${formatNum(res.coverage.days, lang)} ${t(lang, "daysUnitWord")})`);
                     load(clientId!);
-                  } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                  } catch (ex) { setErr(errText(lang, ex)); }
                 }}>
                   <label>{t(lang, "amountTakaLabel")}<input type="number" min="1" required value={amt} onChange={(e) => setAmt(e.target.value)} /></label>
                   <div className="notice" style={{ fontSize: 12.5 }}>
@@ -1747,7 +1716,7 @@ export default function ClientProfilePage() {
                     setActiveModal(null);
                     setNotice(`${t(lang, "advanceApplyTitle")} ✓`);
                     load(clientId!);
-                  } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                  } catch (ex) { setErr(errText(lang, ex)); }
                 }}>
                   <label>{t(lang, "applyTargetLabel")}
                     <select value={advTarget} onChange={(e) => setAdvTarget(e.target.value as "bill" | "due")}>
@@ -1789,7 +1758,7 @@ export default function ClientProfilePage() {
                 setActiveModal(null);
                 setNotice(`${t(lang, "discountTitle")} ✓`);
                 load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              } catch (ex) { setErr(errText(lang, ex)); }
             }}>
               <label>{t(lang, "typeCol")}
                 <select value={discType} onChange={(e) => setDiscType(e.target.value as "this_month" | "permanent")}>
@@ -1821,7 +1790,10 @@ export default function ClientProfilePage() {
                 await api(`/v1/merchant/clients/${clientId}/transfer`, {
                   method: "POST",
                   json: {
-                    ...(targetResellerId ? { resellerId: targetResellerId === "__merchant__" ? null : targetResellerId } : {}),
+                    // A sub-reseller is sent as one, and moving to a reseller itself takes the client out of the old sub-reseller.
+                    ...(!targetResellerId ? {} : targetResellerId === "__merchant__" ? { resellerId: null }
+                      : resellers.find((r) => r.id === targetResellerId)?.parentUserId && targetResellerId !== me?.id ? { subResellerId: targetResellerId }
+                        : { resellerId: targetResellerId, subResellerId: null }),
                     ...(targetPopId || targetZoneId || targetAreaId ? {
                       popId: targetPopId || null,
                       zoneId: targetZoneId || null,
@@ -1833,7 +1805,7 @@ export default function ClientProfilePage() {
                 setActiveModal(null);
                 setNotice(`${t(lang, "transferTitle")} ✓`);
                 load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              } catch (ex) { setErr(errText(lang, ex)); }
             }}>
               <div className="banner" style={{ marginBottom: 10, fontSize: 12.5 }}>
                 <div>{t(lang, "transferCarryNote")}</div>
@@ -1845,12 +1817,12 @@ export default function ClientProfilePage() {
               <label>{t(lang, "targetResellerLabel")}
                 <select value={targetResellerId} onChange={(e) => setTargetResellerId(e.target.value)}>
                   <option value="">—</option>
-                  <option value="__merchant__">Merchant (Direct)</option>
+                  {!place && <option value="__merchant__">{t(lang, "rs_merchant")}</option>}
                   {resellers.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
                 </select>
               </label>
               <label>{t(lang, "popLabel")}
-                <select value={targetPopId} onChange={(e) => { setTargetPopId(e.target.value); setTargetZoneId(""); setTargetAreaId(""); }}>
+                <select value={targetPopId} disabled={!!place} onChange={(e) => { setTargetPopId(e.target.value); setTargetZoneId(""); setTargetAreaId(""); }}>
                   <option value="">—</option>
                   {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
@@ -1893,7 +1865,7 @@ export default function ClientProfilePage() {
               </div>
               <div className="card">
                 <div className="label">{t(lang, "correctClientLabel")}</div>
-                <input placeholder={t(lang, "searchShortPlaceholder")} value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} />
+                <input type="search" placeholder={t(lang, "searchShortPlaceholder")} value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} />
                 <select value={replaceTargetId} onChange={(e) => setReplaceTargetId(e.target.value)} style={{ marginTop: 6, width: "100%" }}>
                   <option value="">{t(lang, "selectShort")}</option>
                   {targetClients.map((c) => <option key={c.id} value={c.id}>{c.code} · {c.name} ({c.pppoeUsername})</option>)}
@@ -1911,7 +1883,7 @@ export default function ClientProfilePage() {
                 setActiveModal(null);
                 setNotice(`${t(lang, "paymentReplaceTitle")} ✓`);
                 load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              } catch (ex) { setErr(errText(lang, ex)); }
             }}>
               <label>{t(lang, "replaceReasonLabel")}<input required minLength={3} value={replaceReason} onChange={(e) => setReplaceReason(e.target.value)} /></label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
@@ -1977,7 +1949,7 @@ export default function ClientProfilePage() {
                 setActiveModal(null);
                 setNotice(`${t(lang, "refundModalTitle")} ✓`);
                 load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              } catch (ex) { setErr(errText(lang, ex)); }
             }}>
               <label>{t(lang, "amountTakaLabel")}
                 <input
@@ -1994,8 +1966,8 @@ export default function ClientProfilePage() {
                   <option value="cash">{t(lang, "cashMethod")}</option>
                   <option value="bkash">{t(lang, "bkashMethod")}</option>
                   <option value="nagad">{t(lang, "nagadMethod")}</option>
-                  <option value="bank">Bank</option>
-                  <option value="gateway">Gateway</option>
+                  <option value="bank">{t(lang, "bankMethod")}</option>
+                  <option value="gateway">{t(lang, "lg_gateway")}</option>
                 </select>
               </label>
               <label>{t(lang, "refundReasonLabel")}
@@ -2093,7 +2065,7 @@ export default function ClientProfilePage() {
                 try {
                   const res = await api<{ password: string }>(`/v1/merchant/clients/${clientId}/password:reveal`, { method: "POST" });
                   setRevealedPass(res.password);
-                } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+                } catch (ex) { setErr(errText(lang, ex)); }
               }}>{t(lang, "revealPassBtn")}</button>
             </div>
             <form className="form" onSubmit={async (e) => {
@@ -2164,6 +2136,7 @@ export default function ClientProfilePage() {
                     ...(editPhone.trim() ? { phone: editPhone.trim() } : {}),
                     altPhone: editAltPhone.trim() || null,
                     email: editEmail.trim() || null,
+                    ...(editConnected ? { connectionDate: editConnected } : {}),
                     ...(data.client.isMacUser
                       ? { macAddress: editPppoeOrMac.trim() || null }
                       : {
@@ -2176,7 +2149,7 @@ export default function ClientProfilePage() {
                 setActiveModal(null);
                 setNotice(`${t(lang, "editBtn")} ✓`);
                 load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              } catch (ex) { setErr(errText(lang, ex)); }
             }}>
               <label className="wiz-field">
                 <span>{t(lang, "fullName")} *</span>
@@ -2227,6 +2200,10 @@ export default function ClientProfilePage() {
                 <span>{t(lang, "emailLabel")}</span>
                 <input type="email" value={editEmail} onChange={(e) => setEditEmail(e.target.value)} />
               </label>
+              <div className="wiz-field">
+                <span>{t(lang, "cd_label")}{data.client.connectionDate ? " *" : ""}</span>
+                <DateInput required={!!data.client.connectionDate} value={editConnected} onChange={setEditConnected} />
+              </div>
               <label className="wiz-field full">
                 <span>{t(lang, "notesLabel")}</span>
                 <input value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
@@ -2281,16 +2258,16 @@ export default function ClientProfilePage() {
                 setActiveModal(null);
                 setNotice(`${t(lang, "editLocationBtn")} ✓`);
                 load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              } catch (ex) { setErr(errText(lang, ex)); }
             }}>
               <label>{t(lang, "popLabel")}
-                <select value={locPopId} disabled={!canPerm("clients.edit.zone")} onChange={(e) => { setLocPopId(e.target.value); setLocZoneId(""); setLocAreaId(""); }}>
+                <select value={locPopId} disabled={!canPerm("clients.edit.zone") || !!place} onChange={(e) => { setLocPopId(e.target.value); setLocZoneId(""); setLocAreaId(""); }}>
                   <option value="">—</option>
                   {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
               </label>
               <label>{t(lang, "zoneLabel")}
-                <select value={locZoneId} disabled={!canPerm("clients.edit.zone") || !locPopId} onChange={(e) => { setLocZoneId(e.target.value); setLocAreaId(""); }}>
+                <select value={locZoneId} disabled={!canPerm("clients.edit.zone") || !locPopId || !!place?.zoneId} onChange={(e) => { setLocZoneId(e.target.value); setLocAreaId(""); }}>
                   <option value="">—</option>
                   {zones.filter((z) => z.popId === locPopId).map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
                 </select>
@@ -2400,27 +2377,9 @@ export default function ClientProfilePage() {
         </div>
       )}
 
-      {/* Send SMS Modal */}
-      {activeModal === "sms" && data && (
-        <div className="modal-backdrop">
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "sendSmsTitle")}: {data.client.phone}</h3>
-              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setActiveModal(null)} aria-label={t(lang, "cancel")}>×</button>
-            </div>
-            <form className="form" onSubmit={async (e) => {
-              e.preventDefault();
-              await quickPost("/v1/merchant/sms/send", t(lang, "sendSmsTitle"), { to: data.client.phone, body: smsBody.trim(), clientId });
-              setActiveModal(null);
-            }}>
-              <label>{t(lang, "smsMessageLabel")}<textarea rows={3} required value={smsBody} onChange={(e) => setSmsBody(e.target.value)} /></label>
-              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                <button type="button" className="sc-btn" onClick={() => setActiveModal(null)}>{t(lang, "cancel")}</button>
-                <button type="submit" className="sc-btn primary">{t(lang, "sendSms")}</button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {/* Send SMS: the saved templates with this client's values come first */}
+      {activeModal === "sms" && data && clientId && (
+        <ClientSmsModal clientId={clientId} name={data.client.name} lang={lang} onClose={() => setActiveModal(null)} onSent={() => { setActiveModal(null); setNotice(t(lang, "mg_queued")); }} />
       )}
       {/* Connection & Hardware Edit Modal (PPPoE Username/Password or MAC + Hardware & Fiber) */}
       {activeModal === "hardware" && data && (
@@ -2434,7 +2393,7 @@ export default function ClientProfilePage() {
               e.preventDefault();
               setErr(null);
               try {
-                await api(`/v1/merchant/clients/${clientId}`, {
+                const saved = await api<{ fiberStock?: string | null }>(`/v1/merchant/clients/${clientId}`, {
                   method: "PATCH",
                   json: {
                     ...(data.client.isMacUser
@@ -2444,6 +2403,7 @@ export default function ClientProfilePage() {
                           ...(newPppoePass.trim() ? { pppoePassword: newPppoePass.trim() } : {}),
                         }),
                     fiberMetersUsed: hwFiber === "" ? null : Number(hwFiber),
+                    ...(hwFiberItem ? { fiberItemTypeId: hwFiberItem } : {}),
                     onuVendor: hwOnuVendor.trim() || null,
                     onuMac: hwOnuMac.trim() || null,
                     homeRouterVendor: hwRouterVendor.trim() || null,
@@ -2451,9 +2411,10 @@ export default function ClientProfilePage() {
                   },
                 });
                 setActiveModal(null);
-                setNotice(`${t(lang, "savedMsg")}`);
+                setHwFiberItem("");
+                setNotice(t(lang, saved.fiberStock === "not_tracked" && me?.role === "merchant" ? "iv_fiberNotTracked" : "savedMsg"));
                 load(clientId!);
-              } catch (ex) { setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")); }
+              } catch (ex) { setErr(errText(lang, ex)); }
             }}>
               <div className="wiz-grid">
                 {data.client.isMacUser ? (
@@ -2482,7 +2443,8 @@ export default function ClientProfilePage() {
                     </label>
                   </>
                 )}
-                <label>{t(lang, "fiberMetersLabel")} (0 = return)<input type="number" min={0} value={hwFiber} onChange={(e) => setHwFiber(e.target.value)} /></label>
+                <label>{t(lang, "fiberMetersLabel")} ({t(lang, "lg_zeroReturn")})<input type="number" min={0} value={hwFiber} onChange={(e) => setHwFiber(e.target.value)} /></label>
+                <FiberTypeSelect lang={lang} value={hwFiberItem} onChange={setHwFiberItem} />
                 <label>{t(lang, "onuVendorLabel")}<input value={hwOnuVendor} onChange={(e) => setHwOnuVendor(e.target.value)} /></label>
                 <label>{t(lang, "onuMacLabel")}<input value={hwOnuMac} onChange={(e) => setHwOnuMac(e.target.value)} placeholder="AA:BB:CC:11:22:33" /></label>
                 <label>{t(lang, "homeRouterVendorLabel")}<input value={hwRouterVendor} onChange={(e) => setHwRouterVendor(e.target.value)} /></label>
@@ -2543,7 +2505,7 @@ export default function ClientProfilePage() {
                 <div>{t(lang, "monthlyBillLabel")}: <strong>{formatMoney(subForm.pricePaisa, lang)}</strong></div>
                 {formKind === "btrc" && (
                   <>
-                    <div>POP / Zone / Area: <strong>{[subForm.popName, subForm.zoneName, subForm.areaName].filter(Boolean).join(" / ") || "—"}</strong></div>
+                    <div>{t(lang, "popZoneArea")}: <strong>{[subForm.popName, subForm.zoneName, subForm.areaName].filter(Boolean).join(" / ") || "—"}</strong></div>
                     <div>{lang === "bn" ? "বিভাগ / জেলা / থানা" : "Division / District / Thana"}: <strong>{[subForm.division, subForm.district, subForm.thana].filter(Boolean).join(" / ") || "—"}</strong></div>
                   </>
                 )}
@@ -2599,7 +2561,7 @@ export default function ClientProfilePage() {
                 setNotice(`${adjustKind === "due" ? t(lang, "dueBucketLabel") : t(lang, "advanceBucketLabel")} ${lang === "bn" ? "আপডেট হয়েছে ✓" : "updated ✓"}`);
                 load(clientId);
               } catch (ex) {
-                setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+                setErr(errText(lang, ex));
               }
             }}>
               <label>
@@ -2652,7 +2614,7 @@ export default function ClientProfilePage() {
                   <div style={{ fontSize: 12.5, display: "grid", gap: 6 }}>
                     <div>{lang === "bn" ? "অনুরোধকারী" : "Requested By"}: <strong>{s.requestedByName}</strong> ({s.requestedByRole})</div>
                     <div>
-                      Gateway IP:{" "}
+                      {t(lang, "lg_gatewayIp")}:{" "}
                       {s.gatewayIp ? (
                         <code>{s.gatewayIp}</code>
                       ) : (
@@ -2697,7 +2659,7 @@ export default function ClientProfilePage() {
                           await api(`/v1/merchant/remote-tunnel/sessions/${s.id}/end`, { method: "POST" });
                           await loadTunnel(clientId);
                         } catch (ex) {
-                          setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+                          setErr(errText(lang, ex));
                         } finally {
                           setTunnelBusy(false);
                         }
@@ -2723,7 +2685,7 @@ export default function ClientProfilePage() {
                     });
                     await loadTunnel(clientId);
                   } catch (ex) {
-                    setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+                    setErr(errText(lang, ex));
                   } finally {
                     setTunnelBusy(false);
                   }
@@ -2762,7 +2724,7 @@ export default function ClientProfilePage() {
                     <tr>
                       <th style={{ padding: "7px 8px" }}>{t(lang, "dateCol")}</th>
                       <th style={{ padding: "7px 8px" }}>{lang === "bn" ? "স্টাফ" : "Staff"}</th>
-                      <th style={{ padding: "7px 8px" }}>Gateway</th>
+                      <th style={{ padding: "7px 8px" }}>{t(lang, "lg_gateway")}</th>
                       <th style={{ padding: "7px 8px" }}>{t(lang, "statusCol")}</th>
                       <th style={{ padding: "7px 8px" }}>{lang === "bn" ? "বন্ধকারী" : "Ended By"}</th>
                     </tr>
@@ -2811,6 +2773,9 @@ export default function ClientProfilePage() {
             </div>
           </div>
         </div>
+      )}
+      {showLaser && data?.onu && (
+        <OnuInfoModal onuId={data.onu.id} lang={lang} mayControl={canPerm("olt.onu_control")} onClose={() => setShowLaser(false)} />
       )}
     </Shell>
   );

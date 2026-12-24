@@ -67,7 +67,8 @@ clearedBilling.get("/pay-system/devices", requirePermission("collection.view"), 
 
 clearedBilling.post(
   "/pay-system/sms",
-  requirePermission("payments.unmatched.manage"),
+  // Merchant account only: whoever can post an SMS here can recharge a line, so staff must not.
+  requirePermission("settings.manage"),
   zValidator("json", z.object({
     provider: z.enum(["bkash", "nagad", "rocket", "upay", "bank"]),
     accountNumber: z.string().trim().min(5),
@@ -106,7 +107,7 @@ clearedBilling.get("/pay-system/suspicious", requirePermission("payments.unmatch
     SELECT id, provider, trx_id AS "trxId", amount_paisa AS "amountPaisa", sender_msisdn AS "senderMsisdn",
            reference, sender_id AS "senderId", balance_before_paisa AS "balanceBeforePaisa",
            balance_after_paisa AS "balanceAfterPaisa", hold_reason_key AS "holdReasonKey", created_at AS "receivedAt"
-    FROM incoming_transfers WHERE status = 'suspicious' ORDER BY created_at DESC LIMIT 100`);
+    FROM incoming_transfers WHERE status = 'suspicious' ORDER BY created_at DESC LIMIT 5000`);
   return c.json({ items });
 });
 
@@ -227,7 +228,7 @@ clearedBilling.get("/expiry-calendar", requirePermission("billing.view"), async 
         AND (${ownerIds}::uuid[] IS NULL OR cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))
         AND (${like}::text IS NULL OR cl.name ILIKE ${like} OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like} OR LOWER(cl.code) = LOWER(${norm}) OR (${sq.allowPhoneSubstr}::boolean AND cl.phone LIKE ${normLike}) OR (NOT ${sq.allowPhoneSubstr}::boolean AND cl.phone = ${norm}))
       ORDER BY "isOverdueUnrecharged" DESC, cl.expires_on ASC, cl.name ASC
-      LIMIT 300`;
+      LIMIT 5000`;
 
     return { days, cards: cards!, monthClients };
   });
@@ -289,7 +290,7 @@ clearedBilling.post(
   requirePermission("billing.collect"),
   zValidator("json", z.object({
     action: z.enum(["sms", "make_inactive"]),
-    clientIds: z.array(z.string().uuid()).min(1).max(200),
+    clientIds: z.array(z.string().uuid()).min(1).max(10_000),
     templateCode: z.string().default("expire_reminder"),
   })),
   async (c) => {
@@ -367,7 +368,7 @@ clearedBilling.get("/due", requirePermission("billing.view"), async (c) => {
         AND (${areaId}::uuid IS NULL OR cl.area_id = ${areaId})
         AND (${like}::text IS NULL OR cl.name ILIKE ${like} OR COALESCE(cl.pppoe_username::text, '') ILIKE ${like} OR LOWER(cl.code) = LOWER(${norm}) OR (${sq.allowPhoneSubstr}::boolean AND cl.phone LIKE ${normLike}) OR (NOT ${sq.allowPhoneSubstr}::boolean AND cl.phone = ${norm}))
       ORDER BY "overdueDays" DESC, cl.due_paisa DESC
-      LIMIT 300`;
+      LIMIT 5000`;
     return { rows: dueRows, areasWithDue: dueAreas };
   });
 
@@ -463,7 +464,7 @@ clearedBilling.get("/due/resellers", requirePermission("resellers.view"), async 
                      FROM reseller_ledger rl WHERE rl.reseller_id = u.id), 0) AS balance_paisa
     FROM users u
     LEFT JOIN reseller_profiles rp ON rp.user_id = u.id
-    WHERE u.role IN ('reseller', 'sub_reseller', 'retailer') AND u.active = true
+    WHERE u.role IN ('reseller', 'sub_reseller', 'retailer') AND u.deleted_at IS NULL
       AND (${isResellerRole(user.role) ? user.userId : null}::uuid IS NULL OR u.parent_user_id = ${user.userId})
       AND (${like}::text IS NULL OR u.name ILIKE ${like} OR u.email::text ILIKE ${like} OR (${sq.allowPhoneSubstr}::boolean AND rp.phone LIKE ${normLike}) OR (NOT ${sq.allowPhoneSubstr}::boolean AND rp.phone = ${norm}))
     ORDER BY balance_paisa DESC, u.name ASC`);

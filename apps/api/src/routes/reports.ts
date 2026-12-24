@@ -176,7 +176,7 @@ reports.get("/total-collection", requirePermission("reports.view"), async (c) =>
         AND (${provider}::text IS NULL OR p.method = ${provider})
         AND (${receivingNumber}::text IS NULL OR p.receiving_number = ${receivingNumber})
       ORDER BY p.received_at DESC
-      LIMIT 500`;
+      LIMIT 5000`;
 
     return {
       summary: summary!,

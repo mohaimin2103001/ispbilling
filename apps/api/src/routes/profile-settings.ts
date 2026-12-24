@@ -1,5 +1,5 @@
 import { decrypt, encrypt, hashPassword, sha256Hex, verifyPassword } from "@isp/crypto";
-import { appendActivity, DEFAULT_THRESHOLDS, enqueue, getEntitlements, listPlans, sendTelegramBotMessage, tenantTx } from "@isp/db";
+import { appendActivity, DEFAULT_THRESHOLDS, enqueue, getEntitlements, keepDeleted, listPlans, sendTelegramBotMessage, tenantTx } from "@isp/db";
 import { planMonthlyPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -7,6 +7,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
 import { CodedError } from "../lib/errors.js";
+import { isPicture, PAY_METHODS } from "../lib/payment-methods.js";
 import { requireAnyPermission, requirePermission } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
@@ -435,41 +436,26 @@ profileSettings.get("/settings/payment", requirePermission("settings.view"), asy
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const [tAccess] = await tx<{ gateway_access_enabled: boolean; pay_system_access_enabled: boolean }[]>`
       SELECT gateway_access_enabled, pay_system_access_enabled FROM tenants WHERE id = ${user.tenantId}`;
-    const rawGateways = await tx<{
-      id: string; provider: string; enabled: boolean; sandbox: boolean; fee_percent: string; fee_borne_by: string; credentials_enc: Buffer | null; updatedAt: string;
-    }[]>`
-      SELECT id, provider, enabled, sandbox, COALESCE(fee_percent, 0)::text AS fee_percent,
-             COALESCE(fee_borne_by, 'merchant') AS fee_borne_by, credentials_enc, updated_at AS "updatedAt"
-      FROM payment_gateways ORDER BY provider`;
-
-    const dek = rawGateways.some((g) => g.credentials_enc) ? await tenantDek(tx, user.tenantId, c.get("deps").kek) : null;
-    const gateways = rawGateways.map((g) => {
-      let maskedMerchantId: string | null = null;
-      let maskedSecret: string | null = null;
-      if (g.credentials_enc && dek) {
-        try {
-          const parsed = JSON.parse(decrypt(g.credentials_enc, dek).toString("utf8")) as Record<string, string>;
-          const mid = parsed.merchantId ?? "";
-          const sec = parsed.apiKey ?? parsed.secret ?? "";
-          if (mid) maskedMerchantId = mid.length > 4 ? `••••${mid.slice(-4)}` : "••••";
-          if (sec) maskedSecret = sec.length > 4 ? `••••${sec.slice(-4)}` : "••••";
-        } catch {
-          maskedSecret = "••••";
-        }
-      }
+    const saved = await tx<{ provider: string; enabled: boolean; sandbox: boolean; fee: string; credentials_enc: Buffer | null; name: string | null; number: string | null; instructions: string | null; qr: string | null; updatedAt: string }[]>`
+      SELECT provider, enabled, sandbox, COALESCE(fee_percent, 0)::text AS fee, credentials_enc, account_name AS name, account_number AS number,
+             instructions, qr_data_url AS qr, updated_at AS "updatedAt" FROM payment_gateways`;
+    const dek = saved.some((g) => g.credentials_enc) ? await tenantDek(tx, user.tenantId, c.get("deps").kek) : null;
+    // Of the keys only the names go out, never a value or a piece of one.
+    const gateways = Object.entries(PAY_METHODS).map(([provider, m]) => {
+      const g = saved.find((x) => x.provider === provider);
+      const has = g?.credentials_enc ? openCredentials(g.credentials_enc, dek!) : {};
+      const savedKeys = [...m.needs, ...(m.optional ?? [])].filter((k) => (k === "qr" ? g?.qr : k === "accountNumber" ? g?.number : has[k]));
       return {
-        id: g.id,
-        provider: g.provider,
-        enabled: g.enabled,
-        sandbox: g.sandbox,
-        feePercent: Number(g.fee_percent ?? 0),
-        feeBorneBy: g.fee_borne_by ?? "merchant",
-        hasCredentials: Boolean(g.credentials_enc),
-        maskedMerchantId,
-        maskedSecret,
-        updatedAt: g.updatedAt,
+        provider, kind: m.kind, needs: m.needs, optional: m.optional ?? [], added: Boolean(g),
+        enabled: g?.enabled ?? false, sandbox: g?.sandbox ?? true, feePercent: Number(g?.fee ?? 0),
+        savedKeys, complete: m.needs.every((k) => savedKeys.includes(k)),
+        accountName: g?.name ?? null, accountNumber: g?.number ?? null, instructions: g?.instructions ?? null, qrDataUrl: g?.qr ?? null,
+        updatedAt: g?.updatedAt ?? null,
       };
     });
+    const [phones] = await tx<{ n: number; heard: string | null }[]>`
+      SELECT (SELECT count(*)::int FROM pay_system_devices) AS n,
+             (SELECT max(created_at) FROM incoming_transfers WHERE channel = 'pay_system') AS heard`;
 
     const sendMoneyNumbers = await tx`
       SELECT s.id, s.provider, s.phone_number AS "phoneNumber", s.label,
@@ -483,64 +469,88 @@ profileSettings.get("/settings/payment", requirePermission("settings.view"), asy
       paySystemAccessEnabled: tAccess?.pay_system_access_enabled ?? true,
       gateways,
       sendMoneyNumbers,
+      /** Send Money is matched by itself only when the Pay System is on and has been set up for this merchant. */
+      autoMatch: { on: (tAccess?.pay_system_access_enabled ?? true) && (phones!.n > 0 || phones!.heard !== null), lastAt: phones!.heard },
     };
   });
   return c.json(data);
 });
+
+const openCredentials = (blob: Buffer, dek: Buffer): Record<string, string> => {
+  try {
+    return JSON.parse(decrypt(blob, dek).toString("utf8")) as Record<string, string>;
+  } catch {
+    return {};
+  }
+};
+const payOwner = (user: { role: string }) => {
+  if (user.role !== "merchant") throw new CodedError(403, "merchant_only", "Only the merchant can change payment methods");
+};
+const payMethod = (provider: string) => {
+  const m = Object.hasOwn(PAY_METHODS, provider) ? PAY_METHODS[provider]! : null;
+  if (!m) throw new CodedError(404, "not_found", "Not found");
+  return m;
+};
 
 profileSettings.put(
   "/settings/payment/gateway/:provider",
   requirePermission("settings.manage"),
   zValidator("json", z.object({
     enabled: z.boolean(),
-    sandbox: z.boolean().default(true),
-    feePercent: z.number().min(0).max(100).default(0),
-    credentials: z.record(z.string(), z.string()).optional(),
+    sandbox: z.boolean().optional(),
+    feePercent: z.number().min(0).max(100).optional(),
+    /** Only what was typed now. A key that is left out or empty stays as it was saved. */
+    credentials: z.record(z.string().max(40), z.string().trim().max(5000)).optional(),
+    accountName: z.string().trim().max(80).optional(),
+    accountNumber: z.string().trim().max(30).regex(/^[0-9+ -]*$/).optional(),
+    instructions: z.string().trim().max(500).optional(),
+    qrDataUrl: z.string().max(700_000).nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
-    if (user.role !== "merchant") {
-      throw new HTTPException(403, { message: "Only Merchant can update Invoice settings" });
-    }
+    payOwner(user);
     const provider = c.req.param("provider");
-    if (!["bkash", "sslcommerz", "shurjopay"].includes(provider)) {
-      throw new HTTPException(400, { message: "unsupported gateway provider" });
-    }
+    const m = payMethod(provider);
     const b = c.req.valid("json");
+    if (b.qrDataUrl && !isPicture(b.qrDataUrl)) throw new CodedError(400, "pg_qr_type", "The QR must be a PNG, JPG or WebP picture under 500 KB");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [tAccess] = await tx<{ gateway_access_enabled: boolean }[]>`
-        SELECT gateway_access_enabled FROM tenants WHERE id = ${user.tenantId}`;
-      if (tAccess && !tAccess.gateway_access_enabled) {
-        throw new HTTPException(403, { message: "Payment Gateway access is not enabled for your account" });
-      }
-      let credEnc: Buffer | null = null;
-      if (b.credentials) {
-        const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
-        credEnc = encrypt(JSON.stringify(b.credentials), dek);
-      }
+      const [tAccess] = await tx<{ allowed: boolean }[]>`SELECT gateway_access_enabled AS allowed FROM tenants WHERE id = ${user.tenantId}`;
+      if (m.kind === "online" && !tAccess!.allowed) throw new CodedError(403, "pg_no_access", "Online payment is not enabled for your account");
+      const [old] = await tx<{ sandbox: boolean; fee: string; credentials_enc: Buffer | null; name: string | null; number: string | null; instructions: string | null; qr: string | null }[]>`
+        SELECT sandbox, fee_percent::text AS fee, credentials_enc, account_name AS name, account_number AS number, instructions, qr_data_url AS qr
+        FROM payment_gateways WHERE provider = ${provider} FOR UPDATE`;
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+      const keys = old?.credentials_enc ? openCredentials(old.credentials_enc, dek) : {};
+      const typed = Object.entries(b.credentials ?? {}).filter(([k, v]) => v && m.kind === "online" && [...m.needs, ...(m.optional ?? [])].includes(k));
+      for (const [k, v] of typed) keys[k] = v;
+      const now = {
+        name: b.accountName ?? old?.name ?? "", number: b.accountNumber ?? old?.number ?? "",
+        instructions: b.instructions ?? old?.instructions ?? "", qr: b.qrDataUrl === undefined ? old?.qr ?? null : b.qrDataUrl,
+      };
+      const missing = m.needs.filter((k) => !(k === "qr" ? now.qr : k === "accountNumber" ? now.number : keys[k]));
+      if (b.enabled && missing.length) throw new CodedError(422, "pg_incomplete", "Fill in everything this method needs before turning it on");
+      const enc = Object.keys(keys).length ? encrypt(JSON.stringify(keys), dek) : null;
       await tx`
-        INSERT INTO payment_gateways (tenant_id, provider, enabled, sandbox, fee_percent, fee_borne_by, credentials_enc)
-        VALUES (${user.tenantId}, ${provider}, ${b.enabled}, ${b.sandbox}, ${b.feePercent}, 'merchant', ${credEnc})
+        INSERT INTO payment_gateways (tenant_id, provider, enabled, sandbox, fee_percent, fee_borne_by, credentials_enc, account_name, account_number, instructions, qr_data_url)
+        VALUES (${user.tenantId}, ${provider}, ${b.enabled}, ${b.sandbox ?? old?.sandbox ?? true}, ${b.feePercent ?? Number(old?.fee ?? 0)}, 'merchant', ${enc},
+                ${now.name || null}, ${now.number || null}, ${now.instructions || null}, ${now.qr})
         ON CONFLICT (tenant_id, provider) DO UPDATE SET
-          enabled = EXCLUDED.enabled,
-          sandbox = EXCLUDED.sandbox,
-          fee_percent = EXCLUDED.fee_percent,
-          fee_borne_by = 'merchant',
-          credentials_enc = COALESCE(EXCLUDED.credentials_enc, payment_gateways.credentials_enc),
-          updated_at = now()`;
+          enabled = EXCLUDED.enabled, sandbox = EXCLUDED.sandbox, fee_percent = EXCLUDED.fee_percent, credentials_enc = EXCLUDED.credentials_enc,
+          account_name = EXCLUDED.account_name, account_number = EXCLUDED.account_number, instructions = EXCLUDED.instructions,
+          qr_data_url = EXCLUDED.qr_data_url, updated_at = now()`;
+      // Which keys changed is worth knowing; what they are is not written down.
       await appendActivity(tx, user.tenantId, {
-        actorId: user.userId,
-        action: "settings.gateway_updated",
-        entity: "payment_gateway",
-        entityId: provider,
-        diff: { enabled: b.enabled, sandbox: b.sandbox, feePercent: b.feePercent, feeBorneBy: "merchant" },
+        actorId: user.userId, action: "settings.gateway_updated", entity: "payment_gateway", entityId: provider,
+        diff: {
+          enabled: b.enabled, keysChanged: typed.map(([k]) => k),
+          ...(now.number !== (old?.number ?? "") ? { accountNumber: now.number } : {}), ...(now.qr !== (old?.qr ?? null) ? { qrChanged: true } : {}),
+        },
       });
     });
     return c.json({ ok: true });
   },
 );
 
-/** Part 2 & Part 3 — Global Client ID Start/Mode & Promise Days (0–5) Settings */
 profileSettings.get("/settings/client-id", requirePermission("settings.view"), async (c) => {
   const user = c.get("user");
   const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
@@ -681,9 +691,13 @@ profileSettings.post(
 
 profileSettings.delete("/settings/payment/gateway/:provider", requirePermission("settings.manage"), async (c) => {
   const user = c.get("user");
+  payOwner(user);
   const provider = c.req.param("provider");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
-    await tx`DELETE FROM payment_gateways WHERE provider = ${provider}`;
+    const [g] = await tx<{ id: string }[]>`SELECT id FROM payment_gateways WHERE provider = ${provider}`;
+    if (!g) throw new CodedError(404, "not_found", "Not found");
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "settings", table: "payment_gateways", id: g.id, name: provider });
+    await tx`DELETE FROM payment_gateways WHERE id = ${g.id}`;
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
       action: "settings.gateway_deleted",
@@ -733,8 +747,12 @@ profileSettings.patch(
 
 profileSettings.delete("/settings/payment/send-money/:id", requirePermission("settings.manage"), async (c) => {
   const user = c.get("user");
+  payOwner(user);
   const id = c.req.param("id");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [g] = await tx<{ name: string }[]>`SELECT provider || ' ' || phone_number AS name FROM send_money_numbers WHERE id::text = ${id}`;
+    if (!g) throw new CodedError(404, "not_found", "Not found");
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "settings", table: "send_money_numbers", id, name: g.name });
     await tx`DELETE FROM send_money_numbers WHERE id = ${id}`;
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,

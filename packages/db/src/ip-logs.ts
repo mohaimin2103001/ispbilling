@@ -70,8 +70,9 @@ export async function resolveSessionSnapshot(
       SELECT u.olt_id, o.name AS olt_name, u.pon_port
       FROM olt_onus u
       JOIN olts o ON o.id = u.olt_id
-      WHERE u.client_id = ${clientId} AND u.tenant_id = ${tenantId}
-      ORDER BY u.updated_at DESC
+      JOIN clients c ON c.id = ${clientId}
+      WHERE u.tenant_id = ${tenantId} AND (u.client_id = c.id OR upper(c.last_caller_id_mac) = ANY(u.cpe_macs))
+      ORDER BY (upper(c.last_caller_id_mac) = ANY(u.cpe_macs)) DESC NULLS LAST, u.updated_at DESC
       LIMIT 1`;
     if (onu) {
       oltId = onu.olt_id;
@@ -148,7 +149,7 @@ export async function getIpLogLive(tx: Tx, tenantId: string, opts: { q?: string 
         OR COALESCE(os.mac_address, '') ILIKE ${like}
       )
     ORDER BY os.started_at DESC
-    LIMIT 300`;
+    LIMIT 5000`;
 
   return {
     summary: {
@@ -312,6 +313,8 @@ export async function listIpLogHistory(
     to?: string | null;
     page: number;
     pageSize: number;
+    /** ORDER BY text built by the caller from its own fixed column list. */
+    orderBy?: string;
   },
 ) {
   const q = (opts.q ?? "").trim();
@@ -424,7 +427,7 @@ export async function listIpLogHistory(
      LEFT JOIN routers r ON r.id = e.router_id
      LEFT JOIN olts o ON o.id = e.olt_id
      ${whereSql}
-     ORDER BY e.ended_at DESC
+     ORDER BY ${opts.orderBy ?? "e.ended_at DESC, e.id"}
      LIMIT $7 OFFSET $8`,
     [...params, opts.pageSize, offset],
   );

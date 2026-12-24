@@ -1,6 +1,13 @@
 import { zValidator } from "@hono/zod-validator";
+import { decrypt, encrypt, sha256Hex } from "@isp/crypto";
 import {
+  appendActivity,
+  CALL_FIELDS,
   decryptPbxSecret,
+  gatewayHost,
+  keepDeleted,
+  openConfig,
+  sealConfig,
   getPbxSettingsPublic,
   matchClientsByPhone,
   pbxAdapter,
@@ -8,12 +15,16 @@ import {
   tenantTx,
   upsertPbxSettings,
   type PbxProvider,
+  type Tx,
 } from "@isp/db";
+import { randomBytes } from "node:crypto";
 import { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import { CodedError } from "../lib/errors.js";
+import { GatewayRequest, mergeGateway, publicApiBase } from "../lib/message-gateways.js";
 import { isResellerRole } from "@isp/authz";
-import { getBranchScope, getResellerScopeIds, requirePermission } from "../middleware.js";
+import { assertClientInScope, getBranchScope, getResellerScopeIds, requirePermission } from "../middleware.js";
 
 export const cti = new Hono<AppEnv>();
 
@@ -30,7 +41,13 @@ cti.put(
   zValidator(
     "json",
     z.object({
-      provider: z.enum(["asterisk_ami", "asterisk_ari", "freepbx", "generic"]).default("asterisk_ami"),
+      provider: z.enum(["asterisk_ami", "asterisk_ari", "freepbx", "generic", "http_api"]).default("asterisk_ami"),
+      company: z.string().trim().max(80).default(""),
+      dialContext: z.string().trim().regex(/^[A-Za-z0-9_-]{1,40}$/).default("from-internal"),
+      fieldMap: z.partialRecord(z.enum(CALL_FIELDS), z.string().trim().max(80)).default({}),
+      statusMap: z.record(z.string().max(40), z.enum(["ringing", "answered", "busy", "no_answer", "missed", "completed", "failed"])).default({}),
+      /** The company's own "start a call" request; only for http_api. */
+      callApi: GatewayRequest.optional(),
       host: z.string().trim().max(120),
       port: z.number().int().min(1).max(65535).default(5038),
       username: z.string().trim().max(80),
@@ -43,34 +60,71 @@ cti.put(
     const user = c.get("user");
     const b = c.req.valid("json");
     const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      await upsertPbxSettings(tx, user.tenantId, c.get("deps").kek, b);
+      const { kek } = c.get("deps");
+      const { callApi, fieldMap, ...rest } = b;
+      const [old] = await tx<{ host: string; call_api_enc: Buffer | null; secret_enc: Buffer | null }[]>`SELECT host, call_api_enc, secret_enc FROM pbx_settings WHERE tenant_id = ${user.tenantId}`;
+      // The saved secret belongs to the old address; a new server must not be given it.
+      if (old?.secret_enc && old.host && old.host !== b.host && !b.secret?.trim() && b.provider !== "http_api") throw new CodedError(400, "gw_retype", "The address changed, so type the keys again");
+      const cfg = callApi ? mergeGateway(callApi, old?.call_api_enc ? openConfig(old.call_api_enc, kek) : null, []) : null;
+      await upsertPbxSettings(tx, user.tenantId, kek, { ...rest, fieldMap: Object.fromEntries(Object.entries(fieldMap).filter(([, v]) => v)) as Record<string, string> });
+      if (cfg) await tx`UPDATE pbx_settings SET call_api_enc = ${sealConfig(cfg, kek)}, call_api_host = ${gatewayHost(cfg.url)} WHERE tenant_id = ${user.tenantId}`;
+      await appendActivity(tx, user.tenantId, {
+        actorId: user.userId, action: "cti.pbx_saved", entity: "pbx_settings", entityId: user.tenantId,
+        diff: { company: b.company, provider: b.provider, host: cfg ? gatewayHost(cfg.url) : b.host, enabled: b.enabled },
+      });
       return getPbxSettingsPublic(tx, user.tenantId);
     });
     return c.json(out);
   },
 );
 
+/** The address of the phone system with its secrets opened. Stays on the server. */
+async function pbxTarget(tx: Tx, tenantId: string, kek: Buffer) {
+  const [r] = await tx<{ provider: PbxProvider; host: string; port: number; username: string; secret_enc: Buffer | null; enabled: boolean; dial_context: string; call_api_enc: Buffer | null }[]>`
+    SELECT provider, host, port, username, secret_enc, enabled, dial_context, call_api_enc FROM pbx_settings WHERE tenant_id = ${tenantId}`;
+  if (!r || (r.provider === "http_api" ? !r.call_api_enc : !r.host)) return null;
+  return {
+    provider: r.provider, host: r.host, port: r.port, username: r.username, enabled: r.enabled, dialContext: r.dial_context,
+    secret: decryptPbxSecret(r.secret_enc, kek), callApi: r.call_api_enc ? openConfig(r.call_api_enc, kek) : null,
+  };
+}
+
+/** The address the phone company sends its call notices to. Made on first use; "new" makes the old one stop working. */
+cti.post("/settings/hook", requirePermission("settings.manage"), zValidator("json", z.object({ renew: z.boolean().default(false) })), async (c) => {
+  const user = c.get("user");
+  const { kek, sql } = c.get("deps");
+  const { renew } = c.req.valid("json");
+  const token = await tenantTx(sql, user, async (tx) => {
+    const [r] = await tx<{ hook_token_enc: Buffer | null }[]>`SELECT hook_token_enc FROM pbx_settings WHERE tenant_id = ${user.tenantId} FOR UPDATE`;
+    if (!r) throw new CodedError(409, "pbx_not_set", "Save the PBX settings first");
+    if (r.hook_token_enc && !renew) return decrypt(r.hook_token_enc, kek).toString("utf8");
+    const fresh = randomBytes(32).toString("base64url");
+    await tx`UPDATE pbx_settings SET hook_token_enc = ${encrypt(fresh, kek)}, hook_token_hash = ${sha256Hex(fresh)} WHERE tenant_id = ${user.tenantId}`;
+    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "cti.hook_made", entity: "pbx_settings", entityId: user.tenantId, diff: { renew } });
+    return fresh;
+  });
+  return c.json({ url: `${publicApiBase(c)}/v1/pbx-hook/${token}` });
+});
+
+cti.delete("/settings", requirePermission("settings.manage"), async (c) => {
+  const user = c.get("user");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [r] = await tx<{ id: string; company: string; provider: string }[]>`SELECT id, company, provider FROM pbx_settings WHERE tenant_id = ${user.tenantId}`;
+    if (!r) throw new CodedError(404, "not_found", "Not found");
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "callcenter", table: "pbx_settings", id: r.id, name: r.company || r.provider });
+    await tx`DELETE FROM pbx_settings WHERE tenant_id = ${user.tenantId}`;
+    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "cti.pbx_deleted", entity: "pbx_settings", entityId: r.id, diff: { company: r.company, provider: r.provider } });
+  });
+  return c.json({ ok: true });
+});
+
 cti.post("/settings/test", requirePermission("settings.manage"), async (c) => {
   const user = c.get("user");
+  const target = await tenantTx(c.get("deps").sql, user, (tx) => pbxTarget(tx, user.tenantId, c.get("deps").kek));
+  if (!target) return c.json({ ok: false, message: "PBX host is not configured" });
+  const probe = await pbxAdapter.testConnection(target);
+  if (target.provider === "http_api") return c.json(probe);
   const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const [r] = await tx<{
-      provider: PbxProvider;
-      host: string;
-      port: number;
-      username: string;
-      secret_enc: Buffer | null;
-    }[]>`
-      SELECT provider, host, port, username, secret_enc FROM pbx_settings WHERE tenant_id = ${user.tenantId}`;
-    if (!r || !r.host) {
-      return { ok: false, message: "PBX host is not configured" };
-    }
-    const probe = await pbxAdapter.testConnection({
-      provider: r.provider,
-      host: r.host,
-      port: r.port,
-      username: r.username,
-      secret: decryptPbxSecret(r.secret_enc, c.get("deps").kek),
-    });
     await tx`
       UPDATE pbx_settings
       SET status = ${probe.ok ? "connected" : "error"},
@@ -101,6 +155,7 @@ cti.get("/extensions", async (c) => {
 
 cti.post(
   "/extensions",
+  requirePermission("settings.manage"),
   zValidator("json", z.object({ userId: z.string().uuid(), extensionNumber: z.string().trim().min(1).max(30), status: z.enum(["online", "offline", "busy"]).default("online") })),
   async (c) => {
     const user = c.get("user");
@@ -134,11 +189,16 @@ cti.patch(
   },
 );
 
-cti.delete("/extensions/:id", async (c) => {
+cti.delete("/extensions/:id", requirePermission("settings.manage"), async (c) => {
   const user = c.get("user");
-  await tenantTx(c.get("deps").sql, user, (tx) =>
-    tx`DELETE FROM agent_extensions WHERE id = ${c.req.param("id")} AND tenant_id = ${user.tenantId}`,
-  );
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [x] = await tx<{ id: string; extension_number: string; name: string }[]>`
+      SELECT ae.id, ae.extension_number, u.name FROM agent_extensions ae JOIN users u ON u.id = ae.user_id WHERE ae.id = ${c.req.param("id")}`;
+    if (!x) throw new CodedError(404, "not_found", "Not found");
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "callcenter", table: "agent_extensions", id: x.id, name: `${x.extension_number} (${x.name})` });
+    await tx`DELETE FROM agent_extensions WHERE id = ${x.id}`;
+    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "cti.extension_deleted", entity: "agent_extension", entityId: x.id, diff: { extension: x.extension_number } });
+  });
   return c.json({ ok: true });
 });
 
@@ -266,53 +326,22 @@ cti.post(
     const b = c.req.valid("json");
     const callId = `out-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      let ext = b.extensionNumber ?? null;
-      if (!ext) {
-        const [ae] = await tx<{ extension_number: string }[]>`
-          SELECT extension_number FROM agent_extensions WHERE tenant_id = ${user.tenantId} AND user_id = ${user.userId} LIMIT 1`;
-        ext = ae?.extension_number ?? "101";
-      }
-
-      const [pbx] = await tx<{ provider: PbxProvider; host: string; port: number; username: string; secret_enc: Buffer | null; enabled: boolean }[]>`
-        SELECT provider, host, port, username, secret_enc, enabled FROM pbx_settings WHERE tenant_id = ${user.tenantId}`;
-
-      let status: "ringing" | "answered" | "failed" = "ringing";
-      let note = "Ringing agent extension " + ext;
-
-      if (pbx && pbx.enabled && pbx.host) {
-        const orig = await pbxAdapter.originateCall({
-          provider: pbx.provider,
-          host: pbx.host,
-          port: pbx.port,
-          username: pbx.username,
-          secret: decryptPbxSecret(pbx.secret_enc, c.get("deps").kek),
-          extension: ext,
-          targetPhone: b.phone,
-          callId,
-        });
-        if (!orig.ok) {
-          status = "failed";
-          note = orig.message ?? "PBX unreachable (billing unaffected)";
-        } else {
-          note = orig.message ?? note;
-        }
-      }
-
-      const logId = await recordCallEvent(tx, user.tenantId, {
-        callId,
-        direction: "outbound",
-        callerNumber: ext,
-        receiverNumber: b.phone,
-        extensionNumber: ext,
-        agentUserId: user.userId,
-        clientId: b.clientId ?? null,
-        status,
-        callNotes: note,
-      });
-      return { id: logId, callId, extensionNumber: ext, targetPhone: b.phone, status, message: note };
+    const { sql, kek } = c.get("deps");
+    const { ext, target } = await tenantTx(sql, user, async (tx) => {
+      if (b.clientId) await assertClientInScope(tx, user, b.clientId);
+      const [ae] = await tx<{ extension_number: string }[]>`
+        SELECT extension_number FROM agent_extensions WHERE tenant_id = ${user.tenantId} AND user_id = ${user.userId} LIMIT 1`;
+      return { ext: b.extensionNumber || ae?.extension_number || null, target: await pbxTarget(tx, user.tenantId, kek) };
     });
-
+    if (!target?.enabled) throw new CodedError(409, "pbx_not_set", "The phone system is not set up yet");
+    if (!ext) throw new CodedError(409, "pbx_no_extension", "You have no extension yet");
+    const started = await pbxAdapter.originateCall({ ...target, extension: ext, targetPhone: b.phone, callId });
+    const status = started.ok ? ("ringing" as const) : ("failed" as const);
+    const note = started.message ?? "";
+    const id = await tenantTx(sql, user, (tx) => recordCallEvent(tx, user.tenantId, {
+      callId, direction: "outbound", callerNumber: ext, receiverNumber: b.phone, extensionNumber: ext, agentUserId: user.userId, clientId: b.clientId ?? null, status, callNotes: note,
+    }));
+    const res = { id, callId, extensionNumber: ext, targetPhone: b.phone, status, message: note };
     return c.json(res, 201);
   },
 );
@@ -345,7 +374,7 @@ cti.get("/calls", requirePermission("clients.view"), async (c) => {
         AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope} OR cl.client_id IS NULL)
         AND (${ownerIds}::uuid[] IS NULL OR c.reseller_id = ANY(${ownerIds}::uuid[]) OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]))
       ORDER BY cl.started_at DESC
-      LIMIT 200`;
+      LIMIT 5000`;
   });
   return c.json({ items });
 });

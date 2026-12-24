@@ -1,10 +1,12 @@
 "use client";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface OfferItem {
   id: string;
@@ -30,7 +32,7 @@ interface PackageChangeReq {
 }
 
 export default function CustomerAppPage() {
-  const { lang } = useAppShell();
+  const { lang, me } = useAppShell();
   const [settings, setSettings] = useState<Record<string, any> | null>(null);
   const [offers, setOffers] = useState<OfferItem[]>([]);
   const [bulletins, setBulletins] = useState<{ id: string; title: string; body: string }[]>([]);
@@ -106,6 +108,10 @@ export default function CustomerAppPage() {
 
   return (
     <Shell>
+      <div className="page-head">
+        <h1>{t(lang, "ca_title")}</h1>
+        {(me?.role === "merchant" || me?.permissions.includes("settings.manage")) && <SectionTrash section="app" lang={lang} onRestored={load} />}
+      </div>
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
 
       {/* Point 30 & Part 6.8: Package Change Approval Queue with Package-wise Filter */}
@@ -117,7 +123,7 @@ export default function CustomerAppPage() {
             {packages.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </div>
-        <div className="table-wrap" style={{ marginTop: 10 }}>
+        <TableBox style={{ marginTop: 10 }}>
           <table>
             <thead>
               <tr>
@@ -161,7 +167,7 @@ export default function CustomerAppPage() {
               {requests.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
 
       {/* Point 29: Offer Module + Bulletin */}
@@ -213,10 +219,12 @@ export default function CustomerAppPage() {
       {/* Part 9: Complete 15 Customer App Permission Switches (OFF = hidden from client portal completely) */}
       <div className="card">
         <h3>{t(lang, "portalSwitchesTitle")}</h3>
+        <p className="hint" style={{ margin: "0 0 12px" }}>{t(lang, "ca_pppoe")}</p>
         {settings && (
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 10, marginTop: 12 }}>
             {[
-              ["allowPasswordChange", "allow_password_change", t(lang, "passwordChangeSwitch")],
+              ["allowPasswordChange", "allow_password_change", t(lang, "ca_password")],
+              ["allowStore", "allow_store", t(lang, "ca_store")],
               ["allowPackageChange", "allow_package_change", t(lang, "pkgChangeSwitch")],
               ["allowOffers", "allow_offers", t(lang, "offersSwitch")],
               ["allowTickets", "allow_tickets", t(lang, "ticketsSwitch")],

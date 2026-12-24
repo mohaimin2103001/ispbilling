@@ -21,9 +21,11 @@ import { z } from "zod";
 import type { AppEnv, PlatformRole } from "../context.js";
 import { clientIp } from "../lib/client-ip.js";
 import { CodedError } from "../lib/errors.js";
+import { orderBy, pageSizeOf } from "../lib/lists.js";
 import { rateLimit } from "../lib/rate-limit.js";
 import { insertSession, setSessionCookie } from "../lib/session.js";
 import { ADMIN_COOKIE } from "../middleware.js";
+import { addMessagingRoutes } from "./platform-messaging.js";
 import { createResetToken, platformDb } from "./public-saas.js";
 
 /** Super admin console. Its own accounts, cookie, database role and audit log; merchants cannot reach it. */
@@ -72,6 +74,7 @@ const uuid = (c: Context, name = "id") => {
   if (!/^[0-9a-f-]{36}$/i.test(v)) throw notFound();
   return v;
 };
+const sizeOf = (c: Context) => pageSizeOf(c.req.query("pageSize"), PAGE);
 const pageOf = (c: Context) => Math.max(1, Math.min(10_000, Number(c.req.query("page")) || 1));
 
 platform.use("*", async (c, next) => {
@@ -267,6 +270,10 @@ platform.get("/search", async (c) => {
 /* ───────── Merchants ───────── */
 
 const SORTS = { newest: "t.created_at DESC", name: "lower(t.name)", clients: "clients DESC, lower(t.name)", ending: "e.ends_at NULLS LAST" } as const;
+const MERCHANT_SORT = {
+  merchant: "lower(t.name)", state: "e.state", plan: "e.chosen_plan_code", clients: "clients",
+  ends: "e.ends_at", active: '"lastActiveAt"', joined: "t.created_at",
+};
 
 platform.get("/merchants", async (c) => {
   const sql = platformDb(c);
@@ -274,8 +281,10 @@ platform.get("/merchants", async (c) => {
   const like = q ? `%${q.replace(/[\\%_]/g, "\\$&")}%` : null;
   const state = c.req.query("state") || null;
   const plan = c.req.query("plan") || null;
-  const sort = SORTS[(c.req.query("sort") ?? "newest") as keyof typeof SORTS] ?? SORTS.newest;
+  const sort = orderBy(MERCHANT_SORT, c.req.query("by"), c.req.query("dir"),
+    `${SORTS[(c.req.query("sort") ?? "newest") as keyof typeof SORTS] ?? SORTS.newest}, t.id`);
   const page = pageOf(c);
+  const size = sizeOf(c);
   const where = sql`
     WHERE (${like}::text IS NULL OR t.name ILIKE ${like} OR t.slug::text ILIKE ${like} OR t.contact_phone ILIKE ${like}
            OR EXISTS (SELECT 1 FROM users u WHERE u.tenant_id = t.id AND u.role = 'merchant' AND u.email::text ILIKE ${like}))
@@ -290,9 +299,9 @@ platform.get("/merchants", async (c) => {
              (SELECT count(*)::int FROM clients x WHERE x.tenant_id = t.id AND x.deleted_at IS NULL AND x.is_online) AS online,
              (SELECT max(created_at) FROM activity_log a WHERE a.tenant_id = t.id) AS "lastActiveAt"
       FROM tenants t CROSS JOIN LATERAL tenant_entitlements(t.id) e ${where}
-      ORDER BY ${sql.unsafe(sort)} LIMIT ${PAGE} OFFSET ${(page - 1) * PAGE}`,
+      ORDER BY ${sql.unsafe(sort)} LIMIT ${size} OFFSET ${(page - 1) * size}`,
   ]);
-  return c.json({ items, total: n!.n, page, pageSize: PAGE });
+  return c.json({ items, total: n!.n, page, pageSize: size });
 });
 
 const NewMerchant = z.object({
@@ -393,6 +402,11 @@ platform.get("/merchants/:id/clients", async (c) => {
   const q = (c.req.query("q") ?? "").trim().slice(0, 80);
   const like = q ? `%${q.replace(/[\\%_]/g, "\\$&")}%` : null;
   const page = pageOf(c);
+  const size = sizeOf(c);
+  const order = orderBy({
+    name: "lower(c.name)", pppoe: "lower(c.pppoe_username::text)", package: "lower(p.name)", reseller: "lower(r.name)",
+    status: "c.status", expires: "c.expires_on", due: "c.due_paisa",
+  }, c.req.query("by"), c.req.query("dir"), "c.code, c.id");
   const sql = platformDb(c);
   const where = sql`WHERE c.tenant_id = ${id} AND c.deleted_at IS NULL
     AND (${like}::text IS NULL OR c.name ILIKE ${like} OR c.code ILIKE ${like} OR c.pppoe_username::text ILIKE ${like} OR c.phone ILIKE ${like})`;
@@ -401,9 +415,9 @@ platform.get("/merchants/:id/clients", async (c) => {
     sql`SELECT c.id, c.code, c.name, c.phone, c.pppoe_username::text AS "pppoeUsername", c.status, c.is_online AS "isOnline", c.due_paisa::float8 AS "duePaisa",
                c.expires_on AS "expiresOn", p.name AS "packageName", r.name AS "resellerName"
         FROM clients c LEFT JOIN packages p ON p.id = c.package_id LEFT JOIN users r ON r.id = COALESCE(c.sub_reseller_id, c.reseller_id)
-        ${where} ORDER BY c.code LIMIT ${PAGE} OFFSET ${(page - 1) * PAGE}`,
+        ${where} ORDER BY ${sql.unsafe(order)} LIMIT ${size} OFFSET ${(page - 1) * size}`,
   ]);
-  return c.json({ items, total: n!.n, page, pageSize: PAGE });
+  return c.json({ items, total: n!.n, page, pageSize: size });
 });
 
 /** What people do, across every merchant or inside one. */
@@ -600,6 +614,10 @@ platform.post("/users/:id/reset-link", can("support"), async (c) => {
 platform.get("/payments", async (c) => {
   const status = c.req.query("status") || "pending";
   const page = pageOf(c);
+  const size = sizeOf(c);
+  const order = orderBy({
+    merchant: "lower(t.name)", what: "lower(p.description)", amount: "p.amount_paisa", trx: "p.trx_id", time: "p.created_at", status: "p.status",
+  }, c.req.query("by"), c.req.query("dir"), "p.created_at DESC, p.id");
   const sql = platformDb(c);
   const where = status === "all" ? sql`` : sql`WHERE p.status = ${status}`;
   const [[n], items] = await Promise.all([
@@ -609,9 +627,9 @@ platform.get("/payments", async (c) => {
              p.trx_id AS "trxId", p.sender_number AS "senderNumber", p.created_at AS "createdAt", p.paid_at AS "paidAt", p.review_note AS "reviewNote",
              a.name AS "reviewedBy", p.period_end AS "periodEnd"
       FROM platform_payments p JOIN tenants t ON t.id = p.tenant_id LEFT JOIN platform_admins a ON a.id = p.reviewed_by ${where}
-      ORDER BY p.created_at DESC LIMIT ${PAGE} OFFSET ${(page - 1) * PAGE}`,
+      ORDER BY ${sql.unsafe(order)} LIMIT ${size} OFFSET ${(page - 1) * size}`,
   ]);
-  return c.json({ items, total: n!.n, page, pageSize: PAGE });
+  return c.json({ items, total: n!.n, page, pageSize: size });
 });
 
 platform.post("/payments/:id/approve", can("billing"), zValidator("json", z.object({ note: z.string().trim().max(300).optional() })), async (c) => {
@@ -686,6 +704,8 @@ platform.put(
     return c.json({ ok: true });
   },
 );
+
+addMessagingRoutes(platform, can, change);
 
 /* ───────── Announcements ───────── */
 

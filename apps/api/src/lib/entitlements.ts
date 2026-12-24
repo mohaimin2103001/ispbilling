@@ -25,6 +25,7 @@ const GATES: [prefix: string, feature: PlanFeature][] = [
   ["/sms", "sms"],
   ["/accounts", "accounts"],
   ["/inventory", "inventory"],
+  ["/store", "customer_app"],
 ];
 
 export function featureForPath(path: string): PlanFeature | null {

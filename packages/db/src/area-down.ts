@@ -121,7 +121,7 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
 
   const rows = await tx<{
     client_id: string;
-    is_online: boolean;
+    is_online: boolean | null;
     router_id: string | null;
     router_reachable: boolean | null;
     router_last_sync_at: string | null;
@@ -152,7 +152,9 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
     FROM clients c
     LEFT JOIN routers r ON r.id = c.router_id
     LEFT JOIN LATERAL (
-      SELECT o.olt_id, o.pon_port, o.status FROM olt_onus o WHERE o.client_id = c.id LIMIT 1
+      SELECT o.olt_id, o.pon_port, o.status FROM olt_onus o
+      WHERE o.client_id = c.id OR upper(c.last_caller_id_mac) = ANY(o.cpe_macs)
+      ORDER BY (upper(c.last_caller_id_mac) = ANY(o.cpe_macs)) DESC NULLS LAST LIMIT 1
     ) onu ON true
     LEFT JOIN olts olt ON olt.id = onu.olt_id
     LEFT JOIN splitter_boxes sb ON sb.id = c.splitter_box_id
@@ -222,7 +224,7 @@ export async function evaluateAreaDownIncidents(tx: Tx, tenantId: string, now = 
       (r.router_reachable === false || !r.router_last_sync_at || r.router_status === "unknown");
     const oltUnknown = r.olt_status !== null && r.olt_status !== "online";
     const onuUnknown = r.onu_status === "unknown";
-    if (routerUnknown || oltUnknown || onuUnknown) {
+    if (r.is_online === null || routerUnknown || oltUnknown || onuUnknown) {
       unknownSkippedCount++;
       continue;
     }

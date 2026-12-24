@@ -47,7 +47,7 @@ describe("Work of 2026-12-09 Integration Checks (Parts 1-16)", () => {
     const tmplText = await tmpl.text();
     expect(tmplText.split(",").length).toBe(26);
 
-    const row1 = ["", "csv_u1", "pass123", packageId, "25-12-2026", "5", popId, "", "", "", "", "", "", "1777777777", "", "", "", "", "", "", "", "pppoe", "", "", "fixed_date", "regular"].join(",");
+    const row1 = ["", "csv_u1", "pass123", packageId, "25-12-2026", "5", popId, "", "", "", "", "", "", "1777777777", "", "", "", "", "", "", "", "pppoe", "01/11/2026", "", "fixed_date", "regular"].join(",");
     const row2Dup = ["", "csv_u1", "pass123", packageId, "25-12-2026", "5", popId].join(",");
     const row3BadPkg = ["", "csv_u3", "pass123", "00000000-0000-0000-0000-000000000099", "25/12/2026", "5", popId].join(",");
     const csvText = [tmplText.trim(), row1, row2Dup, row3BadPkg].join("\n");
@@ -123,7 +123,7 @@ describe("Work of 2026-12-09 Integration Checks (Parts 1-16)", () => {
         name: "Series Client",
         phone: "01722223333",
         packageId,
-        expireDate: "2026-12-20",
+        expireDate: "2026-12-20", connectionDate: "2026-11-01",
       }),
     });
     expect(cDirect.status).toBe(201);
@@ -139,7 +139,7 @@ describe("Work of 2026-12-09 Integration Checks (Parts 1-16)", () => {
         name: "Custom ID Client",
         phone: "01722223334",
         packageId,
-        expireDate: "2026-12-20",
+        expireDate: "2026-12-20", connectionDate: "2026-11-01",
         customClientId: "VIP-9001",
       }),
     });
@@ -158,7 +158,7 @@ describe("Work of 2026-12-09 Integration Checks (Parts 1-16)", () => {
         name: "Cycle Jump Client",
         phone: "01733334444",
         packageId,
-        expireDate: "2026-12-30",
+        expireDate: "2026-12-30", connectionDate: "2026-11-01",
         billDay: 5,
       }),
     });
@@ -221,7 +221,7 @@ describe("Work of 2026-12-09 Integration Checks (Parts 1-16)", () => {
         name: "Fiber Client",
         phone: "01744445555",
         packageId,
-        expireDate: "2026-12-30",
+        expireDate: "2026-12-30", connectionDate: "2026-11-01",
       }),
     });
     const cid = ((await clRes.json()) as { id: string }).id;
@@ -384,7 +384,7 @@ describe("Work of 2026-12-09 Integration Checks (Parts 1-16)", () => {
         name: "Router A Client",
         phone: "01755556661",
         packageId: pkgA1,
-        expireDate: "2026-12-30",
+        expireDate: "2026-12-30", connectionDate: "2026-11-01",
       }),
     });
     expect(c1Res.status).toBe(201);
@@ -443,7 +443,7 @@ describe("Work of 2026-12-09 Integration Checks (Parts 1-16)", () => {
         name: "MAC Owner Client",
         phone: "01755556662",
         packageId: pkgA2,
-        expireDate: "2026-12-30",
+        expireDate: "2026-12-30", connectionDate: "2026-11-01",
       }),
     });
     expect(c2Res.status).toBe(201);

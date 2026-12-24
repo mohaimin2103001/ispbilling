@@ -30,6 +30,7 @@ Copy [.env.example](../.env.example) and fill it in. The ones that matter most:
 | `COOKIE_DOMAIN` | Shared parent domain when the site and the API have different host names |
 | `NODE_ENV=production` | Secure cookies, and refuses device addresses inside the server |
 | `TRUST_PROXY` | `cloudflare` or `proxy`. Set it only when that really stands in front, or anyone can fake their address |
+| `PAY_SYSTEM_SECRET` | Same value as in the Pay System server's Settings. Without it automatic Send Money recharge is off |
 | `ADMIN_IP_ALLOW` | Optional: only these addresses may open the console |
 | `TUNNEL_ORIGIN` | Optional: a separate host for customers' router pages |
 

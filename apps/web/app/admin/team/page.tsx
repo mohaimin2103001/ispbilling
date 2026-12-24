@@ -8,6 +8,7 @@ import { errText } from "../../../lib/errors";
 import { formatDateTime, formatStatusLabel } from "../../../lib/format";
 import { t, type DictKey } from "../../../lib/i18n";
 import { useApi } from "../../../lib/useApi";
+import { TableBox } from "../../../components/TableBox";
 
 const ROLES = ["owner", "admin", "billing", "support"];
 interface Member { id: string; email: string; name: string; role: string; active: boolean; lastLoginAt: string | null }
@@ -23,7 +24,7 @@ export default function AdminTeam() {
     <>
       <div className="page-head"><div><h1>{t(lang, "a_team")}</h1><p>{t(lang, "a_roleHelp")}</p></div></div>
       {(error || err) && <div className="error" role="alert" style={{ marginBottom: 14 }}>{err ?? error}</div>}
-      <div className="table-wrap">
+      <TableBox>
         <table>
           <thead><tr><th>{t(lang, "a_colName")}</th><th>{t(lang, "a_colRole")}</th><th>{t(lang, "a_colLogin")}</th><th>{t(lang, "a_colState")}</th><th /></tr></thead>
           <tbody>
@@ -38,7 +39,7 @@ export default function AdminTeam() {
             ))}
           </tbody>
         </table>
-      </div>
+      </TableBox>
       <form className="card form" style={{ marginTop: 16 }} onSubmit={async (e) => {
         e.preventDefault();
         const el = e.currentTarget;

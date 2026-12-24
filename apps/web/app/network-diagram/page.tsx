@@ -5,6 +5,7 @@ import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatStatusLabel, toBanglaDigits } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface DiagramRouter {
   id: string;
@@ -134,7 +135,7 @@ export default function NetworkDiagramPage() {
         openPonTable(hit.oltId, oltName, hit.ponPort);
         setSearchNotice({
           type: "ok",
-          text: `${t(lang, "diagramFoundPppoeMsg")}: ${hit.pppoeUsername} (${formatStatusLabel(hit.status === "online" ? "online" : "offline", lang)})`,
+          text: `${t(lang, "diagramFoundPppoeMsg")}: ${hit.pppoeUsername} (${formatStatusLabel(hit.status === "online" || hit.status === "unknown" ? hit.status : "offline", lang)})`,
         });
       }
     } catch {
@@ -214,7 +215,7 @@ export default function NetworkDiagramPage() {
           onSubmit={(e: FormEvent) => { e.preventDefault(); runSearchQuery(pppoeQ); }}
           style={{ display: "flex", gap: 8 }}
         >
-          <input
+          <input type="search"
             style={{ flex: 1, padding: "8px 12px", borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }}
             placeholder={t(lang, "diagramPppoePlaceholder")}
             value={pppoeQ}
@@ -226,7 +227,7 @@ export default function NetworkDiagramPage() {
           onSubmit={(e: FormEvent) => { e.preventDefault(); runSearchQuery(oltQ); }}
           style={{ display: "flex", gap: 8 }}
         >
-          <input
+          <input type="search"
             style={{ flex: 1, padding: "8px 12px", borderRadius: 10, border: "1px solid var(--line)", background: "var(--surface)", color: "var(--ink)" }}
             placeholder={t(lang, "diagramOltPlaceholder")}
             value={oltQ}
@@ -522,7 +523,7 @@ export default function NetworkDiagramPage() {
             <h3 style={{ margin: 0 }}>{selectedPon.oltName} · PON {selectedPon.ponPort}</h3>
             <button type="button" className="sc-btn" onClick={() => setSelectedPon(null)}>{t(lang, "closeBtn")}</button>
           </div>
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -540,8 +541,8 @@ export default function NetworkDiagramPage() {
                     <td>{fmtN(u.onuIndex, lang)}</td>
                     <td>{u.macAddress ?? u.serialNumber ?? "—"}</td>
                     <td>
-                      <span className={`pill ${u.status === "online" ? "green" : "red"}`}>
-                        {formatStatusLabel(u.status === "online" ? "online" : "offline", lang)}
+                      <span className={`pill ${u.status === "online" ? "green" : u.status === "unknown" ? "amber" : "red"}`}>
+                        {formatStatusLabel(u.status === "online" || u.status === "unknown" ? u.status : "offline", lang)}
                       </span>
                     </td>
                     <td>
@@ -562,7 +563,7 @@ export default function NetworkDiagramPage() {
                 )}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 

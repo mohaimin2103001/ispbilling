@@ -1,10 +1,14 @@
 "use client";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
 import { CopyIdField } from "../../components/CopyIdBadge";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatMoney, formatNum } from "../../lib/format";
 import { t } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
+import { MyPlaces } from "./MyPlaces";
 
 interface BranchRow {
   id: string;
@@ -76,6 +80,15 @@ type HierTab = "pop" | "zone" | "area";
 
 export default function HierarchyPage() {
   const { lang, me } = useAppShell();
+  if (me && ["reseller", "sub_reseller", "retailer"].includes(me.role)) {
+    return <Shell><MyPlaces lang={lang} permissions={me.permissions} /></Shell>;
+  }
+  return me ? <AllPlaces /> : <Shell>{null}</Shell>;
+}
+
+/** Every POP, zone and area, for the merchant and its staff. */
+function AllPlaces() {
+  const { lang, me } = useAppShell();
   const [data, setData] = useState<OverviewResponse | null>(null);
   const [branchFilter, setBranchFilter] = useState("");
   const [tab, setTab] = useState<HierTab>("pop");
@@ -100,7 +113,7 @@ export default function HierarchyPage() {
         setData(res);
         setErr(null);
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
   }, [branchFilter]);
 
   useEffect(() => {
@@ -212,7 +225,7 @@ export default function HierarchyPage() {
       setModalLevel(null);
       load();
     } catch (ex) {
-      setErr((ex as Error).message);
+      setErr(errText(lang, ex));
     } finally {
       setSaving(false);
     }
@@ -235,7 +248,7 @@ export default function HierarchyPage() {
       setNotice(`${name} ✓`);
       load();
     } catch (ex) {
-      setErr((ex as Error).message);
+      setErr(errText(lang, ex));
     }
   };
 
@@ -253,8 +266,11 @@ export default function HierarchyPage() {
           <h2 style={{ margin: 0 }}>{t(lang, "popAccountingTitle")}</h2>
           <div style={{ fontSize: 13, color: "var(--muted)", marginTop: 4 }}>{t(lang, "hierSubtitle")}</div>
         </div>
+        {(me?.role === "merchant" || ["settings.manage", "zones.manage", "areas.manage"].some((p) => me?.permissions.includes(p))) && (
+          <span style={{ marginLeft: "auto" }}><SectionTrash section="places" lang={lang} onRestored={load} /></span>
+        )}
         {branches.length > 0 && (
-          <div style={{ marginLeft: "auto" }}>
+          <div>
             <select
               value={branchFilter}
               onChange={(e) => setBranchFilter(e.target.value)}
@@ -359,7 +375,7 @@ export default function HierarchyPage() {
 
         {/* Part 2: POP Table */}
         {tab === "pop" && (
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -399,12 +415,12 @@ export default function HierarchyPage() {
                 {pops.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noPopsFound")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         )}
 
         {/* Part 3: Zone Table */}
         {tab === "zone" && (
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -444,12 +460,12 @@ export default function HierarchyPage() {
                 {zones.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         )}
 
         {/* Part 4: Area (Sub-Zone) Table */}
         {tab === "area" && (
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -489,7 +505,7 @@ export default function HierarchyPage() {
                 {areas.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         )}
 
         <div className="notice" style={{ marginTop: 14, fontSize: 13 }}>

@@ -4,6 +4,7 @@
 export const PERMISSIONS = [
   "dashboard.view",
   "clients.view",
+  "branches.all", // open the clients of every branch, whichever branch one works in
   "clients.list", // List Access: without it only search by PPPoE / address / phone
   "clients.create",
   "clients.edit",
@@ -34,8 +35,12 @@ export const PERMISSIONS = [
   "olt.view",
   "olt.manage",
   "olt.onu_control",
+  "hotspot.view",
+  "hotspot.manage",
   "resellers.view",
   "resellers.manage",
+  "zones.manage", // a reseller's own zones, inside its POP
+  "areas.manage", // a reseller's own areas, inside its POP or zone
   "reseller.csv_import_direct",
   "employees.view",
   "employees.manage",
@@ -82,14 +87,55 @@ const only = (...p: Permission[]) => new Set<Permission>(p);
 /** Roles are editable presets, not hard rules. */
 export const ROLE_PRESETS: Record<Role, ReadonlySet<Permission>> = {
   merchant: ALL,
-  manager: new Set([...ALL].filter((p) => !NON_DELEGABLE.has(p) && !p.startsWith("backup.") && p !== "reseller.csv_import_direct" && p !== "ai_assistant.use")),
+  manager: new Set([...ALL].filter((p) => !NON_DELEGABLE.has(p) && !p.startsWith("backup.") && p !== "reseller.csv_import_direct" && p !== "ai_assistant.use" && p !== "branches.all" && p !== "zones.manage" && p !== "areas.manage")),
   collector: only("dashboard.view", "clients.view", "billing.collect", "collection.view"),
   technician: only("dashboard.view", "clients.view", "schedule.view", "schedule.manage", "mikrotik.view", "olt.view", "clients.session_clear", "clients.remote_router", "assets.view"),
   support: only("dashboard.view", "clients.view", "clients.list", "tickets.view", "tickets.manage", "sms.view", "vouchers.unlock", "clients.remote_router"),
-  reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "clients.edit", "clients.edit.package_fee", "clients.edit.zone", "clients.edit.nid", "clients.edit.password", "billing.view", "billing.collect", "collection.view", "packages.view", "resellers.view", "reports.view", "vouchers.unlock"),
-  sub_reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "billing.view", "billing.collect", "collection.view", "packages.view", "vouchers.unlock"),
+  reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "clients.edit", "clients.edit.package_fee", "clients.edit.zone", "clients.edit.nid", "clients.edit.password", "billing.view", "billing.collect", "collection.view", "packages.view", "resellers.view", "reports.view", "vouchers.unlock", "clients.lock", "clients.delete", "trash.view", "trash.restore", "zones.manage", "areas.manage"),
+  sub_reseller: only("dashboard.view", "clients.view", "clients.list", "clients.create", "billing.view", "billing.collect", "collection.view", "packages.view", "vouchers.unlock", "clients.lock", "clients.delete", "trash.view", "trash.restore", "areas.manage"),
   retailer: only("dashboard.view", "clients.view", "billing.collect", "collection.view"),
 };
+
+/**
+ * What a merchant switches on or off for one reseller. Each switch is a set of real permissions, so
+ * "cannot" on the form means the server refuses it. `needs` marks what only works with own equipment.
+ */
+export const RESELLER_ABILITIES = [
+  { key: "clientsAdd", group: "clients", perms: ["clients.create"] },
+  { key: "clientsEdit", group: "clients", perms: ["clients.edit", "clients.edit.nid", "clients.edit.zone"] },
+  { key: "clientsPackage", group: "clients", perms: ["clients.edit.package_fee"] },
+  { key: "clientsPassword", group: "clients", perms: ["clients.edit.password"] },
+  { key: "clientsReveal", group: "clients", perms: ["clients.password.reveal"] },
+  { key: "clientsLock", group: "clients", perms: ["clients.lock"] },
+  { key: "clientsSession", group: "clients", perms: ["clients.session_clear"] },
+  { key: "clientsDelete", group: "clients", perms: ["clients.delete", "trash.view", "trash.restore"] },
+  { key: "collect", group: "money", perms: ["billing.collect"] },
+  { key: "discount", group: "money", perms: ["billing.discount"] },
+  { key: "reports", group: "money", perms: ["reports.view"] },
+  { key: "vouchers", group: "money", perms: ["vouchers.unlock"] },
+  { key: "zones", group: "area", perms: ["zones.manage"], roles: ["reseller"] },
+  { key: "areas", group: "area", perms: ["areas.manage"] },
+  { key: "subResellers", group: "area", perms: ["resellers.view"], roles: ["reseller"] },
+  { key: "ownMikrotik", group: "network", perms: ["mikrotik.view", "mikrotik.manage", "mikrotik.sync"], needs: "ownMikrotik" },
+  { key: "oltView", group: "network", perms: ["olt.view"] },
+  { key: "oltAdd", group: "network", perms: ["olt.manage", "olt.onu_control"], needs: "ownMikrotik" },
+] as const satisfies readonly { key: string; group: string; perms: readonly Permission[]; roles?: readonly Role[]; needs?: "ownMikrotik" }[];
+export type ResellerAbility = (typeof RESELLER_ABILITIES)[number]["key"];
+
+/** Splits the switches into what is added to the role's preset and what is taken away from it. */
+export function resellerPermissionChanges(role: Role, on: (key: ResellerAbility) => boolean): { extra: Permission[]; revoked: Permission[] } {
+  const preset = ROLE_PRESETS[role];
+  const extra: Permission[] = [];
+  const revoked: Permission[] = [];
+  for (const a of RESELLER_ABILITIES) {
+    const enabled = (!("roles" in a) || (a.roles as readonly Role[]).includes(role)) && on(a.key);
+    for (const p of a.perms) {
+      if (enabled && !preset.has(p)) extra.push(p);
+      if (!enabled && preset.has(p)) revoked.push(p);
+    }
+  }
+  return { extra, revoked };
+}
 
 export interface Principal {
   /** permissions the user was directly granted (role preset + overrides) */
@@ -162,7 +208,7 @@ export const SEARCH_ONLY = { minQueryLength: 3, maxResults: 10 } as const;
 export function clientQueryPolicy(p: Principal, q: string | undefined):
   | { allowed: true; mode: "list" | "search"; limit: number }
   | { allowed: false; reason: "no_access" | "query_too_short" } {
-  if (can(p, "clients.list")) return { allowed: true, mode: q ? "search" : "list", limit: 100 };
+  if (can(p, "clients.list")) return { allowed: true, mode: q ? "search" : "list", limit: 10_000 };
   if (!can(p, "clients.view")) return { allowed: false, reason: "no_access" };
   if (!q || q.trim().length < SEARCH_ONLY.minQueryLength) return { allowed: false, reason: "query_too_short" };
   return { allowed: true, mode: "search", limit: SEARCH_ONLY.maxResults };

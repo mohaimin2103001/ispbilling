@@ -12,6 +12,7 @@ import { Icon, type IconName } from "./Icon";
 import { useAppShell } from "./Shell";
 import { LangTheme } from "./SiteShell";
 import { PasswordField } from "./ui";
+import { TableBox } from "./TableBox";
 
 export interface Admin {
   id: string;
@@ -34,6 +35,7 @@ const NAV: [href: string, icon: IconName, key: DictKey, ability?: string][] = [
   ["/admin/activity/", "activity", "a_activity"],
   ["/admin/announcements/", "megaphone", "a_announcements"],
   ["/admin/plans/", "plan", "a_plans"],
+  ["/admin/messaging/", "sms", "am_nav"],
   ["/admin/team/", "team", "a_team", "team"],
   ["/admin/system/", "system", "a_system"],
   ["/admin/audit/", "schedule", "a_audit"],
@@ -199,7 +201,7 @@ export function LogTable({ path, lang, showMerchant, filter = "" }: { path: "act
   if (!rows.length) return <div className="card empty">{t(lang, "a_nothing")}</div>;
   return (
     <>
-      <div className="table-wrap">
+      <TableBox>
         <table>
           <thead><tr><th>{t(lang, "a_colTime")}</th>{showMerchant && <th>{t(lang, "a_colMerchant")}</th>}<th>{t(lang, "a_colWho")}</th><th>{t(lang, "a_colAction")}</th><th>{t(lang, "a_colDetail")}</th></tr></thead>
           <tbody>
@@ -214,7 +216,7 @@ export function LogTable({ path, lang, showMerchant, filter = "" }: { path: "act
             ))}
           </tbody>
         </table>
-      </div>
+      </TableBox>
       {more && <div className="pager"><button type="button" className="sc-btn" onClick={() => void load(rows.at(-1)!.id)}>{t(lang, "a_more")}</button></div>}
     </>
   );

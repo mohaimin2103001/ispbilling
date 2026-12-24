@@ -1,5 +1,5 @@
 import type postgres from "postgres";
-import { allocatePayment } from "@isp/domain";
+import { allocatePayment, dhakaToday } from "@isp/domain";
 import { chainHash, GENESIS_HASH } from "@isp/crypto";
 import type { Tx } from "./tenant.js";
 
@@ -88,6 +88,10 @@ export async function collectPayment(tx: Tx, p: CollectInput): Promise<CollectRe
     open.map((o) => ({ id: o.id, duePaisa: Number(o.due_paisa), period: o.period })),
   );
   const allocated = p.amountPaisa - advance;
+  // What paid an older month is a due that came in; the rest is this month's bill.
+  const thisMonth = `${dhakaToday().slice(0, 7)}-01`;
+  const older = new Set(open.filter((o) => o.period < thisMonth).map((o) => o.id));
+  const priorDuePaisa = p.mode === "due" ? allocated : allocations.reduce((sum, a) => sum + (older.has(a.invoiceId) ? a.amount : 0), 0);
 
   const [entry] = await tx<{ id: string }[]>`
     INSERT INTO journal_entries (tenant_id, memo, ref_type) VALUES (${p.tenantId}, ${`payment ${p.method}`}, 'payment') RETURNING id`;
@@ -146,7 +150,7 @@ export async function collectPayment(tx: Tx, p: CollectInput): Promise<CollectRe
     action: "payment.posted",
     entity: "client",
     entityId: p.clientId,
-    diff: { paymentId: pay!.id, amountPaisa: p.amountPaisa, method: p.method, allocated, advance },
+    diff: { paymentId: pay!.id, amountPaisa: p.amountPaisa, method: p.method, allocated, priorDuePaisa, advance },
   });
   await enqueue(tx, p.tenantId, "notify.sms", { template: "payment_confirmation", paymentId: pay!.id, clientId: p.clientId });
   if (reactivated) await enqueue(tx, p.tenantId, "net.enable", { clientId: p.clientId });

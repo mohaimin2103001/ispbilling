@@ -24,7 +24,7 @@ export const BULK_CSV_HEADERS = [
   "Latitude",
   "Longitude",
   "Connection Type",
-  "Connection Date",
+  "Connection Date*",
   "Connection Fee",
   "Billing Type",
   "Client Type",

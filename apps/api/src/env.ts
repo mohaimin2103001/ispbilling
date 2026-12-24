@@ -19,6 +19,8 @@ const Env = z.object({
   TUNNEL_ORIGIN: optional.pipe(z.url().optional()),
   /** Comma-separated addresses that may open the super admin console. Empty: any address. */
   ADMIN_IP_ALLOW: optional,
+  /** Shared with the Pay System server, which signs every payment with it. Empty: the hook is off. */
+  PAY_SYSTEM_SECRET: optional.pipe(z.string().min(32).optional()),
   MAIL_API_URL: optional.pipe(z.url().optional()),
   MAIL_API_KEY: optional,
   MAIL_FROM: optional,

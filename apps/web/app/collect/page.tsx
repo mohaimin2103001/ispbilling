@@ -7,7 +7,9 @@ import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { t } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface TxRow {
   id: string;
@@ -57,8 +59,8 @@ function TotalCollectionInner() {
   const searchParams = useSearchParams();
   const [data, setData] = useState<ReportPayload | null>(null);
   const [q, setQ] = useState("");
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
+  const [from, setFrom] = useState(() => searchParams.get("from") ?? "");
+  const [to, setTo] = useState(() => searchParams.get("to") ?? "");
   const [source, setSource] = useState<"" | "cash" | "bkash" | "nagad" | "bank" | "gateway" | "pay_system">("");
   const [collectorFilter, setCollectorFilter] = useState("");
   const [empOptions, setEmpOptions] = useState<{ id: string; name: string }[]>([]);
@@ -156,7 +158,7 @@ function TotalCollectionInner() {
       setReplaceRow(null);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "transferFailedMsg"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -175,7 +177,7 @@ function TotalCollectionInner() {
       setRefRow(null);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "refEditFailedMsg"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -289,7 +291,7 @@ function TotalCollectionInner() {
             </div>
             {(data.summary.manualMfs?.count ?? 0) > 0 && (
               <div className="stat clickable" onClick={() => setSource("bkash")}>
-                <div className="label">MFS / bKash / Nagad ({formatNum(data.summary.manualMfs?.count ?? 0, lang)})</div>
+                <div className="label">{t(lang, "lg_mfs")} ({formatNum(data.summary.manualMfs?.count ?? 0, lang)})</div>
                 <div className="num">{formatMoney(data.summary.manualMfs?.totalPaisa ?? 0, lang)}</div>
               </div>
             )}
@@ -322,7 +324,7 @@ function TotalCollectionInner() {
           {source === "cash" && (
             <div className="card" style={{ marginBottom: 16 }}>
               <h3>{t(lang, "cashPerEmpTitle")}</h3>
-              <div className="table-wrap">
+              <TableBox>
                 <table>
                   <thead><tr><th>{t(lang, "employeeCol")}</th><th>{t(lang, "countCol")}</th><th>{t(lang, "totalLabel")}</th></tr></thead>
                   <tbody>
@@ -331,14 +333,14 @@ function TotalCollectionInner() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
           )}
 
           {source === "pay_system" && (
             <div className="card" style={{ marginBottom: 16 }}>
               <h3>{t(lang, "paySystemBreakdownTitle")}</h3>
-              <div className="table-wrap">
+              <TableBox>
                 <table>
                   <thead><tr><th>{t(lang, "receivingNumberCol")}</th><th>{t(lang, "labelCol")}</th><th>{t(lang, "countCol")}</th><th>{t(lang, "totalLabel")}</th></tr></thead>
                   <tbody>
@@ -349,13 +351,13 @@ function TotalCollectionInner() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
           )}
 
           <div className="card">
             <h3>{t(lang, "transactionsTitle")}</h3>
-            <div className="table-wrap">
+            <TableBox>
               <table>
                 <thead>
                   <tr>
@@ -428,7 +430,7 @@ function TotalCollectionInner() {
                   {data.transactions.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
           </div>
         </>
       )}

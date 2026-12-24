@@ -7,6 +7,7 @@ import {
 } from "@isp/domain";
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
+import { errText } from "../lib/errors";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum } from "../lib/format";
 import { t, type Lang } from "../lib/i18n";
 import { ClientStatusDot } from "./ClientStatusDot";
@@ -297,7 +298,7 @@ export function RechargeModal({
       setManualDiscountReason("");
       setCouponMsg(`${r.code}: -${formatMoney(r.discountPaisa, lang)}`);
     } catch (ex) {
-      const msg1 = ex instanceof Error ? ex.message : "";
+      const msg1 = errText(lang, ex);
       if (msg1.toLowerCase().includes("exceed") || msg1.toLowerCase().includes("minimum")) {
         setDiscountMode("none");
         setCouponDiscountPaisa(0);
@@ -407,7 +408,7 @@ export function RechargeModal({
       return;
     }
     if (discountExceedsBill) {
-      setErr("Discount cannot exceed the monthly bill");
+      setErr(t(lang, "lg_discount"));
       return;
     }
     if (manualDiscPaisa > 0 && !manualDiscountReason.trim()) {
@@ -485,7 +486,7 @@ export function RechargeModal({
       }
       onSuccess(res);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "Recharge failed");
+      setErr(errText(lang, ex));
       setStage("form");
     } finally {
       setSaving(false);

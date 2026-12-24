@@ -58,6 +58,8 @@ describe("Dec 10-14 Complete Decisions & Modules", () => {
       email: "owner@dec14.test",
       password: "DemoMerchant!2026",
     });
+    // The demo router's address is private: some networks refuse it at once, others keep it hanging.
+    await db.admin`UPDATE routers SET host = '127.0.0.1', api_port = 1`;
 
     const login = await call("POST", "/v1/auth/login", {
       body: { email: "owner@dec14.test", password: "DemoMerchant!2026", rememberMe: true },
@@ -167,7 +169,7 @@ describe("Dec 10-14 Complete Decisions & Modules", () => {
     // 3. BTRC Export CSV + Due areasWithDue + SMS Templates & Preview
     const btrc = await call("GET", "/v1/merchant/clients/btrc-export", { token });
     expect(btrc.status).toBe(200);
-    expect(btrc.text).toContain("Client Name");
+    expect(btrc.text).toContain("client_type,connection_type,client_username,bandwidth_distribution_point,connectivity_type,activation_date,bandwidth_allocation,allocated_ip,division,district,thana,address,client_mobile,client_email,selling_price_bdt_excluding_vat");
 
     const dueList = await call("GET", "/v1/merchant/billing/due", { token });
     expect(dueList.status).toBe(200);
@@ -204,7 +206,7 @@ describe("Dec 10-14 Complete Decisions & Modules", () => {
     const resToken = resLogin.json.token as string;
     const resellerId = resRes.json.id as string;
     const csvTmpl = await call("GET", "/v1/merchant/clients/bulk-csv/template", { token: resToken });
-    const pendingRow = ["", "r_csv_u1", "pass1234", seed.packageIds[0]!, "28-12-2026", "5", seed.popId, "", "", "", resellerId, "", "CSV Reseller", "01799887766", "", "", "", "", "", "", "", "pppoe", "", "", "fixed_date", "regular"].join(",");
+    const pendingRow = ["", "r_csv_u1", "pass1234", seed.packageIds[0]!, "28-12-2026", "5", seed.popId, "", "", "", resellerId, "", "CSV Reseller", "01799887766", "", "", "", "", "", "", "", "pppoe", "2026-11-01", "", "fixed_date", "regular"].join(",");
     const resCsvUp = await call("POST", "/v1/merchant/clients/bulk-csv/upload", {
       token: resToken,
       body: { mode: "new", csvText: `${csvTmpl.text.trim()}\n${pendingRow}` },

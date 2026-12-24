@@ -5,8 +5,11 @@ import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { DateInput } from "../../components/DateInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDateTime as fmtDt, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
+import { MacAddress } from "../../components/MacAddress";
+import { TableBox, usePageSize, type SortState } from "../../components/TableBox";
 
 interface LiveSummary {
   activeSessionsNow: number;
@@ -128,7 +131,8 @@ export default function IpLogsPage() {
   const [histFrom, setHistFrom] = useState("");
   const [histTo, setHistTo] = useState("");
   const [histPage, setHistPage] = useState(1);
-  const [histTotalPages, setHistTotalPages] = useState(1);
+  const [pageSize] = usePageSize();
+  const [histSort, setHistSort] = useState<SortState | null>(null);
   const [histTotal, setHistTotal] = useState(0);
   const [histItems, setHistItems] = useState<HistoryRow[]>([]);
   const [routerOpts, setRouterOpts] = useState<{ id: string; name: string }[]>([]);
@@ -144,13 +148,17 @@ export default function IpLogsPage() {
         setLiveItems(res.items);
         setErr(null);
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
   }, [liveQ]);
 
   const loadHistory = useCallback(() => {
     const p = new URLSearchParams();
     p.set("page", String(histPage));
-    p.set("pageSize", "25");
+    p.set("pageSize", String(pageSize));
+    if (histSort) {
+      p.set("sort", histSort.key);
+      p.set("dir", histSort.dir);
+    }
     if (histQ.trim()) p.set("q", histQ.trim());
     if (histRouterId) p.set("routerId", histRouterId);
     if (histOltId) p.set("oltId", histOltId);
@@ -166,12 +174,11 @@ export default function IpLogsPage() {
       .then((res) => {
         setHistItems(res.items);
         setHistTotal(res.total);
-        setHistTotalPages(res.totalPages);
         setRouterOpts(res.filters.routers);
         setOltOpts(res.filters.olts);
       })
-      .catch((e: Error) => setErr(e.message));
-  }, [histPage, histQ, histRouterId, histOltId, histFrom, histTo]);
+      .catch((e: unknown) => setErr(errText(lang, e)));
+  }, [histPage, pageSize, histSort, histQ, histRouterId, histOltId, histFrom, histTo]);
 
   useEffect(() => {
     const tm = setTimeout(() => loadLive(), 200);
@@ -194,7 +201,7 @@ export default function IpLogsPage() {
       setRevItems(res.items);
       setRevSearched(true);
     } catch (ex) {
-      setErr((ex as Error).message);
+      setErr(errText(lang, ex));
     }
   };
 
@@ -259,14 +266,14 @@ export default function IpLogsPage() {
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="toolbar" style={{ alignItems: "center", marginBottom: 10 }}>
           <h3 style={{ margin: 0 }}>{t(lang, "ipLiveTitle")} ({formatNum(liveItems.length, lang)})</h3>
-          <input
+          <input type="search"
             style={{ marginLeft: "auto" }}
             placeholder={t(lang, "ipSearchLivePlaceholder")}
             value={liveQ}
             onChange={(e) => setLiveQ(e.target.value)}
           />
         </div>
-        <div className="table-wrap">
+        <TableBox>
           <table>
             <thead>
               <tr>
@@ -301,7 +308,7 @@ export default function IpLogsPage() {
                   <td>{r.clientName ?? "—"}</td>
                   <td><code>{r.assignedIp}</code></td>
                   <td><PublicIpCell ip={r.publicIp} mode={r.publicIpMode} lang={lang} /></td>
-                  <td><code>{r.macAddress ?? "—"}</code></td>
+                  <td><MacAddress mac={r.macAddress} lang={lang} /></td>
                   <td>{r.routerName ?? "—"}</td>
                   <td>{formatOltCell(r.oltName, r.ponPort)}</td>
                   <td style={{ fontSize: 12.5 }}>{fmtDt(r.startedAt, lang)}</td>
@@ -314,7 +321,7 @@ export default function IpLogsPage() {
               )}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
 
       {/* Part 3: Reverse Search (BTRC Compliance) */}
@@ -341,7 +348,7 @@ export default function IpLogsPage() {
         {revSearched && revItems.length === 0 ? (
           <div className="notice">{t(lang, "ipNoReverseMatch")}</div>
         ) : (
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -374,7 +381,7 @@ export default function IpLogsPage() {
                         {r.matchedOn === "both" ? t(lang, "ipMatchedBoth") : r.matchedOn === "public" ? t(lang, "ipMatchedPublic") : t(lang, "ipMatchedAssigned")}
                       </span>
                     </td>
-                    <td><code>{r.macAddress ?? "—"}</code></td>
+                    <td><MacAddress mac={r.macAddress} lang={lang} /></td>
                     <td>{r.routerName ?? "—"}</td>
                     <td>{formatOltCell(r.oltName, r.ponPort)}</td>
                     <td style={{ fontSize: 12.5 }}>{fmtDt(r.startedAt, lang)}</td>
@@ -388,7 +395,7 @@ export default function IpLogsPage() {
                 )}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         )}
       </div>
 
@@ -396,7 +403,7 @@ export default function IpLogsPage() {
       <div className="card">
         <h3>{t(lang, "ipHistoryTitle")} ({formatNum(histTotal, lang)})</h3>
         <div className="toolbar" style={{ marginTop: 10, marginBottom: 12 }}>
-          <input
+          <input type="search"
             placeholder={t(lang, "ipSearchHistoryPlaceholder")}
             value={histQ}
             onChange={(e) => { setHistQ(e.target.value); setHistPage(1); }}
@@ -413,20 +420,20 @@ export default function IpLogsPage() {
           <DateInput value={histTo} onChange={(v) => { setHistTo(v); setHistPage(1); }} />
         </div>
 
-        <div className="table-wrap">
+        <TableBox pager={{ page: histPage, total: histTotal, onPage: setHistPage }} sort={{ value: histSort, onSort: (s) => (setHistSort(s), setHistPage(1)) }}>
           <table>
             <thead>
               <tr>
-                <th>PPPoE</th>
-                <th>{t(lang, "clientNameCol")}</th>
-                <th>{t(lang, "ipAssignedIpCol")}</th>
-                <th>{t(lang, "ipPublicIpCol")}</th>
-                <th>MAC</th>
-                <th>MikroTik</th>
-                <th>OLT</th>
-                <th>{t(lang, "startedCol")}</th>
-                <th>{t(lang, "endedCol")}</th>
-                <th>{t(lang, "ipDurationCol")}</th>
+                <th data-key="pppoe">PPPoE</th>
+                <th data-key="name">{t(lang, "clientNameCol")}</th>
+                <th data-key="ip">{t(lang, "ipAssignedIpCol")}</th>
+                <th data-key="publicIp">{t(lang, "ipPublicIpCol")}</th>
+                <th data-key="mac">MAC</th>
+                <th data-key="router">MikroTik</th>
+                <th data-key="olt">OLT</th>
+                <th data-key="started">{t(lang, "startedCol")}</th>
+                <th data-key="ended">{t(lang, "endedCol")}</th>
+                <th data-key="duration">{t(lang, "ipDurationCol")}</th>
               </tr>
             </thead>
             <tbody>
@@ -443,7 +450,7 @@ export default function IpLogsPage() {
                   <td>{r.clientName ?? "—"}</td>
                   <td><code>{r.assignedIp}</code></td>
                   <td><PublicIpCell ip={r.publicIp} mode={r.publicIpMode} lang={lang} /></td>
-                  <td><code>{r.macAddress ?? "—"}</code></td>
+                  <td><MacAddress mac={r.macAddress} lang={lang} /></td>
                   <td>{r.routerName ?? "—"}</td>
                   <td>{formatOltCell(r.oltName, r.ponPort)}</td>
                   <td style={{ fontSize: 12.5 }}>{fmtDt(r.startedAt, lang)}</td>
@@ -456,19 +463,7 @@ export default function IpLogsPage() {
               )}
             </tbody>
           </table>
-        </div>
-
-        <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", alignItems: "center", marginTop: 12 }}>
-          <button type="button" className="sc-btn" disabled={histPage <= 1} onClick={() => setHistPage((p) => Math.max(1, p - 1))}>
-            ←
-          </button>
-          <span style={{ fontSize: 13 }}>
-            {t(lang, "pageLabel")} {formatNum(histPage, lang)} / {formatNum(histTotalPages, lang)}
-          </span>
-          <button type="button" className="sc-btn" disabled={histPage >= histTotalPages} onClick={() => setHistPage((p) => p + 1)}>
-            →
-          </button>
-        </div>
+        </TableBox>
       </div>
     </Shell>
   );

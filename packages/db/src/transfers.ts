@@ -1,6 +1,7 @@
-import { matchTransfer, type MatchCandidate } from "@isp/domain";
+import { matchByReference } from "@isp/domain";
+import { autoCreditHold } from "./auto-credit.js";
 import { collectPayment } from "./ledger.js";
-import { closeClaimForPayment, settleClaimForTransfer } from "./portal-claims.js";
+import { closeClaimForPayment, normalizeTrxId, settleClaimForTransfer } from "./portal-claims.js";
 import type { Tx } from "./tenant.js";
 
 export interface TransferInput {
@@ -17,11 +18,15 @@ export type IngestResult =
   | { status: "unmatched"; reason: string; transferId: string };
 
 /**
- * Incoming send-money: a TrxID the subscriber already submitted in the portal wins; then reference username → mobile → amount. A unique match pays the bill
+ * Incoming send-money: a TrxID the subscriber already submitted in the portal wins; then the reference (PPPoE username / Client ID), never the phone or amount. A match within 3x the monthly bill pays the bill
  * (and reactivates an expired line via collectPayment); anything else lands in Unmatched Payments.
  * Replays are harmless: UNIQUE(tenant, provider, trx_id).
  */
-export async function ingestTransfer(tx: Tx, tenantId: string, t: TransferInput): Promise<IngestResult> {
+export async function ingestTransfer(tx: Tx, tenantId: string, input: TransferInput): Promise<IngestResult> {
+  const t = { ...input, trxId: normalizeTrxId(input.trxId) };
+  const [seen] = await tx`
+    SELECT 1 FROM incoming_transfers WHERE tenant_id = ${tenantId} AND provider = ${t.provider} AND upper(trx_id) = ${t.trxId}`;
+  if (seen) return { status: "duplicate" };
   const ins = await tx<{ id: string }[]>`
     INSERT INTO incoming_transfers (tenant_id, provider, trx_id, sender_msisdn, reference, amount_paisa, status)
     VALUES (${tenantId}, ${t.provider}, ${t.trxId}, ${t.senderMsisdn ?? null}, ${t.reference ?? null}, ${t.amountPaisa}, 'unmatched')
@@ -32,20 +37,15 @@ export async function ingestTransfer(tx: Tx, tenantId: string, t: TransferInput)
   const claimed = await settleClaimForTransfer(tx, tenantId, { transferId, provider: t.provider, trxId: t.trxId, amountPaisa: t.amountPaisa });
   if (claimed) return { status: "matched", by: "trx_id", clientId: claimed.clientId, paymentId: claimed.paymentId };
 
-  const rows = await tx<{ id: string; pppoe_username: string; phone: string; due_paisa: string }[]>`
-    SELECT id, pppoe_username::text, phone, due_paisa FROM clients WHERE deleted_at IS NULL`;
-  const candidates: MatchCandidate[] = rows.map((r) => ({
-    clientId: r.id,
-    pppoeUsername: r.pppoe_username,
-    phone: r.phone,
-    duePaisa: Number(r.due_paisa),
-  }));
-
-  const m = matchTransfer(
-    { reference: t.reference ?? null, senderMsisdn: t.senderMsisdn ?? null, amountPaisa: t.amountPaisa },
-    candidates,
-  );
-  if (m.kind === "unmatched") return { status: "unmatched", reason: `${m.reason}@${m.step}`, transferId };
+  const candidates = await tx<{ clientId: string; pppoeUsername: string | null; code: string | null }[]>`
+    SELECT id AS "clientId", pppoe_username::text AS "pppoeUsername", code
+    FROM clients WHERE tenant_id = ${tenantId} AND deleted_at IS NULL`;
+  const m = matchByReference(t.reference, candidates);
+  const hold = m.kind === "unmatched" ? m.reason : await autoCreditHold(tx, tenantId, m.clientId, t.amountPaisa);
+  if (m.kind === "unmatched" || hold) {
+    await tx`UPDATE incoming_transfers SET hold_reason_key = COALESCE(hold_reason_key, ${hold}) WHERE id = ${transferId}`;
+    return { status: "unmatched", reason: m.kind === "unmatched" ? `${m.reason}@${m.step}` : hold!, transferId };
+  }
 
   const pay = await collectPayment(tx, {
     tenantId,

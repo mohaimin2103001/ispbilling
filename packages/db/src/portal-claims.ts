@@ -1,5 +1,6 @@
 import { dhakaToday } from "@isp/domain";
 import type postgres from "postgres";
+import { autoCreditHold } from "./auto-credit.js";
 import { collectPaymentV2, rechargeClientV2 } from "./billing-v2.js";
 import { appendActivity } from "./ledger.js";
 import type { Tx } from "./tenant.js";
@@ -101,9 +102,14 @@ async function settle(
   return { claimId: c.id, clientId: c.client_id, amountPaidPaisa: amountPaisa, ...out };
 }
 
-/** Same, but a refusal (blocked line, amount too small…) rolls back only this step and returns null. */
-async function trySettle(tx: Tx, ...args: [string, ClaimRow, number]): Promise<SettledClaim | null> {
-  const [tenantId, claim, amountPaisa] = args;
+/** Same, but a refusal (over the 3x-bill limit, blocked line, amount too small…) rolls back only this step and returns null. */
+async function trySettle(tx: Tx, ...args: [string, ClaimRow, number, string]): Promise<SettledClaim | null> {
+  const [tenantId, claim, amountPaisa, transferId] = args;
+  const hold = await autoCreditHold(tx, tenantId, claim.client_id, amountPaisa);
+  if (hold) {
+    await tx`UPDATE incoming_transfers SET hold_reason_key = ${hold} WHERE id = ${transferId}`;
+    return null;
+  }
   try {
     return (await (tx as unknown as postgres.TransactionSql).savepoint((sp) =>
       settle(sp as unknown as Tx, tenantId, claim, amountPaisa, { status: "matched", actorId: null }),
@@ -165,7 +171,7 @@ export async function submitPortalClaim(
     SELECT id, amount_paisa FROM incoming_transfers
     WHERE provider = ${p.provider} AND upper(trx_id) = ${trxId} AND status = 'unmatched' FOR UPDATE`;
   if (transfer) {
-    const paid = await trySettle(tx, p.tenantId, claim!, Number(transfer.amount_paisa));
+    const paid = await trySettle(tx, p.tenantId, claim!, Number(transfer.amount_paisa), transfer.id);
     if (paid) {
       await linkTransfer(tx, transfer.id, paid);
       return { status: "paid", payment: paid };
@@ -192,7 +198,7 @@ export async function settleClaimForTransfer(
 ): Promise<SettledClaim | null> {
   const claim = await pendingClaimByTrx(tx, tenantId, t.provider, t.trxId);
   if (!claim) return null;
-  const paid = await trySettle(tx, tenantId, claim, t.amountPaisa);
+  const paid = await trySettle(tx, tenantId, claim, t.amountPaisa, t.transferId);
   if (paid) await linkTransfer(tx, t.transferId, paid);
   return paid;
 }

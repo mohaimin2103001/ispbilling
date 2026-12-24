@@ -1,5 +1,5 @@
 import { decrypt } from "@isp/crypto";
-import { dhakaToday, lookupBangladeshMacVendor, normalizeMac } from "@isp/domain";
+import { dhakaToday, normalizeMac } from "@isp/domain";
 import {
   classifyRouterErrorReason,
   raiseOrUpdateNetworkAlert,
@@ -7,6 +7,7 @@ import {
 } from "./alerts.js";
 import { resolveSessionSnapshot } from "./ip-logs.js";
 import { appendActivity } from "./ledger.js";
+import { markRouterClientsUnknown, settleRouterClientsOffline } from "./live-status.js";
 import { syncRouterUsersLive } from "./mikrotik-service.js";
 import { RouterOsError, withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
 import { unwrapDekFromMaster } from "./seed-helpers.js";
@@ -34,6 +35,44 @@ export function parseRouterOsUptimeMs(uptime?: string | null): number {
     else if (unit === "s") totalSec += val;
   }
   return totalSec * 1000;
+}
+
+/** "2026-12-23 22:21:16" (RouterOS 7) or "dec/23/2026 22:21:16" (RouterOS 6), read in the router's own time zone. */
+export function parseRouterOsTime(text: string | undefined, gmtOffset: string | undefined): Date | null {
+  if (!text || !/^[+-]\d\d:\d\d$/.test(gmtOffset ?? "")) return null;
+  const old = /^([a-z]{3})\/(\d\d)\/(\d{4}) (\d\d:\d\d:\d\d)$/i.exec(text);
+  const month = old ? "janfebmaraprmayjunjulaugsepoctnovdec".indexOf(old[1]!.toLowerCase()) / 3 + 1 : 0;
+  const iso = old ? `${old[3]} ${String(month).padStart(2, "0")} ${old[2]} ${old[4]}` : text;
+  const m = /^(\d{4})[- ](\d\d)[- ](\d\d) (\d\d:\d\d:\d\d)$/.exec(iso);
+  // "Never logged out" is written as 1970.
+  if (!m || Number(m[1]) < 2000) return null;
+  const at = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}${gmtOffset}`);
+  return Number.isNaN(at.getTime()) ? null : at;
+}
+
+/** What the MikroTik remembers about each user's last login: from which router, when it ended and why. */
+async function saveLastLogins(tx: Tx, tenantId: string, routerId: string, secrets: Record<string, string>[], gmtOffset: string | undefined, now: Date) {
+  const rows = secrets
+    .map((s) => ({
+      name: (s["name"] ?? "").trim().toLowerCase(),
+      mac: normalizeMac(s["last-caller-id"]),
+      reason: s["last-disconnect-reason"]?.trim() || null,
+      out: parseRouterOsTime(s["last-logged-out"], gmtOffset),
+    }))
+    .filter((r) => r.name && (r.mac || r.reason || r.out));
+  if (rows.length === 0) return;
+  await tx`
+    UPDATE clients c
+    SET last_disconnect_reason = COALESCE(s.reason, c.last_disconnect_reason),
+        -- For someone online, the live session already gave the address in use now.
+        last_caller_id_mac = CASE WHEN c.is_online AND c.last_caller_id_mac IS NOT NULL THEN c.last_caller_id_mac ELSE COALESCE(s.mac, c.last_caller_id_mac) END,
+        last_logout_at = CASE WHEN s.logged_out <= ${now} THEN GREATEST(s.logged_out, c.last_logout_at) ELSE c.last_logout_at END
+    FROM unnest(
+      ${rows.map((r) => r.name)}::text[], ${rows.map((r) => r.mac)}::text[],
+      ${rows.map((r) => r.reason)}::text[], ${rows.map((r) => r.out?.toISOString() ?? null)}::timestamptz[]
+    ) AS s(name, mac, reason, logged_out)
+    WHERE c.tenant_id = ${tenantId} AND c.router_id = ${routerId} AND c.deleted_at IS NULL
+      AND lower(c.pppoe_username::text) = s.name`;
 }
 
 function parseExactBytes(row: Record<string, string>, keys: string[]): string {
@@ -192,7 +231,8 @@ function inferUserSideReasonFromLogs(logs: Record<string, string>[], username: s
 /**
  * Poll one MikroTik router for live /ppp/active/print sessions, diff against open_sessions,
  * move ended sessions to ip_sessions + bandwidth_daily_aggregates, and update router reachability.
- * If the router is unreachable, changes NOTHING in open_sessions and sets poll_reachable = false.
+ * If the router is unreachable, open_sessions stays as it is, poll_reachable becomes false and its clients
+ * are neither online nor offline until it answers again.
  */
 export async function pollRouterActiveSessions(
   tx: Tx,
@@ -214,6 +254,7 @@ export async function pollRouterActiveSessions(
     await tx`
       UPDATE routers SET poll_reachable = false, last_polled_at = ${now}, last_poll_error = ${classified.reasonText}
       WHERE id = ${routerId}`;
+    await markRouterClientsUnknown(tx, tenantId, routerId);
     await raiseOrUpdateNetworkAlert(tx, {
       tenantId,
       category: "mikrotik",
@@ -234,6 +275,8 @@ export async function pollRouterActiveSessions(
   let pppLogs: Record<string, string>[] = [];
   let dhcpLeases: Record<string, string>[] = [];
   let pppIfaces: Record<string, string>[] = [];
+  let secrets: Record<string, string>[] = [];
+  let gmtOffset: string | undefined;
   const clients = await tx<{
     id: string;
     name: string;
@@ -293,6 +336,11 @@ export async function pollRouterActiveSessions(
       } catch {
         ifaces = [];
       }
+      try {
+        // Named fields only: passwords are not asked for.
+        secrets = await api.command(["/ppp/secret/print", "=.proplist=name,last-caller-id,last-logged-out,last-disconnect-reason"]);
+        gmtOffset = (await api.command(["/system/clock/print"]))[0]?.["gmt-offset"];
+      } catch { /* the last-login facts stay as they were */ }
       // Best-effort §6.3 CPU/RAM & §6.4 WAN ping telemetry
       try {
         const sysRes = await api.command(["/system/resource/print"]);
@@ -344,6 +392,7 @@ export async function pollRouterActiveSessions(
     await tx`
       UPDATE routers SET poll_reachable = false, status = 'failed', last_polled_at = ${now}, last_poll_error = ${classified.reasonText}
       WHERE id = ${routerId}`;
+    await markRouterClientsUnknown(tx, tenantId, routerId);
     await raiseOrUpdateNetworkAlert(tx, {
       tenantId,
       category: "mikrotik",
@@ -455,13 +504,33 @@ export async function pollRouterActiveSessions(
     const upNum = Number(upBytesStr);
     const downNum = Number(downBytesStr);
 
+    const uptimeMs = parseRouterOsUptimeMs(a["uptime"]);
+    const startedAt = new Date(now.getTime() - uptimeMs);
     const prev = existingByKey.get(key);
-    if (prev) {
+    // The same user on the same IP may have logged in again between two polls. The router's uptime
+    // tells: a session that began clearly later is a new one, and the old one goes to the IP log.
+    const newLogin = Boolean(prev && prev.router_session_id && routerSessionId && prev.router_session_id !== routerSessionId);
+    const laterMs = prev && a["uptime"] ? startedAt.getTime() - new Date(prev.started_at).getTime() : 0;
+    const loggedInAgain = laterMs > (newLogin ? 5_000 : 120_000);
+    if (prev && loggedInAgain) {
+      // Rows from before this check already hold the new session's traffic: leave it out of the old one.
+      const oldBytes = (total: string, synced?: string) => String(newLogin ? Number(total) : Math.max(0, Number(total) - Number(synced ?? 0)));
+      const up = oldBytes(prev.upload_bytes, prev.synced_upload_bytes);
+      const down = oldBytes(prev.download_bytes, prev.synced_download_bytes);
+      const lastSeen = new Date(Math.min(new Date(prev.last_seen_at).getTime(), startedAt.getTime()));
+      const reason: LogoutReasonKey = inferUserSideReasonFromLogs(pppLogs, uname) ? "user_side" : "unknown";
+      await closeOpenSession(
+        tx, tenantId,
+        { ...prev, last_seen_at: lastSeen, upload_bytes: up, download_bytes: down, synced_upload_bytes: up, synced_download_bytes: down },
+        reason, startedAt,
+      );
+      closed++;
+    }
+    if (prev && !loggedInAgain) {
       const prevSyncedUp = Number(prev.synced_upload_bytes ?? 0);
       const prevSyncedDown = Number(prev.synced_download_bytes ?? 0);
-      const sessionChanged = Boolean(prev.router_session_id && routerSessionId && prev.router_session_id !== routerSessionId);
-      const resetUp = sessionChanged || upNum < prevSyncedUp;
-      const resetDown = sessionChanged || downNum < prevSyncedDown;
+      const resetUp = newLogin || upNum < prevSyncedUp;
+      const resetDown = newLogin || downNum < prevSyncedDown;
       const deltaUp = resetUp ? upNum : Math.max(0, upNum - prevSyncedUp);
       const deltaDown = resetDown ? downNum : Math.max(0, downNum - prevSyncedDown);
       const elapsedSec = (now.getTime() - new Date(prev.last_seen_at).getTime()) / 1000;
@@ -485,8 +554,6 @@ export async function pollRouterActiveSessions(
         await flushClientDailyBandwidth(tx, tenantId, cl.id, today, deltaUp, deltaDown, resetUp || resetDown ? 1 : 0);
       }
     } else {
-      const uptimeMs = parseRouterOsUptimeMs(a["uptime"]);
-      const startedAt = new Date(now.getTime() - uptimeMs);
       const snap = await resolveSessionSnapshot(tx, tenantId, routerId, cl?.id ?? null, ip);
       await tx`
         INSERT INTO open_sessions (
@@ -512,20 +579,23 @@ export async function pollRouterActiveSessions(
           upload_bytes = GREATEST(open_sessions.upload_bytes, EXCLUDED.upload_bytes),
           download_bytes = GREATEST(open_sessions.download_bytes, EXCLUDED.download_bytes)`;
       if (cl?.id) {
-        await flushClientDailyBandwidth(tx, tenantId, cl.id, today, upNum, downNum, 1);
+        // Traffic of this login that an earlier poll already counted is not counted twice.
+        const counted = prev && !newLogin ? prev : null;
+        await flushClientDailyBandwidth(
+          tx, tenantId, cl.id, today,
+          upNum - Number(counted?.synced_upload_bytes ?? 0), downNum - Number(counted?.synced_download_bytes ?? 0), counted ? 0 : 1,
+        );
       }
       opened++;
     }
 
     if (cl) {
       const normMac = normalizeMac(mac);
-      const macVendor = normMac ? lookupBangladeshMacVendor(normMac) : null;
       await tx`
         UPDATE clients
         SET is_online = true,
             last_seen_at = ${now},
-            last_caller_id_mac = COALESCE(${normMac}, last_caller_id_mac),
-            router_mac_vendor = COALESCE(${macVendor}, router_mac_vendor)
+            last_caller_id_mac = COALESCE(${normMac}, last_caller_id_mac)
         WHERE id = ${cl.id}`;
       const boundNorm = normalizeMac(cl.mac_address);
       if (cl.mac_bound && boundNorm && normMac && normMac !== boundNorm && cl.mac_bind_mode === "warn") {
@@ -541,7 +611,7 @@ export async function pollRouterActiveSessions(
           deviceIp: ip,
           reasonKey: "mac_mismatch",
           reasonText: `Login from another router MAC (${normMac}, bound ${boundNorm})`,
-          details: { clientId: cl.id, pppoeUsername: cl.pppoe_username, seenMac: normMac, boundMac: boundNorm, vendor: macVendor },
+          details: { clientId: cl.id, pppoeUsername: cl.pppoe_username, seenMac: normMac, boundMac: boundNorm },
         });
       }
     }
@@ -561,6 +631,9 @@ export async function pollRouterActiveSessions(
     await closeOpenSession(tx, tenantId, row, reason, now);
     closed++;
   }
+
+  await settleRouterClientsOffline(tx, tenantId, routerId);
+  await saveLastLogins(tx, tenantId, routerId, secrets, gmtOffset, now);
 
   // Update MAC client online status from live DHCP Server leases on this router
   const boundMacs = new Set<string>();

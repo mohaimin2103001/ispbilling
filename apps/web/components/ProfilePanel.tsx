@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../lib/api";
+import { errText } from "../lib/errors";
 import { formatDateTime, formatNum } from "../lib/format";
 import { t } from "../lib/i18n";
 import { PasswordInput } from "./PasswordInput";
@@ -89,7 +90,7 @@ export function ProfilePanel() {
         setSupportWhatsapp(res.profile.supportWhatsapp ?? "");
         setSupportHours(res.profile.supportHours ?? "");
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
     api<{ items: typeof sessions }>("/v1/auth/sessions").then((r) => setSessions(r.items)).catch(() => {});
     api<{ items: typeof history }>("/v1/auth/login-history").then((r) => setHistory(r.items)).catch(() => {});
   };
@@ -118,7 +119,7 @@ export function ProfilePanel() {
       setMsg(t(lang, "savePersonalBtn") + " ✓");
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -145,7 +146,7 @@ export function ProfilePanel() {
       setMsg("OTP ✓");
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -161,7 +162,7 @@ export function ProfilePanel() {
       setNewPassword("");
       setMsg(t(lang, "updatePasswordBtn") + " ✓");
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -176,7 +177,7 @@ export function ProfilePanel() {
       setMsg(t(lang, "saveBusinessBtn") + " ✓");
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 

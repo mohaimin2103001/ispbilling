@@ -1,580 +1,399 @@
 "use client";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { DateInput } from "../../components/DateInput";
+import { MonthSelect, monthName, thisMonth } from "../../components/MonthSelect";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
+import { TableBox } from "../../components/TableBox";
+import { Modal } from "../../components/ui";
 import { api } from "../../lib/api";
-import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel, formatTime } from "../../lib/format";
-import { t, type DictKey } from "../../lib/i18n";
+import { errText } from "../../lib/errors";
+import { formatDisplayDate, formatMoney, formatNum } from "../../lib/format";
+import { t, tf, type DictKey, type Lang } from "../../lib/i18n";
 import { useApi } from "../../lib/useApi";
+import { StaffCash } from "./StaffCash";
 
-const thisMonth = () => new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 7);
-
-interface BankAccount {
-  id: string;
-  accountName: string;
-  accountNo: string;
-  bankName: string;
-  branchName: string;
-  status: "active" | "inactive";
-  openingBalancePaisa: number;
-  balancePaisa: number;
+interface Bank { id: string; bankName: string; accountName: string; accountNo: string; status: string; balancePaisa: number }
+interface Overview {
+  incomePaisa: number; expensePaisa: number; netPaisa: number; cashPaisa: number; bankPaisa: number; banks: Bank[];
+  incomeBySource: { source: string; totalPaisa: number }[];
+  expenseByCategory: { category: string; totalPaisa: number }[];
 }
+interface Category { id: string; name: string; used: number }
+interface Expense { id: string; category: string; amountPaisa: number; spentOn: string; note: string | null; accountType: string; bankName: string | null; isSalary: boolean; createdByName: string | null }
+interface Entry { id: string; place: "cash" | "bank"; kind: string; bankName: string | null; amountPaisa: number; source: string | null; note: string | null; occurredOn: string; actorName: string | null }
+type Tab = "overview" | "expenses" | "bank" | "staff";
+type Form = "expense" | "income" | "deposit" | "withdraw" | "between" | "owner_in" | "owner_out" | "bank" | "categories";
 
-interface StatementRow {
-  id: string;
-  bankAccountId: string;
-  accountName: string;
-  bankName: string;
-  kind: string;
-  amountPaisa: number;
-  counterAccountName?: string | null;
-  reference?: string | null;
-  note?: string | null;
-  occurredOn: string;
-  actorName?: string | null;
-}
+const today = () => new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 10);
+const IDEAS: [string, string][] = [
+  ["অফিস ভাড়া", "Office rent"], ["বিদ্যুৎ বিল", "Electricity bill"], ["ব্যান্ডউইথ বিল", "Bandwidth bill"], ["যাতায়াত", "Transport"],
+  ["মেরামত", "Repair"], ["মালামাল কেনা", "Goods bought"], ["খাবার ও আপ্যায়ন", "Food and guests"], ["অন্যান্য", "Other"],
+];
+/** Money that came in is green, money that went out is not. */
+const IN = new Set(["income", "owner_in", "deposit", "transfer_in"]);
 
 export default function AccountsPage() {
   const { lang, me } = useAppShell();
-  const [tab, setTab] = useState<"banks" | "expenses" | "statement" | "transfer" | "income" | "profit">("banks");
-  const [month, setMonth] = useState(thisMonth());
-
-  // Part 6.6: Expenses filters
-  const [expBy, setExpBy] = useState("");
-  const [expCat, setExpCat] = useState("");
-  const [expFrom, setExpFrom] = useState("");
-  const [expTo, setExpTo] = useState("");
-  const [expQueryQs, setExpQueryQs] = useState("");
-  const [staffList, setStaffList] = useState<{ id: string; name: string }[]>([]);
-  const [profitRows, setProfitRows] = useState<{ month: string; collectionIncomePaisa: number; otherIncomePaisa: number; totalIncomePaisa: number; expensePaisa: number; profitPaisa: number }[]>([]);
-
-  const summary = useApi<{ incomePaisa: number; expensePaisa: number; netPaisa: number; cashBalancePaisa?: number }>(`/v1/merchant/accounts/summary?month=${month}`);
-  const exp = useApi<{
-    totalPaisa: number;
-    byCategory: { category: string; totalPaisa: number }[];
-    items?: { id: string; category: string; amountPaisa: number; spentOn: string; note: string | null; branchName: string | null; accountType: string; bankName: string | null; createdByName?: string | null }[];
-  }>(`/v1/merchant/accounts/expenses?month=${month}${expQueryQs}`);
-  const cats = useApi<{ items: { id: string; name: string }[] }>("/v1/merchant/accounts/categories");
-  const cashBalances = useApi<{ items: { employeeId: string; fullName: string; givenPaisa: number; collectedPaisa: number; expensePaisa: number; depositedPaisa: number; inHandPaisa: number }[] }>("/v1/merchant/accounts/cash-balances");
-  const deposits = useApi<{ items: { id: string; fullName: string; amountPaisa: number; method: string; status: string; createdAt: string }[] }>("/v1/merchant/accounts/deposits");
-
-  const [banks, setBanks] = useState<BankAccount[]>([]);
-  const [statement, setStatement] = useState<StatementRow[]>([]);
-  const [stmtBankFilter, setStmtBankFilter] = useState("");
-  const [showAddBank, setShowAddBank] = useState(false);
-
-  // Add Bank form fields (Point 34)
-  const [accountName, setAccountName] = useState("");
-  const [accountNo, setAccountNo] = useState("");
-  const [bankName, setBankName] = useState("");
-  const [branchName, setBranchName] = useState("");
-  const [bankStatus, setBankStatus] = useState<"active" | "inactive">("active");
-  const [openingTaka, setOpeningTaka] = useState("0");
-
-  // Fund transfer form
-  const [fromAcc, setFromAcc] = useState("");
-  const [toAcc, setToAcc] = useState("");
-  const [trAmt, setTrAmt] = useState("");
-  const [trRef, setTrRef] = useState("");
-  const [trNote, setTrNote] = useState("");
-
-  // Bank Income form
-  const [incAcc, setIncAcc] = useState("");
-  const [incAmt, setIncAmt] = useState("");
-  const [incRef, setIncRef] = useState("");
-  const [incNote, setIncNote] = useState("");
-
+  const canManage = me?.role === "merchant" || !!me?.permissions.includes("accounts.manage");
+  const [tab, setTab] = useState<Tab>("overview");
+  const [month, setMonth] = useState(thisMonth);
+  const [form, setForm] = useState<Form | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [version, setVersion] = useState(0);
+  const o = useApi<Overview>(`/v1/merchant/accounts/overview?month=${month}`);
+  const cats = useApi<{ items: Category[] }>("/v1/merchant/accounts/categories");
 
-  const loadBanks = useCallback(() => {
-    api<{ items: BankAccount[] }>("/v1/merchant/accounts/banks")
-      .then((r) => {
-        setBanks(r.items);
-        if (r.items[0] && !fromAcc) setFromAcc(r.items[0].id);
-        if (r.items[1] && !toAcc) setToAcc(r.items[1].id);
-        if (r.items[0] && !incAcc) setIncAcc(r.items[0].id);
-      })
-      .catch(() => {});
-  }, [fromAcc, toAcc, incAcc]);
-
-  const loadStatement = useCallback(() => {
-    const qs = stmtBankFilter ? `?bankAccountId=${stmtBankFilter}` : "";
-    api<{ items: StatementRow[] }>(`/v1/merchant/accounts/statement${qs}`)
-      .then((r) => setStatement(r.items))
-      .catch(() => {});
-  }, [stmtBankFilter]);
-
-  useEffect(() => {
-    loadBanks();
-    api<{ items: typeof staffList }>("/v1/merchant/employees").then((r) => setStaffList(r.items)).catch(() => {});
-  }, [loadBanks]);
-  useEffect(() => { if (tab === "statement") loadStatement(); }, [tab, loadStatement]);
-  useEffect(() => {
-    if (tab === "profit") {
-      api<{ items: typeof profitRows }>("/v1/merchant/accounts/profit").then((r) => setProfitRows(r.items)).catch(() => {});
-    }
-  }, [tab]);
-
-  const submitAddBank = async (e: FormEvent) => {
-    e.preventDefault();
-    setErr(null);
-    try {
-      await api("/v1/merchant/accounts/banks", {
-        method: "POST",
-        json: {
-          accountName,
-          accountNo,
-          bankName,
-          branchName,
-          status: bankStatus,
-          openingBalanceTaka: Number(openingTaka) || 0,
-        },
-      });
-      setShowAddBank(false);
-      setAccountName(""); setAccountNo(""); setBankName(""); setBranchName(""); setOpeningTaka("0");
-      setMsg(t(lang, "bankCreatedMsg"));
-      loadBanks();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  };
-
-  async function addExpense(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const f = new FormData(e.currentTarget);
-    setErr(null);
-    try {
-      await api("/v1/merchant/accounts/expenses", {
-        method: "POST",
-        json: { categoryId: f.get("categoryId"), amountTaka: Number(f.get("amountTaka")), spentOn: f.get("spentOn"), note: f.get("note") || undefined },
-      });
-      summary.reload();
-      exp.reload();
-      setMsg(t(lang, "expenseSavedMsg"));
-    } catch (ex) {
-      setErr((ex as Error).message);
-    }
-  }
-
-  async function addCategory() {
-    const name = window.prompt(t(lang, "categoryPrompt"));
-    if (!name) return;
-    await api("/v1/merchant/accounts/categories", { method: "POST", json: { name } }).catch((e: Error) => setErr(e.message));
+  const changed = (text?: string) => {
+    o.reload();
     cats.reload();
-  }
-
-  const submitFundTransfer = async (e: FormEvent) => {
-    e.preventDefault();
+    setVersion((v) => v + 1);
+    if (text) setMsg(text);
+  };
+  const remove = async (place: string, id: string, name: string) => {
+    if (!window.confirm(tf(lang, "ac_deleteAsk", { n: name }))) return;
     setErr(null);
     try {
-      await api("/v1/merchant/accounts/fund-transfers", {
-        method: "POST",
-        json: { fromAccountId: fromAcc, toAccountId: toAcc, amountTaka: Number(trAmt), reference: trRef || undefined, note: trNote || undefined },
-      });
-      setMsg(t(lang, "fundTransferDoneMsg"));
-      setTrAmt(""); setTrRef(""); setTrNote("");
-      loadBanks();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "transferFailedMsg"));
+      await api(`/v1/merchant/accounts/entries/${place}/${id}`, { method: "DELETE" });
+      changed(tf(lang, "ac_deleted", { n: name }));
+    } catch (e) {
+      setErr(errText(lang, e));
     }
   };
-
-  const submitIncome = async (e: FormEvent) => {
-    e.preventDefault();
-    setErr(null);
-    try {
-      await api("/v1/merchant/accounts/income", {
-        method: "POST",
-        json: { bankAccountId: incAcc, amountTaka: Number(incAmt), reference: incRef || undefined, note: incNote || undefined },
-      });
-      setMsg(t(lang, "incomeSavedMsg"));
-      setIncAmt(""); setIncRef(""); setIncNote("");
-      loadBanks();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  };
-
-  const totalBankBalance = banks.reduce((s, b) => s + b.balancePaisa, 0);
+  const d = o.data;
+  const card = (label: string, paisa: number | undefined, sub?: string, sign?: boolean) => (
+    <div className="stat">
+      <div className="label">{label}</div>
+      <div className="num" style={paisa !== undefined && (sign || paisa < 0) ? { color: paisa < 0 ? "var(--red)" : paisa > 0 ? "var(--ok)" : undefined } : undefined}>{paisa === undefined ? "…" : formatMoney(paisa, lang)}</div>
+      {sub && <div className="sub">{sub}</div>}
+    </div>
+  );
 
   return (
     <Shell>
-      {/* Points 33 & 34: Bank Accounts, Expenses, Account Statement, Fund Transfer, Income */}
-      <div className="toolbar" style={{ alignItems: "center" }}>
-        <button type="button" className={`sc-btn ${tab === "banks" ? "primary" : ""}`} onClick={() => setTab("banks")}>{t(lang, "bankAccountsTab")}</button>
-        <button type="button" className={`sc-btn ${tab === "expenses" ? "primary" : ""}`} onClick={() => setTab("expenses")}>{t(lang, "expensesTab")}</button>
-        <button type="button" className={`sc-btn ${tab === "statement" ? "primary" : ""}`} onClick={() => setTab("statement")}>{t(lang, "statementTab")}</button>
-        <button type="button" className={`sc-btn ${tab === "transfer" ? "primary" : ""}`} onClick={() => setTab("transfer")}>{t(lang, "fundTransferTab")}</button>
-        <button type="button" className={`sc-btn ${tab === "income" ? "primary" : ""}`} onClick={() => setTab("income")}>{t(lang, "incomeTab")}</button>
-        <button type="button" className={`sc-btn ${tab === "profit" ? "primary" : ""}`} onClick={() => setTab("profit")}>{t(lang, "profitTab")}</button>
-        <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} style={{ maxWidth: 180, marginLeft: "auto" }} />
+      <div className="page-head">
+        <h1>{t(lang, "ac_title")}</h1>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <span className="toolbar" style={{ margin: 0 }}><MonthSelect lang={lang} value={month} onChange={setMonth} label={t(lang, "ac_month")} /></span>
+          {canManage && <SectionTrash section="accounts" lang={lang} onRestored={() => changed()} />}
+          {canManage && <button type="button" className="sc-btn" onClick={() => setForm("income")}>{t(lang, "ac_addIncome")}</button>}
+          {canManage && <button type="button" className="sc-btn primary" onClick={() => setForm("expense")}>{t(lang, "ac_addExpense")}</button>}
+        </div>
       </div>
 
       <div className="stats">
-        <div className="stat"><div className="label">{t(lang, "incomeLabel")} ({formatNum(month, lang)})</div><div className="num">{formatMoney(summary.data?.incomePaisa ?? 0, lang)}</div></div>
-        <div className="stat"><div className="label">{t(lang, "expenseLabel")} ({formatNum(month, lang)})</div><div className="num">{formatMoney(summary.data?.expensePaisa ?? 0, lang)}</div></div>
-        <div className="stat"><div className="label">{t(lang, "netLabel")}</div><div className="num" style={{ color: (summary.data?.netPaisa ?? 0) < 0 ? "var(--red)" : "var(--green-600)" }}>{formatMoney(summary.data?.netPaisa ?? 0, lang)}</div></div>
-        <div className="stat"><div className="label">{t(lang, "cashMethod")}</div><div className="num" style={{ color: (summary.data?.cashBalancePaisa ?? 0) < 0 ? "var(--red)" : "var(--green-600)" }}>{formatMoney(summary.data?.cashBalancePaisa ?? 0, lang)}</div></div>
-        <div className="stat"><div className="label">{t(lang, "bankAccountsTab")}</div><div className="num" style={{ color: totalBankBalance < 0 ? "var(--red)" : "var(--green-600)" }}>{formatMoney(totalBankBalance, lang)}</div></div>
+        {card(t(lang, "incomeLabel"), d?.incomePaisa, monthName(month, lang))}
+        {card(t(lang, "expenseLabel"), d?.expensePaisa, monthName(month, lang))}
+        {card(t(lang, "ac_net"), d?.netPaisa, t(lang, "ac_netHow"), true)}
+        {card(t(lang, "ac_cash"), d?.cashPaisa, t(lang, "ac_now"))}
+        {card(t(lang, "ac_bankTotal"), d?.bankPaisa, t(lang, "ac_now"))}
+      </div>
+      {msg && <div className="success" style={{ marginBottom: 12 }}>{msg}</div>}
+      {(err ?? o.error) && <div className="error" style={{ marginBottom: 12 }}>{err ?? o.error}</div>}
+
+      <div className="tabs">
+        {([["overview", "ac_tOverview"], ["expenses", "ac_tExpenses"], ["bank", "ac_tBank"], ["staff", "ac_tStaff"]] as const).map(([k, label]) => (
+          <button key={k} type="button" className={tab === k ? "active" : ""} onClick={() => setTab(k)}>{t(lang, label)}</button>
+        ))}
       </div>
 
-      {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
-      {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
+      {tab === "overview" && d && <OverviewTab lang={lang} d={d} version={version} />}
+      {tab === "expenses" && <Expenses lang={lang} month={month} cats={cats.data?.items ?? []} version={version} canManage={canManage} onDelete={remove} onCategories={() => setForm("categories")} />}
+      {tab === "bank" && <BankTab lang={lang} month={month} d={d} version={version} canManage={canManage} onForm={setForm} onDelete={remove} onChanged={() => changed(t(lang, "ac_saved"))} />}
+      {tab === "staff" && <StaffCash lang={lang} canManage={canManage} />}
 
-      {/* TAB 1: Bank Accounts (Balance columns removed per 2.10) */}
-      {tab === "banks" && (
-        <div className="card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-            <h3>{t(lang, "bankAccountsTab")} ({formatNum(banks.length, lang)})</h3>
-            <button type="button" className="sc-btn primary" onClick={() => { setErr(null); setShowAddBank(true); }}>{t(lang, "addBankBtn")}</button>
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>{t(lang, "slCol")}</th>
-                  <th>{t(lang, "accountNameCol")}</th>
-                  <th>{t(lang, "accountNoCol")}</th>
-                  <th>{t(lang, "bankNameCol")}</th>
-                  <th>{t(lang, "branchNameCol")}</th>
-                  <th>{t(lang, "statusCol")}</th>
-                  <th>{t(lang, "actionsCol")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {banks.map((b, i) => (
-                  <tr key={b.id}>
-                    <td>{formatNum(i + 1, lang)}</td>
-                    <td><strong>{b.accountName}</strong></td>
-                    <td><code>{formatNum(b.accountNo, lang)}</code></td>
-                    <td>{b.bankName}</td>
-                    <td>{b.branchName || "—"}</td>
-                    <td><span className={`pill ${b.status === "active" ? "green" : "gray"}`}>{formatStatusLabel(b.status, lang)}</span></td>
-                    <td>
-                      <button
-                        type="button"
-                        className="sc-btn"
-                        onClick={async () => {
-                          await api(`/v1/merchant/accounts/banks/${b.id}`, {
-                            method: "PATCH",
-                            json: { status: b.status === "active" ? "inactive" : "active" },
-                          });
-                          loadBanks();
-                        }}
-                      >
-                        {t(lang, b.status === "active" ? "deactivateShortBtn" : "activateShortBtn")}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {banks.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: Expenses & Employee Cash */}
-      {tab === "expenses" && (
-        <>
-          <form className="card form" onSubmit={addExpense} style={{ marginBottom: 16 }}>
-            <h3>{t(lang, "expenseEntryTitle")}</h3>
-            <label>{t(lang, "categoryCol")}
-              <select name="categoryId" required>{(cats.data?.items ?? []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
-            </label>
-            <button type="button" className="sc-btn" onClick={addCategory}>{t(lang, "addCategoryBtn")}</button>
-            <label>{t(lang, "amountTakaLabel")}<input name="amountTaka" type="number" min="1" step="any" required /></label>
-            <label>{t(lang, "dateLabel")}<DateInput name="spentOn" required defaultValue={new Date().toISOString().slice(0, 10)} /></label>
-            <label>{t(lang, "noteLabel")}<input name="note" /></label>
-            <button className="sc-btn primary" type="submit">{t(lang, "save")}</button>
-          </form>
-
-          {/* Part 6.6: Expense Filter Bar */}
-          <div className="card" style={{ marginBottom: 16 }}>
-            <div className="toolbar" style={{ marginBottom: 0 }}>
-              <select value={expBy} onChange={(e) => setExpBy(e.target.value)}>
-                <option value="">{t(lang, "employeeCol")}: {t(lang, "allStatus")}</option>
-                {staffList.map((st) => <option key={st.id} value={st.id}>{st.name}</option>)}
-                {me && !staffList.some((s) => s.id === me.id) && <option value={me.id}>{me.name}</option>}
-              </select>
-              <select value={expCat} onChange={(e) => setExpCat(e.target.value)}>
-                <option value="">{t(lang, "categoryCol")}: {t(lang, "allStatus")}</option>
-                {(cats.data?.items ?? []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-              </select>
-              <div style={{ width: 145 }}><DateInput value={expFrom} onChange={setExpFrom} placeholder="From DD/MM/YYYY" /></div>
-              <div style={{ width: 145 }}><DateInput value={expTo} onChange={setExpTo} placeholder="To DD/MM/YYYY" /></div>
-              <button
-                type="button"
-                className="sc-btn primary"
-                onClick={() => {
-                  const p = new URLSearchParams();
-                  if (expBy) p.set("createdBy", expBy);
-                  if (expCat) p.set("categoryId", expCat);
-                  if (expFrom) p.set("dateFrom", expFrom);
-                  if (expTo) p.set("dateTo", expTo);
-                  const s = p.toString();
-                  setExpQueryQs(s ? `&${s}` : "");
-                }}
-              >
-                {t(lang, "filterBtn")}
-              </button>
-              <button
-                type="button"
-                className="sc-btn"
-                onClick={() => { setExpBy(""); setExpCat(""); setExpFrom(""); setExpTo(""); setExpQueryQs(""); }}
-              >
-                {t(lang, "resetFiltersBtn")}
-              </button>
-            </div>
-          </div>
-
-          <div className="table-wrap" style={{ marginBottom: 16 }}>
-            <table>
-              <thead><tr><th>{t(lang, "categoryCol")}</th><th>{t(lang, "totalLabel")}</th></tr></thead>
-              <tbody>
-                {(exp.data?.byCategory ?? []).map((c) => <tr key={c.category}><td>{c.category}</td><td>{formatMoney(c.totalPaisa, lang)}</td></tr>)}
-                {exp.data && exp.data.byCategory.length === 0 && <tr><td colSpan={2} style={{ color: "var(--muted)" }}>{t(lang, "noExpenseMonth")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
-
-          {exp.data?.items && exp.data.items.length > 0 && (
-          <div className="table-wrap" style={{ marginBottom: 16 }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>{t(lang, "dateLabel")}</th>
-                    <th>{t(lang, "categoryCol")}</th>
-                    <th>{t(lang, "branchLabel")}</th>
-                    <th>{t(lang, "methodCol")}</th>
-                    <th>{t(lang, "amountTakaLabel")}</th>
-                    <th>{t(lang, "noteLabel")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {exp.data.items.map((it) => (
-                    <tr key={it.id}>
-                      <td>{formatDisplayDate(it.spentOn, lang)}</td>
-                      <td>{it.category}</td>
-                      <td>{it.branchName ?? "—"}</td>
-                      <td>{it.accountType === "bank" ? (it.bankName ?? t(lang, "bankMethodOpt")) : t(lang, "cashMethod")}</td>
-                      <td style={{ fontWeight: 700 }}>{formatMoney(it.amountPaisa, lang)}</td>
-                      <td>{it.note ?? "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          <div className="card" style={{ marginBottom: 16 }}>
-            <h3>{t(lang, "employeeCashTitle")}</h3>
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>{t(lang, "fullName")}</th><th>{t(lang, "givenByMerchantCol")}</th><th>{t(lang, "collectedRechargeCol")}</th><th>{t(lang, "expenseLabel")}</th><th>{t(lang, "depositedCol")}</th><th>{t(lang, "inHandCol")}</th><th>{t(lang, "actionsCol")}</th></tr></thead>
-                <tbody>
-                  {(cashBalances.data?.items ?? []).map((cb) => (
-                    <tr key={cb.employeeId}>
-                      <td>{cb.fullName}</td>
-                      <td>{formatMoney(cb.givenPaisa, lang)}</td>
-                      <td>{formatMoney(cb.collectedPaisa, lang)}</td>
-                      <td>{formatMoney(cb.expensePaisa, lang)}</td>
-                      <td>{formatMoney(cb.depositedPaisa, lang)}</td>
-                      <td><strong>{formatMoney(cb.inHandPaisa, lang)}</strong></td>
-                      <td>
-                        <button
-                          type="button"
-                          className="sc-btn"
-                          disabled={cb.inHandPaisa <= 0}
-                          onClick={async () => {
-                            await api(`/v1/merchant/accounts/cash-balances/${cb.employeeId}/notify`, { method: "POST", json: {} });
-                            setMsg(`${cb.fullName}: ${t(lang, "notifyBtn")} ✓`);
-                          }}
-                        >
-                          {t(lang, "notifyBtn")}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="card">
-            <h3>{t(lang, "depositRequestsTitle")}</h3>
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>{t(lang, "fullName")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "paymentMethodLabel")}</th><th>{t(lang, "timeCol")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "actionCol")}</th></tr></thead>
-                <tbody>
-                  {(deposits.data?.items ?? []).map((d) => (
-                    <tr key={d.id}>
-                      <td>{d.fullName}</td>
-                      <td>{formatMoney(Number(d.amountPaisa), lang)}</td>
-                      <td>{d.method}</td>
-                      <td>{formatTime(d.createdAt, lang)}</td>
-                      <td><span className={`pill ${d.status === "approved" ? "green" : d.status === "rejected" ? "red" : "amber"}`}>{formatStatusLabel(d.status, lang)}</span></td>
-                      <td>
-                        {d.status === "pending" && (
-                          <button type="button" className="sc-btn primary" onClick={async () => {
-                            await api(`/v1/merchant/accounts/deposits/${d.id}/resolve`, { method: "POST", json: { decision: "approve" } });
-                            deposits.reload();
-                            cashBalances.reload();
-                          }}>{t(lang, "approveBtn")}</button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                  {deposits.data && deposits.data.items.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noDepositRequests")}</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </>
-      )}
-
-      {/* TAB 3: Account Statement */}
-      {tab === "statement" && (
-        <div className="card">
-          <div className="toolbar" style={{ marginBottom: 12 }}>
-            <h3 style={{ marginRight: "auto" }}>{t(lang, "statementTab")}</h3>
-            <select value={stmtBankFilter} onChange={(e) => setStmtBankFilter(e.target.value)}>
-              <option value="">{t(lang, "allBankAccountsOpt")}</option>
-              {banks.map((b) => <option key={b.id} value={b.id}>{b.accountName} ({b.bankName})</option>)}
-            </select>
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead><tr><th>{t(lang, "dateLabel")}</th><th>{t(lang, "bankAccountCol")}</th><th>{t(lang, "kindCol")}</th><th>{t(lang, "counterpartyRefCol")}</th><th>{t(lang, "noteLabel")}</th><th>{t(lang, "amountTakaLabel")}</th></tr></thead>
-              <tbody>
-                {statement.map((s) => {
-                  const kindKey = `kind_${s.kind}` as DictKey;
-                  const kindLabel = s.kind.startsWith("deposit") || s.kind === "withdraw" || s.kind === "income" || s.kind === "expense" || s.kind.startsWith("transfer_") ? t(lang, kindKey) : s.kind;
-                  return (
-                  <tr key={s.id}>
-                    <td>{formatDisplayDate(s.occurredOn, lang)}</td>
-                    <td><strong>{s.accountName}</strong> ({s.bankName})</td>
-                    <td><span className={`pill ${s.kind.includes("in") || s.kind === "deposit" ? "green" : "amber"}`}>{kindLabel}</span></td>
-                    <td>{s.counterAccountName ?? s.reference ?? "—"}</td>
-                    <td>{s.note ?? "—"}</td>
-                    <td style={{ fontWeight: 700 }}>{formatMoney(s.amountPaisa, lang)}</td>
-                  </tr>
-                );
-                })}
-                {statement.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 4: Fund Transfer */}
-      {tab === "transfer" && (
-        <form className="card form" onSubmit={submitFundTransfer}>
-          <h3>{t(lang, "fundTransferTab")}</h3>
-          <label>{t(lang, "fromAccountLabel")} *
-            <select required value={fromAcc} onChange={(e) => setFromAcc(e.target.value)}>
-              <option value="">{t(lang, "selectSourceOpt")}</option>
-              {banks.filter((b) => b.status === "active").map((b) => (
-                <option key={b.id} value={b.id}>{b.accountName} ({b.bankName}) · {formatMoney(b.balancePaisa, lang)}</option>
-              ))}
-            </select>
-          </label>
-          <label>{t(lang, "toAccountLabel")} *
-            <select required value={toAcc} onChange={(e) => setToAcc(e.target.value)}>
-              <option value="">{t(lang, "selectDestOpt")}</option>
-              {banks.filter((b) => b.status === "active" && b.id !== fromAcc).map((b) => (
-                <option key={b.id} value={b.id}>{b.accountName} ({b.bankName}) · {formatMoney(b.balancePaisa, lang)}</option>
-              ))}
-            </select>
-          </label>
-          <label>{t(lang, "amountTakaLabel")} *<input type="number" min={1} required value={trAmt} onChange={(e) => setTrAmt(e.target.value)} /></label>
-          <label>{t(lang, "referenceLabel")}<input value={trRef} onChange={(e) => setTrRef(e.target.value)} /></label>
-          <label>{t(lang, "noteLabel")}<input value={trNote} onChange={(e) => setTrNote(e.target.value)} /></label>
-          <button type="submit" className="sc-btn primary">{t(lang, "fundTransferTab")}</button>
-        </form>
-      )}
-
-      {/* TAB 5: Income */}
-      {tab === "income" && (
-        <form className="card form" onSubmit={submitIncome}>
-          <h3>{t(lang, "incomeTab")}</h3>
-          <label>{t(lang, "depositToBankLabel")} *
-            <select required value={incAcc} onChange={(e) => setIncAcc(e.target.value)}>
-              <option value="">{t(lang, "selectAccountOpt")}</option>
-              {banks.filter((b) => b.status === "active").map((b) => (
-                <option key={b.id} value={b.id}>{b.accountName} ({b.bankName})</option>
-              ))}
-            </select>
-          </label>
-          <label>{t(lang, "amountTakaLabel")} *<input type="number" min={1} required value={incAmt} onChange={(e) => setIncAmt(e.target.value)} /></label>
-          <label>{t(lang, "sourceRefLabel")}<input value={incRef} onChange={(e) => setIncRef(e.target.value)} /></label>
-          <label>{t(lang, "noteLabel")}<input value={incNote} onChange={(e) => setIncNote(e.target.value)} /></label>
-          <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
-        </form>
-      )}
-
-      {/* TAB 6: Monthly Profit View (Part 16.1) */}
-      {tab === "profit" && (
-        <div className="card">
-          <h3>{t(lang, "profitTab")}</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>{t(lang, "dateLabel")}</th>
-                  <th>{t(lang, "incomeLabel")}</th>
-                  <th>{t(lang, "expenseLabel")}</th>
-                  <th>{t(lang, "profitCol")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {profitRows.map((r) => (
-                  <tr key={r.month}>
-                    <td><strong>{formatNum(r.month, lang)}</strong></td>
-                    <td>{formatMoney(r.totalIncomePaisa, lang)}</td>
-                    <td>{formatMoney(r.expensePaisa, lang)}</td>
-                    <td style={{ fontWeight: 800, color: r.profitPaisa >= 0 ? "var(--green-600)" : "var(--red)" }}>
-                      {formatMoney(r.profitPaisa, lang)}
-                    </td>
-                  </tr>
-                ))}
-                {profitRows.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* Add Bank Modal (closes ONLY via × or Cancel) */}
-      {showAddBank && (
-        <div className="modal-backdrop">
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "addBankModalTitle")}</h3>
-              <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setShowAddBank(false)}>×</button>
-            </div>
-            <form className="form" onSubmit={submitAddBank}>
-              <label>{t(lang, "accountNameCol")} *<input required value={accountName} onChange={(e) => setAccountName(e.target.value)} /></label>
-              <label>{t(lang, "accountNoCol")} *<input required value={accountNo} onChange={(e) => setAccountNo(e.target.value)} /></label>
-              <label>{t(lang, "bankNameCol")} *<input required value={bankName} onChange={(e) => setBankName(e.target.value)} /></label>
-              <label>{t(lang, "branchNameCol")}<input value={branchName} onChange={(e) => setBranchName(e.target.value)} /></label>
-              <label>{t(lang, "statusCol")}
-                <select value={bankStatus} onChange={(e) => setBankStatus(e.target.value as "active" | "inactive")}>
-                  <option value="active">{formatStatusLabel("active", lang)}</option>
-                  <option value="inactive">{formatStatusLabel("inactive", lang)}</option>
-                </select>
-              </label>
-              <label>{lang === "bn" ? "শুরুর জমা" : "Opening Amount"} (৳)<input type="number" min={0} step="1" value={openingTaka} onChange={(e) => setOpeningTaka(e.target.value)} /></label>
-              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-                <button type="button" className="sc-btn" onClick={() => setShowAddBank(false)}>{t(lang, "cancel")}</button>
-                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {form === "categories" && <Categories lang={lang} items={cats.data?.items ?? []} onClose={() => setForm(null)} onChanged={() => changed()} />}
+      {form && form !== "categories" && (
+        <MoneyForm
+          key={form} lang={lang} kind={form} banks={(d?.banks ?? []).filter((b) => b.status === "active")} cats={cats.data?.items ?? []} cashPaisa={d?.cashPaisa ?? 0}
+          onCategories={() => setForm("categories")} onClose={() => setForm(null)} onSaved={() => { setForm(null); changed(t(lang, "ac_saved")); }}
+        />
       )}
     </Shell>
+  );
+}
+
+function OverviewTab({ lang, d, version }: { lang: Lang; d: Overview; version: number }) {
+  const profit = useApi<{ items: { month: string; totalIncomePaisa: number; expensePaisa: number; profitPaisa: number }[] }>(`/v1/merchant/accounts/profit?v=${version}`);
+  const share = (rows: { label: string; paisa: number }[], total: number, empty: string) => (
+    <TableBox>
+      <table style={{ minWidth: 0 }}>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.label}>
+              <td>{r.label}</td>
+              <td style={{ textAlign: "right" }}><strong>{formatMoney(r.paisa, lang)}</strong></td>
+              <td style={{ textAlign: "right", color: "var(--muted)", width: 70 }}>{total > 0 ? `${formatNum(Math.round((r.paisa / total) * 100), lang)}%` : "—"}</td>
+            </tr>
+          ))}
+          {!rows.length && <tr><td style={{ color: "var(--muted)" }}>{empty}</td></tr>}
+        </tbody>
+      </table>
+    </TableBox>
+  );
+  return (
+    <>
+      <div className="grid-2" style={{ marginTop: 0, marginBottom: 22 }}>
+        <div>
+          <h3>{t(lang, "ac_from")}</h3>
+          {share(d.incomeBySource.filter((x) => x.totalPaisa > 0).map((x) => ({ label: t(lang, `ac_src_${x.source}` as DictKey), paisa: x.totalPaisa })), d.incomePaisa, t(lang, "ac_noIncome"))}
+        </div>
+        <div>
+          <h3>{t(lang, "ac_where")}</h3>
+          {share([...d.expenseByCategory].sort((a, b) => b.totalPaisa - a.totalPaisa).map((x) => ({ label: x.category, paisa: x.totalPaisa })), d.expensePaisa, t(lang, "noExpenseMonth"))}
+        </div>
+      </div>
+      <h3>{t(lang, "ac_12")}</h3>
+      <TableBox>
+        <table>
+          <thead><tr><th>{t(lang, "ac_month")}</th><th>{t(lang, "incomeLabel")}</th><th>{t(lang, "expenseLabel")}</th><th>{t(lang, "ac_net")}</th></tr></thead>
+          <tbody>
+            {(profit.data?.items ?? []).map((r) => (
+              <tr key={r.month}>
+                <td>{monthName(r.month, lang)}</td><td>{formatMoney(r.totalIncomePaisa, lang)}</td><td>{formatMoney(r.expensePaisa, lang)}</td>
+                <td style={{ fontWeight: 700, color: r.profitPaisa < 0 ? "var(--red)" : "var(--ok)" }}>{formatMoney(r.profitPaisa, lang)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </TableBox>
+    </>
+  );
+}
+
+function Expenses({ lang, month, cats, version, canManage, onDelete, onCategories }: {
+  lang: Lang; month: string; cats: Category[]; version: number; canManage: boolean; onDelete: (place: string, id: string, name: string) => void; onCategories: () => void;
+}) {
+  const [cat, setCat] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const qs = new URLSearchParams({ month, v: String(version), ...(cat ? { categoryId: cat } : {}), ...(from ? { dateFrom: from } : {}), ...(to ? { dateTo: to } : {}) });
+  const exp = useApi<{ totalPaisa: number; items: Expense[] }>(`/v1/merchant/accounts/expenses?${qs}`);
+  return (
+    <>
+      <div className="toolbar">
+        <select aria-label={t(lang, "ac_category")} value={cat} onChange={(e) => setCat(e.target.value)}>
+          <option value="">{t(lang, "ac_allCats")}</option>
+          {cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+        <div style={{ width: 160 }}><DateInput value={from} onChange={setFrom} placeholder={t(lang, "ac_fromDate")} /></div>
+        <div style={{ width: 160 }}><DateInput value={to} onChange={setTo} placeholder={t(lang, "ac_toDate")} /></div>
+        {(cat || from || to) && <button type="button" className="sc-btn" onClick={() => { setCat(""); setFrom(""); setTo(""); }}>{t(lang, "resetFiltersBtn")}</button>}
+        <strong style={{ marginLeft: "auto" }}>{t(lang, "totalLabel")}: {exp.data ? formatMoney(exp.data.totalPaisa, lang) : "…"}</strong>
+        {canManage && <button type="button" className="sc-btn" onClick={onCategories}>{t(lang, "ac_categories")}</button>}
+      </div>
+      {exp.error && <div className="error" style={{ marginBottom: 12 }}>{exp.error}</div>}
+      <TableBox>
+        <table>
+          <thead><tr><th>{t(lang, "dateLabel")}</th><th>{t(lang, "ac_category")}</th><th>{t(lang, "ac_amount")}</th><th>{t(lang, "ac_paidFrom")}</th><th>{t(lang, "noteLabel")}</th><th>{t(lang, "ac_by")}</th>{canManage && <th>{t(lang, "actionsCol")}</th>}</tr></thead>
+          <tbody>
+            {(exp.data?.items ?? []).map((x) => (
+              <tr key={x.id}>
+                <td>{formatDisplayDate(x.spentOn, lang)}</td><td>{x.category}</td><td><strong>{formatMoney(x.amountPaisa, lang)}</strong></td>
+                <td>{x.accountType === "bank" ? x.bankName ?? "—" : t(lang, "cashMethod")}</td><td>{x.note ?? "—"}</td><td>{x.createdByName ?? "—"}</td>
+                {canManage && <td>{!x.isSalary && <button type="button" className="sc-btn danger" onClick={() => onDelete("expense", x.id, `${x.category} ${formatMoney(x.amountPaisa, lang)}`)}>{t(lang, "deleteBtn")}</button>}</td>}
+              </tr>
+            ))}
+            {exp.data && !exp.data.items.length && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noExpenseMonth")}</td></tr>}
+          </tbody>
+        </table>
+      </TableBox>
+    </>
+  );
+}
+
+function BankTab({ lang, month, d, version, canManage, onForm, onDelete, onChanged }: {
+  lang: Lang; month: string; d: Overview | null; version: number; canManage: boolean; onForm: (f: Form) => void; onChanged: () => void; onDelete: (place: string, id: string, name: string) => void;
+}) {
+  const list = useApi<{ items: Entry[] }>(`/v1/merchant/accounts/cash-entries?month=${month}&v=${version}`);
+  const [err, setErr] = useState<string | null>(null);
+  const banks = d?.banks ?? [];
+  const btn = (f: Form, key: DictKey, primary?: boolean) => <button type="button" className={`sc-btn${primary ? " primary" : ""}`} onClick={() => onForm(f)}>{t(lang, key)}</button>;
+  const linked = (k: string) => k === "expense" || k.startsWith("transfer_");
+  return (
+    <>
+      <p className="hint" style={{ marginTop: 0, maxWidth: "80ch" }}>{t(lang, "ac_bankNote")}</p>
+      {canManage && (
+        <div className="toolbar">
+          {banks.length > 0 && btn("deposit", "ac_f_deposit", true)}
+          {banks.length > 0 && btn("withdraw", "ac_f_withdraw")}
+          {banks.length > 1 && btn("between", "ac_f_between")}
+          {btn("owner_in", "ac_f_owner_in")}
+          {btn("owner_out", "ac_f_owner_out")}
+          {btn("bank", "ac_f_bank", banks.length === 0)}
+        </div>
+      )}
+      {(err ?? list.error) && <div className="error" style={{ marginBottom: 12 }}>{err ?? list.error}</div>}
+      <TableBox style={{ marginBottom: 22 }}>
+        <table>
+          <thead><tr><th>{t(lang, "ac_place")}</th><th>{t(lang, "ac_accountNo")}</th><th>{t(lang, "ac_holds")}</th></tr></thead>
+          <tbody>
+            <tr><td><strong>{t(lang, "ac_cash")}</strong></td><td>—</td><td><strong>{d ? formatMoney(d.cashPaisa, lang) : "…"}</strong></td></tr>
+            {banks.map((b) => (
+              <tr key={b.id}>
+                <td>
+                  <strong>{b.bankName}</strong>{b.accountName ? ` (${b.accountName})` : ""}
+                  {b.status !== "active" && <span className="pill gray" style={{ marginLeft: 8 }}>{t(lang, "ac_off")}</span>}
+                </td>
+                <td>{b.accountNo || "—"}</td>
+                <td>
+                  <div style={{ display: "flex", gap: 12, alignItems: "center", justifyContent: "space-between" }}>
+                    <strong style={{ color: b.balancePaisa < 0 ? "var(--red)" : undefined }}>{formatMoney(b.balancePaisa, lang)}</strong>
+                    {canManage && (
+                      <button type="button" className="sc-btn" onClick={() => {
+                        setErr(null);
+                        api(`/v1/merchant/accounts/banks/${b.id}`, { method: "PATCH", json: { status: b.status === "active" ? "inactive" : "active" } }).then(onChanged).catch((e: unknown) => setErr(errText(lang, e)));
+                      }}>{t(lang, b.status === "active" ? "ac_turnOff" : "ac_turnOn")}</button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+            <tr><td><strong>{t(lang, "ac_bankTotal")}</strong></td><td /><td><strong>{d ? formatMoney(d.bankPaisa, lang) : "…"}</strong></td></tr>
+          </tbody>
+        </table>
+      </TableBox>
+      <h3>{t(lang, "ac_history")} ({monthName(month, lang)})</h3>
+      <TableBox>
+        <table>
+          <thead><tr><th>{t(lang, "dateLabel")}</th><th>{t(lang, "ac_what")}</th><th>{t(lang, "ac_place")}</th><th>{t(lang, "ac_amount")}</th><th>{t(lang, "noteLabel")}</th><th>{t(lang, "ac_by")}</th>{canManage && <th>{t(lang, "actionsCol")}</th>}</tr></thead>
+          <tbody>
+            {(list.data?.items ?? []).map((x) => (
+              <tr key={x.id}>
+                <td>{formatDisplayDate(x.occurredOn, lang)}</td><td>{t(lang, `ac_k_${x.kind}` as DictKey)}</td><td>{x.place === "cash" ? t(lang, "ac_cash") : x.bankName}</td>
+                <td><strong style={{ color: IN.has(x.kind) ? "var(--ok)" : undefined }}>{IN.has(x.kind) ? "+" : "−"}{formatMoney(x.amountPaisa, lang)}</strong></td>
+                <td>{[x.source, x.note].filter(Boolean).join(" · ") || "—"}</td><td>{x.actorName ?? "—"}</td>
+                {canManage && <td>{!linked(x.kind) && <button type="button" className="sc-btn danger" onClick={() => onDelete(x.place, x.id, `${t(lang, `ac_k_${x.kind}` as DictKey)} ${formatMoney(x.amountPaisa, lang)}`)}>{t(lang, "deleteBtn")}</button>}</td>}
+              </tr>
+            ))}
+            {list.data && !list.data.items.length && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "ac_noHistory")}</td></tr>}
+          </tbody>
+        </table>
+      </TableBox>
+    </>
+  );
+}
+
+function MoneyForm({ lang, kind, banks, cats, cashPaisa, onClose, onSaved, onCategories }: {
+  lang: Lang; kind: Exclude<Form, "categories">; banks: Bank[]; cats: Category[]; cashPaisa: number; onClose: () => void; onSaved: () => void; onCategories: () => void;
+}) {
+  const [bank, setBank] = useState(kind === "expense" || kind === "income" ? "" : banks[0]?.id ?? "");
+  const [to, setTo] = useState(banks[1]?.id ?? "");
+  const [cat, setCat] = useState("");
+  const [amount, setAmount] = useState("");
+  const [date, setDate] = useState(today);
+  const [text, setText] = useState("");
+  const [note, setNote] = useState("");
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => { if (kind === "expense" && !cat && cats[0]) setCat(cats[0].id); }, [kind, cat, cats]);
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr(null);
+    const amountTaka = Number(amount);
+    const extra = note.trim() ? { note: note.trim() } : {};
+    const post = (path: string, json: unknown) => api(`/v1/merchant/accounts/${path}`, { method: "POST", json });
+    try {
+      if (kind === "expense") await post("expenses", { categoryId: cat, amountTaka, spentOn: date, bankAccountId: bank || null, ...extra });
+      else if (kind === "income" && bank) await post("income", { bankAccountId: bank, amountTaka, reference: text.trim() || undefined, occurredOn: date, ...extra });
+      else if (kind === "income" || kind === "owner_in" || kind === "owner_out") await post("cash-entries", { kind, amountTaka, source: text.trim() || undefined, occurredOn: date, ...extra });
+      else if (kind === "deposit" || kind === "withdraw") await post("bank-moves", { bankAccountId: bank, direction: kind, amountTaka, occurredOn: date, ...extra });
+      else if (kind === "between") await post("fund-transfers", { fromAccountId: bank, toAccountId: to, amountTaka, occurredOn: date, ...extra });
+      else await post("banks", { bankName: name, accountNo: text.trim(), openingBalanceTaka: amountTaka || 0 });
+      onSaved();
+    } catch (x) {
+      setErr(errText(lang, x));
+      setBusy(false);
+    }
+  };
+  const bankOption = (b: Bank) => <option key={b.id} value={b.id}>{b.bankName}{b.accountNo ? ` ${b.accountNo}` : ""} ({formatMoney(b.balancePaisa, lang)})</option>;
+  const field = (label: string, input: ReactNode) => <label>{label}{input}</label>;
+  const cashOption = <option value="">{t(lang, "ac_cash")} ({formatMoney(cashPaisa, lang)})</option>;
+  const noCats = kind === "expense" && !cats.length;
+  return (
+    <Modal title={t(lang, `ac_f_${kind}` as DictKey)} lang={lang} onClose={onClose}>
+      <form className="form" onSubmit={save}>
+        {err && <div className="error">{err}</div>}
+        {noCats && <div className="notice">{t(lang, "ac_needCat")}</div>}
+        {kind === "bank" && field(`${t(lang, "ac_bankName")} *`, <input required maxLength={120} value={name} onChange={(e) => setName(e.target.value)} />)}
+        {kind === "bank" && field(t(lang, "ac_accountNoOpt"), <input maxLength={64} value={text} onChange={(e) => setText(e.target.value)} />)}
+        {kind === "expense" && field(`${t(lang, "ac_category")} *`, <select required value={cat} onChange={(e) => setCat(e.target.value)}>{cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select>)}
+        {kind === "expense" && <button type="button" className="sc-btn" style={{ justifySelf: "start" }} onClick={onCategories}>{t(lang, "ac_newCat")}</button>}
+        {kind === "income" && field(t(lang, "ac_source"), <input maxLength={120} value={text} onChange={(e) => setText(e.target.value)} />)}
+        {kind === "expense" && field(t(lang, "ac_paidFrom"), <select value={bank} onChange={(e) => setBank(e.target.value)}>{cashOption}{banks.map(bankOption)}</select>)}
+        {kind === "income" && field(t(lang, "ac_keptIn"), <select value={bank} onChange={(e) => setBank(e.target.value)}>{cashOption}{banks.map(bankOption)}</select>)}
+        {(kind === "deposit" || kind === "withdraw") && field(`${t(lang, "ac_bank")} *`, <select required value={bank} onChange={(e) => setBank(e.target.value)}>{banks.map(bankOption)}</select>)}
+        {kind === "between" && field(`${t(lang, "ac_fromBank")} *`, <select required value={bank} onChange={(e) => setBank(e.target.value)}>{banks.map(bankOption)}</select>)}
+        {kind === "between" && field(`${t(lang, "ac_toBank")} *`, <select required value={to} onChange={(e) => setTo(e.target.value)}>{banks.filter((b) => b.id !== bank).map(bankOption)}</select>)}
+        {field(kind === "bank" ? t(lang, "ac_already") : `${t(lang, "ac_amount")} (৳) *`, <input type="number" min={kind === "bank" ? 0 : 0.01} step="any" required={kind !== "bank"} value={amount} onChange={(e) => setAmount(e.target.value)} />)}
+        {kind === "deposit" && <span className="hint">{tf(lang, "ac_inHand", { a: formatMoney(cashPaisa, lang) })}</span>}
+        {kind !== "bank" && field(`${t(lang, "dateLabel")} *`, <DateInput required value={date} onChange={setDate} />)}
+        {kind !== "bank" && field(t(lang, "noteLabel"), <input maxLength={300} value={note} onChange={(e) => setNote(e.target.value)} />)}
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+          <button type="button" className="sc-btn" onClick={onClose}>{t(lang, "cancel")}</button>
+          <button type="submit" className="sc-btn primary" disabled={busy || noCats}>{t(lang, "save")}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function Categories({ lang, items, onClose, onChanged }: { lang: Lang; items: Category[]; onClose: () => void; onChanged: () => void }) {
+  const [name, setName] = useState("");
+  const [edit, setEdit] = useState<{ id: string; name: string } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const run = async (path: string, method: "POST" | "PATCH" | "DELETE", json?: unknown) => {
+    setErr(null);
+    try {
+      await api(`/v1/merchant/accounts/categories${path}`, { method, ...(json ? { json } : {}) });
+      setName("");
+      setEdit(null);
+      onChanged();
+    } catch (e) {
+      setErr(errText(lang, e));
+    }
+  };
+  const have = new Set(items.map((c) => c.name.trim().toLowerCase()));
+  const ideas = IDEAS.map(([bn, en]) => (lang === "bn" ? bn : en)).filter((x) => !have.has(x.toLowerCase()));
+  return (
+    <Modal title={t(lang, "ac_categories")} lang={lang} onClose={onClose}>
+      {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
+      <form className="form" style={{ marginBottom: 14 }} onSubmit={(e) => { e.preventDefault(); if (name.trim()) void run("", "POST", { name: name.trim() }); }}>
+        <label>{t(lang, "ac_newCat")}
+          <span style={{ display: "flex", gap: 8 }}><input required maxLength={60} value={name} onChange={(e) => setName(e.target.value)} /><button type="submit" className="sc-btn primary">{t(lang, "ac_add")}</button></span>
+        </label>
+      </form>
+      {ideas.length > 0 && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 16 }}>
+          {ideas.map((x) => <button key={x} type="button" className="sc-btn" onClick={() => void run("", "POST", { name: x })}>+ {x}</button>)}
+        </div>
+      )}
+      <TableBox>
+        <table>
+          <thead><tr><th>{t(lang, "ac_category")}</th><th>{t(lang, "ac_used")}</th><th>{t(lang, "actionsCol")}</th></tr></thead>
+          <tbody>
+            {items.map((c) => (
+              <tr key={c.id}>
+                <td>{edit?.id === c.id ? <input aria-label={t(lang, "ac_category")} maxLength={60} value={edit.name} onChange={(e) => setEdit({ id: c.id, name: e.target.value })} /> : c.name}</td>
+                <td>{formatNum(c.used, lang)}</td>
+                <td>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {edit?.id === c.id
+                      ? <button type="button" className="sc-btn primary" onClick={() => edit.name.trim() && void run(`/${c.id}`, "PATCH", { name: edit.name.trim() })}>{t(lang, "save")}</button>
+                      : <button type="button" className="sc-btn" onClick={() => setEdit({ id: c.id, name: c.name })}>{t(lang, "editBtn")}</button>}
+                    {!c.used && <button type="button" className="sc-btn danger" onClick={() => void run(`/${c.id}`, "DELETE")}>{t(lang, "deleteBtn")}</button>}
+                  </div>
+                </td>
+              </tr>
+            ))}
+            {!items.length && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+          </tbody>
+        </table>
+      </TableBox>
+    </Modal>
   );
 }

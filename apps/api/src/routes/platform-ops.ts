@@ -1,5 +1,5 @@
-import { appendActivity, collectPaymentV2, enqueue, getEligiblePackagesForClient, sampleClientLiveTraffic, tenantTx, type PaymentMethodV2 } from "@isp/db";
-import { dhakaToday, matchTransfer, takaToPaisa } from "@isp/domain";
+import { appendActivity, collectPaymentV2, enqueue, getEligiblePackagesForClient, keepDeleted, sampleClientLiveTraffic, tenantTx, type PaymentMethodV2 } from "@isp/db";
+import { dhakaToday, matchByReference, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -146,7 +146,7 @@ platformOps.get("/accounts/deposits", requirePermission("accounts.view"), async 
       AND (${dateTo}::date IS NULL OR (d.created_at AT TIME ZONE 'Asia/Dhaka')::date <= ${dateTo}::date)
       AND (${status}::text IS NULL OR d.status = ${status})
       AND (${depositBy}::uuid IS NULL OR d.employee_id = ${depositBy}::uuid)
-    ORDER BY d.created_at DESC LIMIT 200`);
+    ORDER BY d.created_at DESC LIMIT 5000`);
   return c.json({ items });
 });
 
@@ -297,21 +297,9 @@ platformOps.post(
         diff: { trxId: tr.trx_id, oldReference: oldRef, newReference: reference, reason: auditReason },
       });
 
-      const clients = await tx<{
-        id: string; pppoe_username: string; phone: string; due_paisa: string; price_paisa: string;
-      }[]>`
-        SELECT c.id, c.pppoe_username, c.phone, c.due_paisa, p.price_paisa
-        FROM clients c JOIN packages p ON p.id = c.package_id
-        WHERE c.deleted_at IS NULL`;
-      const m = matchTransfer(
-        { reference, senderMsisdn: tr.sender_msisdn, amountPaisa: Number(tr.amount_paisa) },
-        clients.map((cl) => ({
-          clientId: cl.id,
-          pppoeUsername: cl.pppoe_username,
-          phone: cl.phone,
-          duePaisa: Number(cl.due_paisa) > 0 ? Number(cl.due_paisa) : Number(cl.price_paisa),
-        })),
-      );
+      const clients = await tx<{ clientId: string; pppoeUsername: string | null; code: string | null }[]>`
+        SELECT id AS "clientId", pppoe_username::text AS "pppoeUsername", code FROM clients WHERE deleted_at IS NULL`;
+      const m = matchByReference(reference, clients);
 
       if (tr.status === "unmatched") {
         if (m.kind === "matched") {
@@ -440,19 +428,9 @@ platformOps.post(
         diff: { oldReference: oldRef, newReference: reference, reason },
       });
 
-      const clients = await tx<{ id: string; pppoe_username: string; phone: string; due_paisa: string; price_paisa: string }[]>`
-        SELECT c.id, c.pppoe_username, c.phone, c.due_paisa, p.price_paisa
-        FROM clients c JOIN packages p ON p.id = c.package_id
-        WHERE c.deleted_at IS NULL`;
-      const m = matchTransfer(
-        { reference, senderMsisdn: null, amountPaisa: Number(pay.amount_paisa) },
-        clients.map((cl) => ({
-          clientId: cl.id,
-          pppoeUsername: cl.pppoe_username,
-          phone: cl.phone,
-          duePaisa: Number(cl.due_paisa) > 0 ? Number(cl.due_paisa) : Number(cl.price_paisa),
-        })),
-      );
+      const clients = await tx<{ clientId: string; pppoeUsername: string | null; code: string | null }[]>`
+        SELECT id AS "clientId", pppoe_username::text AS "pppoeUsername", code FROM clients WHERE deleted_at IS NULL`;
+      const m = matchByReference(reference, clients);
 
       if (m.kind === "matched" && m.clientId === pay.client_id) {
         return { status: "matched" as const, clientId: pay.client_id, paymentId };
@@ -937,6 +915,7 @@ platformOps.patch(
     allowProfileEdit: z.boolean().optional(),
     allowSupportPhone: z.boolean().optional(),
     allowQuickPay: z.boolean().optional(),
+    allowStore: z.boolean().optional(),
     movieServerUrl: z.string().nullable().optional(),
   })),
   async (c) => {
@@ -961,6 +940,7 @@ platformOps.patch(
           allow_profile_edit = COALESCE(${b.allowProfileEdit ?? null}, allow_profile_edit),
           allow_support_phone = COALESCE(${b.allowSupportPhone ?? null}, allow_support_phone),
           allow_quick_pay = COALESCE(${b.allowQuickPay ?? null}, allow_quick_pay),
+          allow_store = COALESCE(${b.allowStore ?? null}, allow_store),
           movie_server_url = COALESCE(${b.movieServerUrl ?? null}, movie_server_url)
         WHERE tenant_id = ${user.tenantId}`;
     });
@@ -992,7 +972,12 @@ platformOps.post(
 platformOps.delete("/customer-app/offers/:id", requirePermission("settings.manage"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
-  await tenantTx(c.get("deps").sql, user, (tx) => tx`DELETE FROM portal_offers WHERE id = ${id}`);
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [o] = await tx<{ title: string }[]>`SELECT title FROM portal_offers WHERE id = ${id}`;
+    if (!o) return;
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "app", table: "portal_offers", id, name: o.title });
+    await tx`DELETE FROM portal_offers WHERE id = ${id}`;
+  });
   return c.json({ ok: true });
 });
 

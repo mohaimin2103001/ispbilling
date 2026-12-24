@@ -10,7 +10,31 @@ export async function getCashBalancePaisa(tx: Tx, tenantId: string): Promise<num
   const [exp] = await tx<{ t: string }[]>`
     SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM expenses
     WHERE tenant_id = ${tenantId} AND COALESCE(account_type, 'cash') = 'cash'`;
-  return Number(pay?.t ?? 0) - Number(exp?.t ?? 0);
+  const [hot] = await tx<{ t: string }[]>`
+    SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM hotspot_sales WHERE tenant_id = ${tenantId} AND method = 'cash'`;
+  // Cash put into a bank leaves the hand, cash taken out of a bank comes back into it.
+  const [bank] = await tx<{ t: string }[]>`
+    SELECT COALESCE(SUM(CASE kind WHEN 'withdraw' THEN amount_paisa WHEN 'deposit' THEN -amount_paisa ELSE 0 END), 0) AS t
+    FROM bank_transactions WHERE tenant_id = ${tenantId}`;
+  const [own] = await tx<{ t: string }[]>`
+    SELECT COALESCE(SUM(CASE kind WHEN 'owner_out' THEN -amount_paisa ELSE amount_paisa END), 0) AS t
+    FROM cash_entries WHERE tenant_id = ${tenantId}`;
+  const [sold] = await tx<{ t: string }[]>`
+    SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM inventory_sales WHERE tenant_id = ${tenantId} AND method = 'cash' AND cancelled_at IS NULL`;
+  return Number(pay?.t ?? 0) + Number(hot?.t ?? 0) + Number(sold?.t ?? 0) + Number(bank?.t ?? 0) + Number(own?.t ?? 0) - Number(exp?.t ?? 0);
+}
+
+export interface BankBalance { id: string; bankName: string; accountName: string; accountNo: string; status: string; balancePaisa: number }
+
+/** How much each bank should hold by what was written down here. The software never talks to a bank. */
+export async function bankBalances(tx: Tx, tenantId: string): Promise<BankBalance[]> {
+  const rows = await tx<(Omit<BankBalance, "balancePaisa"> & { bal: string })[]>`
+    SELECT ba.id, ba.bank_name AS "bankName", ba.account_name AS "accountName", ba.account_no AS "accountNo", ba.status,
+           ba.opening_balance_paisa + COALESCE(SUM(CASE WHEN bt.kind IN ('deposit', 'income', 'transfer_in') THEN bt.amount_paisa ELSE -bt.amount_paisa END), 0) AS bal
+    FROM bank_accounts ba LEFT JOIN bank_transactions bt ON bt.bank_account_id = ba.id
+    WHERE ba.tenant_id = ${tenantId}
+    GROUP BY ba.id ORDER BY ba.bank_name, ba.created_at`;
+  return rows.map(({ bal, ...b }) => ({ ...b, balancePaisa: Number(bal) }));
 }
 
 export async function addExpense(
@@ -24,14 +48,15 @@ export async function addExpense(
     accountType?: "cash" | "bank";
     bankAccountId?: string | null;
     payrollId?: string | null;
+    bankTransactionId?: string | null;
   },
 ) {
   if (!Number.isInteger(e.amountPaisa) || e.amountPaisa <= 0) throw new RangeError("amount must be a positive integer (paisa)");
   const [r] = await tx<{ id: string }[]>`
-    INSERT INTO expenses (tenant_id, category_id, amount_paisa, spent_on, note, created_by, branch_id, account_type, bank_account_id, payroll_id)
+    INSERT INTO expenses (tenant_id, category_id, amount_paisa, spent_on, note, created_by, branch_id, account_type, bank_account_id, payroll_id, bank_transaction_id)
     VALUES (
       ${tenantId}, ${e.categoryId}, ${e.amountPaisa}, ${e.spentOn}, ${e.note ?? null}, ${actorId},
-      ${e.branchId ?? null}, ${e.accountType ?? "cash"}, ${e.bankAccountId ?? null}, ${e.payrollId ?? null}
+      ${e.branchId ?? null}, ${e.accountType ?? "cash"}, ${e.bankAccountId ?? null}, ${e.payrollId ?? null}, ${e.bankTransactionId ?? null}
     ) RETURNING id`;
   await appendActivity(tx, tenantId, { actorId, action: "expense.created", entity: "expense", entityId: r!.id, diff: { amountPaisa: e.amountPaisa } });
   return r!.id;
@@ -62,13 +87,14 @@ export async function expenseMonth(
     branchName: string | null;
     accountType: string;
     bankName: string | null;
+    isSalary: boolean;
     createdById: string | null;
     createdByName: string | null;
   }[]>`
     SELECT e.id, e.category_id AS "categoryId", c.name AS category, e.amount_paisa AS "amountPaisa",
            to_char(e.spent_on, 'YYYY-MM-DD') AS "spentOn", e.note,
            b.name AS "branchName", COALESCE(e.account_type, 'cash') AS "accountType",
-           ba.account_name AS "bankName",
+           ba.bank_name AS "bankName", e.payroll_id IS NOT NULL AS "isSalary",
            e.created_by AS "createdById", u.name AS "createdByName"
     FROM expenses e
     JOIN expense_categories c ON c.id = e.category_id
@@ -81,7 +107,7 @@ export async function expenseMonth(
       AND (${filters?.createdBy || null}::uuid IS NULL OR e.created_by = ${filters?.createdBy || null}::uuid)
       AND (${filters?.categoryId || null}::uuid IS NULL OR e.category_id = ${filters?.categoryId || null}::uuid)
     ORDER BY e.spent_on DESC, e.created_at DESC
-    LIMIT 300`;
+    LIMIT 5000`;
   const byCategory = rows.map((r) => ({ category: r.category, totalPaisa: Number(r.total) }));
   return {
     month,
@@ -91,7 +117,7 @@ export async function expenseMonth(
   };
 }
 
-/** Income vs expense for a month (includes payments + bank income transactions minus expenses, Asia/Dhaka). */
+/** Income vs expense for a month (includes payments + hotspot sales + bank income transactions minus expenses, Asia/Dhaka). */
 export async function monthSummary(tx: Tx, month: string) {
   const [inc] = await tx<{ t: string }[]>`
     SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM payments
@@ -101,15 +127,34 @@ export async function monthSummary(tx: Tx, month: string) {
   const [bankInc] = await tx<{ t: string }[]>`
     SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM bank_transactions
     WHERE kind = 'income' AND to_char(occurred_on, 'YYYY-MM') = ${month}`;
+  const [hot] = await tx<{ t: string }[]>`
+    SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM hotspot_sales
+    WHERE to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = ${month}`;
+  const [cashInc] = await tx<{ t: string }[]>`
+    SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM cash_entries
+    WHERE kind = 'income' AND to_char(occurred_on, 'YYYY-MM') = ${month}`;
+  const [sold] = await tx<{ t: string }[]>`
+    SELECT COALESCE(SUM(amount_paisa), 0) AS t FROM inventory_sales
+    WHERE cancelled_at IS NULL AND to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = ${month}`;
   const exp = await expenseMonth(tx, month);
-  const collectionIncomePaisa = Number(inc?.t ?? 0);
-  const otherIncomePaisa = Number(bankInc?.t ?? 0);
+  const salesPaisa = Number(sold?.t ?? 0);
+  const billsPaisa = Number(inc?.t ?? 0);
+  const hotspotPaisa = Number(hot?.t ?? 0);
+  const collectionIncomePaisa = billsPaisa + hotspotPaisa;
+  const otherIncomePaisa = Number(bankInc?.t ?? 0) + Number(cashInc?.t ?? 0) + salesPaisa;
   const incomePaisa = collectionIncomePaisa + otherIncomePaisa;
   return {
     month,
     incomePaisa,
     expensePaisa: exp.totalPaisa,
     netPaisa: incomePaisa - exp.totalPaisa,
+    incomeBySource: [
+      { source: "bills", totalPaisa: billsPaisa },
+      { source: "hotspot", totalPaisa: hotspotPaisa },
+      { source: "sales", totalPaisa: salesPaisa },
+      { source: "other", totalPaisa: otherIncomePaisa - salesPaisa },
+    ],
+    expenseByCategory: exp.byCategory,
   };
 }
 
@@ -122,13 +167,19 @@ export async function monthlyProfitReport(tx: Tx, monthsCount = 12) {
     ),
     pay AS (
       SELECT to_char(received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') AS m, SUM(amount_paisa) AS amt
-      FROM payments
-      WHERE COALESCE(is_test, false) = false AND COALESCE(is_reversed, false) = false
+      FROM (
+        SELECT received_at, amount_paisa FROM payments WHERE COALESCE(is_test, false) = false AND COALESCE(is_reversed, false) = false
+        UNION ALL SELECT received_at, amount_paisa FROM hotspot_sales
+      ) money
       GROUP BY 1
     ),
     binc AS (
       SELECT to_char(occurred_on, 'YYYY-MM') AS m, SUM(amount_paisa) AS amt
-      FROM bank_transactions WHERE kind = 'income' GROUP BY 1
+      FROM (
+        SELECT occurred_on, amount_paisa FROM bank_transactions WHERE kind = 'income'
+        UNION ALL SELECT occurred_on, amount_paisa FROM cash_entries WHERE kind = 'income'
+        UNION ALL SELECT (received_at AT TIME ZONE 'Asia/Dhaka')::date, amount_paisa FROM inventory_sales WHERE cancelled_at IS NULL
+      ) other GROUP BY 1
     ),
     exp AS (
       SELECT to_char(spent_on, 'YYYY-MM') AS m, SUM(amount_paisa) AS amt

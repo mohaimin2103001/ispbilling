@@ -321,14 +321,16 @@ async function readBdcom(s: SnmpSession, missing: string[]) {
   requireStatusSource(t.ifOper.size > 0, "bdcom_epon");
 
   const cpe = new CpeMap();
-  const vlans = new Map<string, number>();
+  const vlans = new Map<string, Record<string, number>>();
   for (const [index, value] of t.fdb) {
     const arcs = index.split(".");
     const port = valueText(value);
     const ifIndex = valueText(t.bridgeIf.get(port)) || port;
     if (arcs.length < 7 || !places.has(ifIndex)) continue;
-    cpe.add(ifIndex, macFromArcs(arcs));
-    if (!vlans.has(ifIndex)) vlans.set(ifIndex, Number(arcs[arcs.length - 7]));
+    const device = macFromArcs(arcs);
+    if (!device) continue;
+    cpe.add(ifIndex, device);
+    vlans.set(ifIndex, { [device]: Number(arcs[arcs.length - 7]), ...vlans.get(ifIndex) });
   }
 
   const tenth = (v: SnmpValue | undefined) => {
@@ -343,13 +345,16 @@ async function readBdcom(s: SnmpSession, missing: string[]) {
     const online = oper === 1 || (oper !== 2 && rx !== null);
     const bindIndex = `${indexOfName.get(at.ponName) ?? "-"}.${at.onuIndex}`;
     const reason = valueInt(t.reason.get(bindIndex));
+    const cpeMacs = cpe.get(ifIndex, macAddress);
+    const cpeVlans = vlans.get(ifIndex) ?? {};
     const unauthorised = !online && valueInt(t.auth.get(ifIndex)) === 2;
     onus.push({
       ponPort: at.ponPort,
       onuIndex: at.onuIndex,
       macAddress,
       vendorName: cleanVendor(t.vendor.get(ifIndex)),
-      vlan: vlans.get(ifIndex) ?? null,
+      vlan: cpeVlans[cpeMacs[0] ?? ""] ?? Object.values(cpeVlans)[0] ?? null,
+      cpeVlans,
       status: online ? "online" : reason === 8 ? "los" : reason === 9 ? "dying_gasp" : "offline",
       offlineReason: online ? null : unauthorised ? "unauthorised" : (reason !== null && BDCOM_REASON[reason]) || null,
       rxPowerDbm: online ? rx : null,
@@ -360,7 +365,7 @@ async function readBdcom(s: SnmpSession, missing: string[]) {
         return n && n > 0 ? Math.round((n / 256) * 10) / 10 : null;
       })(),
       voltageV: parseVoltage(t.volt.get(ifIndex)),
-      cpeMacs: cpe.get(ifIndex, macAddress),
+      cpeMacs,
     });
   }
   return onus;

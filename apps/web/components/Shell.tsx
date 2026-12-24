@@ -10,6 +10,7 @@ import { AiAssistantWidget } from "./AiAssistantWidget";
 import { BrandMark } from "./BrandMark";
 import { ClientStatusDot } from "./ClientStatusDot";
 import { DateInput } from "./DateInput";
+import { Notifications } from "./Notifications";
 import { Icon, type IconName } from "./Icon";
 import { featureName } from "./Pricing";
 import { Modal } from "./ui";
@@ -65,7 +66,7 @@ const isPublicPath = (p: string) => p === "/" || PUBLIC.some((x) => p === x || p
 const PAGE_FEATURE: Record<string, string> = {
   "/olt/": "olt", "/resellers/": "resellers", "/bandwidth/": "bandwidth", "/ip-logs/": "ip_log", "/vouchers/": "vouchers", "/field-schedule/": "field_schedule",
   "/customer-app/": "customer_app", "/backup/": "backup", "/assets/": "assets", "/gis-map/": "gis_map", "/network-diagram/": "network_diagram",
-  "/call-center/": "call_center", "/sms/": "sms", "/accounts/": "accounts", "/inventory/": "inventory",
+  "/call-center/": "call_center", "/sms/": "sms", "/accounts/": "accounts", "/inventory/": "inventory", "/store/": "customer_app",
 };
 const pageFeature = (href: string): string | null => (href.includes("tab=resellers") ? "resellers" : (PAGE_FEATURE[href.split("?")[0]!.replace(/\/?$/, "/")] ?? null));
 
@@ -184,12 +185,9 @@ const PAGE_TITLE: Partial<Record<string, DictKey>> = {
   "/tickets/": "supportTicketsNav",
   "/expiry-calendar/": "expiryCalendar",
   "/employees/": "employeeNav",
-  "/accounts/": "accountsNav",
   "/settings/": "settingsNav",
-  "/customer-app/": "customerApp",
   "/profile/": "myProfileTitle",
   "/backup/": "backupTitle",
-  "/trash/": "trashTitle",
 };
 
 const NAV_GROUPS: NavGroup[] = [
@@ -200,6 +198,7 @@ const NAV_GROUPS: NavGroup[] = [
     key: "billingCollectionNav",
     children: [
       { key: "totalCollectionNav", href: "/collect/" },
+      { key: "mr_nav", href: "/monthly-report/" },
       { key: "dueNav", href: "/due/" },
       { key: "freeClientsNav", href: "/due/?tab=free" },
       { key: "vipClientsNav", href: "/due/?tab=vip" },
@@ -213,7 +212,17 @@ const NAV_GROUPS: NavGroup[] = [
       { key: "portalExpireNav", href: "/portal-expire/" },
     ],
   },
-  { id: "clients", icon: "clients", key: "clients", href: "/clients/" },
+  {
+    id: "clients",
+    icon: "clients",
+    key: "clients",
+    href: "/clients/",
+    children: [
+      { key: "bt_pppoe", href: "/clients/" },
+      { key: "bt_nav", href: "/btrc/" },
+      { key: "tr_nav", href: "/trash/" },
+    ],
+  },
   {
     id: "network",
     icon: "network",
@@ -232,6 +241,19 @@ const NAV_GROUPS: NavGroup[] = [
       { key: "ipLogNav", href: "/ip-logs/" },
     ],
   },
+  {
+    id: "hotspot",
+    icon: "hotspot",
+    key: "hs_title",
+    children: [
+      { key: "hs_dashboard", href: "/hotspot/" },
+      { key: "mikrotikNav", href: "/hotspot/?tab=mikrotik" },
+      { key: "hs_monthly", href: "/hotspot/?tab=clients" },
+      { key: "hs_packages", href: "/hotspot/?tab=packages" },
+      { key: "hs_vouchers", href: "/hotspot/?tab=vouchers" },
+      { key: "hs_active", href: "/hotspot/?tab=active" },
+    ],
+  },
   { id: "tickets", icon: "tickets", key: "supportTicketsNav", href: "/tickets/" },
   { id: "schedule", icon: "schedule", key: "fieldScheduleNav", href: "/field-schedule/" },
   { id: "expiry", icon: "expiry", key: "expiryCalendar", href: "/expiry-calendar/" },
@@ -247,7 +269,16 @@ const NAV_GROUPS: NavGroup[] = [
   { id: "call_center", icon: "call_center", key: "callCenterNav", href: "/call-center/" },
   { id: "portal", icon: "portal", key: "customerApp", href: "/customer-app/" },
   { id: "sms", icon: "sms", key: "smsNav", href: "/sms/" },
-  { id: "inventory", icon: "inventory", key: "inventoryNav", href: "/inventory/" },
+  {
+    id: "inventory",
+    icon: "inventory",
+    key: "inventoryNav",
+    children: [
+      { key: "iv_tabStock", href: "/inventory/" },
+      { key: "iv_tabSales", href: "/inventory/?tab=sales" },
+      { key: "st_title", href: "/store/" },
+    ],
+  },
   { id: "activity", icon: "activity", key: "activityLogNav", href: "/activity/" },
   { id: "settings", icon: "settings", key: "settingsNav", href: "/settings/" },
   { id: "plan", icon: "plan", key: "p_nav", href: "/plan/" },
@@ -294,6 +325,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
   // Topbar data
   const [smsBalancePaisa, setSmsBalancePaisa] = useState<number | null>(null);
+  const [voice, setVoice] = useState<{ source: "platform" | "own"; pulsePaisa: number; pulseSec: number } | null>(null);
   const [unmatchedCount, setUnmatchedCount] = useState(0);
   const [activeAlertsCount, setActiveAlertsCount] = useState(0);
   const [criticalAlertsCount, setCriticalAlertsCount] = useState(0);
@@ -310,7 +342,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [searchQ, setSearchQ] = useState("");
   const [searchHits, setSearchHits] = useState<
-    { id: string; name: string; pppoeUsername: string; branchName?: string; isOnline?: boolean }[]
+    { id: string; name: string; pppoeUsername: string; branchName?: string; isOnline?: boolean | null }[]
   >([]);
 
   const [showAddUser, setShowAddUser] = useState(false);
@@ -363,11 +395,13 @@ function ShellInner({ children }: { children: ReactNode }) {
 
     api<{
       smsBalancePaisa: number;
+      voice: typeof voice;
       actionCounters: { unmatchedPaymentsWaiting: number };
       networkAlertsSummary?: { activeAlerts: number; critical: number };
     }>("/v1/merchant/billing/dashboard")
       .then((d) => {
         setSmsBalancePaisa(d.smsBalancePaisa);
+        setVoice(d.voice);
         setUnmatchedCount(d.actionCounters?.unmatchedPaymentsWaiting ?? 0);
         if (d.networkAlertsSummary) {
           setActiveAlertsCount(d.networkAlertsSummary.activeAlerts);
@@ -630,6 +664,11 @@ function ShellInner({ children }: { children: ReactNode }) {
     if (left > 7) return null;
     return { text: tf(lang, p.state === "trial" ? "p_banTrial" : "p_banDue", { n: formatNum(left, lang) }), urgent: left <= 3 };
   })();
+  // SMS and voice share one balance, so the voice side says how many minutes that balance buys.
+  const voiceLeft = !voice || smsBalancePaisa === null ? "—"
+    : voice.source === "own" ? t(lang, "mr_voiceOwn")
+    : tf(lang, "mr_minutes", { n: formatNum(voice.pulsePaisa > 0 ? Math.floor((Math.floor(Math.max(0, smsBalancePaisa) / voice.pulsePaisa) * voice.pulseSec) / 60) : 0, lang) });
+  const voiceNote = voice?.source === "own" ? t(lang, "mr_voiceOwnNote") : t(lang, "mr_voiceNote");
   const lockedFeature = [pageFeature(pathname + (searchParams.get("tab") ? `?tab=${searchParams.get("tab")}` : ""))].find((f) => !hasFeature(f)) ?? null;
 
   const isReseller = me?.role === "reseller" || me?.role === "sub_reseller" || me?.role === "retailer";
@@ -641,12 +680,13 @@ function ShellInner({ children }: { children: ReactNode }) {
     if (g.id === "clients") return hasPerm("clients.view");
     if (g.id === "billing") return hasPerm("billing.view") || hasPerm("billing.collect") || hasPerm("collection.view");
     if (g.id === "network") {
-      return hasPerm("mikrotik.view") || hasPerm("olt.view") || hasPerm("packages.view") || hasPerm("bandwidth.view") || hasPerm("iplog.view") || hasPerm("settings.view");
+      return hasPerm("mikrotik.view") || hasPerm("olt.view") || hasPerm("packages.view") || hasPerm("bandwidth.view") || hasPerm("iplog.view") || hasPerm("settings.view") || hasPerm("areas.manage");
     }
+    if (g.id === "hotspot") return !isReseller && hasPerm("hotspot.view");
     if (g.id === "tickets") return hasPerm("tickets.view");
     if (g.id === "schedule") return hasPerm("schedule.view");
     if (g.id === "expiry") return hasPerm("billing.view");
-    if (g.id === "resellers") return !isReseller && hasPerm("resellers.view");
+    if (g.id === "resellers") return (!isReseller || me.role === "reseller") && hasPerm("resellers.view");
     if (g.id === "employees") return hasPerm("employees.view");
     if (g.id === "accounts") return hasPerm("accounts.view");
     if (g.id === "assets") return hasPerm("assets.view");
@@ -662,13 +702,16 @@ function ShellInner({ children }: { children: ReactNode }) {
     if (!g.children) return [];
     if (!me || me.role === "merchant") return g.children;
     return g.children.filter((ch) => {
-      if (ch.href.startsWith("/mikrotik/")) return hasPerm("mikrotik.view");
+      if (ch.href.startsWith("/mikrotik/")) return hasPerm("mikrotik.view") || isReseller; // a reseller looks at the ones it was given
       if (ch.href.startsWith("/packages/")) return hasPerm("packages.view");
       if (ch.href.startsWith("/olt/")) return hasPerm("olt.view");
       if (ch.href.startsWith("/network-diagram/")) return hasPerm("olt.view");
       if (ch.href.startsWith("/gis-map/")) return !isReseller && (hasPerm("mikrotik.view") || hasPerm("clients.view"));
       if (ch.href.startsWith("/online/")) return hasPerm("clients.view");
-      if (ch.href.startsWith("/hierarchy/")) return hasPerm("settings.view");
+      if (ch.href.startsWith("/hierarchy/")) return isReseller ? hasPerm("zones.manage") || hasPerm("areas.manage") : hasPerm("settings.view");
+      if (ch.href === "/monthly-report/") return hasPerm("billing.view");
+      if (ch.href === "/btrc/") return false; // the merchant's report
+      if (ch.href === "/trash/") return hasPerm("trash.view");
       if (ch.href.startsWith("/bandwidth/")) return hasPerm("bandwidth.view");
       if (ch.href.startsWith("/alerts/")) return hasPerm("mikrotik.view") || hasPerm("olt.view");
       if (ch.href.startsWith("/ip-logs/")) return hasPerm("iplog.view");
@@ -705,7 +748,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         <aside className={`sidebar${sidebarCollapsed && !mobileOpen ? " collapsed" : ""}${mobileOpen ? " mobile-open" : ""}`}>
           <nav className="nav">
             {NAV_GROUPS.filter((g) => canSeeGroup(g)).map((g) => {
-              if (!g.children) {
+              if (!g.children || (g.href && visibleChildren(g).length === 1)) {
                 const active = pathname === g.href;
                 return (
                   <Link
@@ -771,7 +814,7 @@ function ShellInner({ children }: { children: ReactNode }) {
               className="icon-btn"
               onClick={toggleSidebar}
               title={sidebarCollapsed ? t(lang, "expandMenuTooltip") : t(lang, "collapseMenuTooltip")}
-              aria-label="Toggle Sidebar"
+              aria-label={t(lang, "lg_menu")}
             >
               <Icon name="menu" />
             </button>
@@ -791,13 +834,13 @@ function ShellInner({ children }: { children: ReactNode }) {
             </Link>
 
             <div className="topbar-search">
-              <input
+              <input type="search"
                 placeholder={t(lang, "globalSearchPlaceholder")}
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
               />
               {searchHits.length > 0 && (
-                <div className="card" style={{ position: "absolute", top: 42, left: 0, right: 0, zIndex: 60, padding: 8 }}>
+                <div className="card" style={{ position: "absolute", top: 42, left: 0, minWidth: "min(300px, 72vw)", width: "100%", zIndex: 60, padding: 8 }}>
                   {searchHits.map((h) => (
                     <button
                       type="button"
@@ -845,7 +888,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                 data-testid="theme-toggle"
                 onClick={toggleTheme}
                 title={`${t(lang, "displayMode")}: ${theme === "dark" ? t(lang, "themeDark") : t(lang, "themeLight")}`}
-                aria-label="Toggle Light/Dark Theme"
+                aria-label={t(lang, "lg_theme")}
               >
                 <Icon name={theme === "dark" ? "sun" : "moon"} />
               </button>
@@ -854,9 +897,10 @@ function ShellInner({ children }: { children: ReactNode }) {
               {hasPerm("clients.create") && <button type="button" className="icon-btn green" title={t(lang, "lessInfoTitle")} aria-label={t(lang, "lessInfoTitle")} onClick={openAddModal}><Icon name="plus" /></button>}
 
               {!isReseller && hasPerm("sms.view") && hasFeature("sms") && (
-                <Link className="sms-pill" style={{ textDecoration: "none" }} href="/sms/">
-                  {t(lang, "smsBalance")} : {smsBalancePaisa !== null ? formatMoney(smsBalancePaisa, lang) : "—"}
-                </Link>
+                <div className="sms-pill">
+                  <Link href="/sms/">{t(lang, "smsBalance")} : {smsBalancePaisa !== null ? formatMoney(smsBalancePaisa, lang) : "—"}</Link>
+                  <Link href="/sms/?tab=voice" title={voice ? voiceNote : undefined}>{t(lang, "mr_voice")} : {voiceLeft}</Link>
+                </div>
               )}
 
               <div style={{ position: "relative" }}>
@@ -865,60 +909,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                   {totalNotifs > 0 && <span className="badge-dot">{formatNum(totalNotifs, lang)}</span>}
                 </button>
                 {notifOpen && (
-                  <div className="card pop-panel">
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
-                      <strong>{t(lang, "notificationsTitle")}</strong>
-                      {panelNotifs.some((n) => !n.readAt) && (
-                        <button
-                          type="button"
-                          className="sc-btn"
-                          style={{ minHeight: 24, padding: "2px 8px", fontSize: 11 }}
-                          onClick={async () => {
-                            await api("/v1/merchant/accounts/notifications/read-all", { method: "POST" });
-                            const nowIso = new Date().toISOString();
-                            setPanelNotifs((prev) => prev.map((x) => ({ ...x, readAt: x.readAt ?? nowIso })));
-                          }}
-                        >
-                          {t(lang, "markAllReadBtn")}
-                        </button>
-                      )}
-                    </div>
-                    <div style={{ fontSize: 13 }}><Link href="/payments/" onClick={() => setNotifOpen(false)}>{t(lang, "unmatchedPaymentsLabel")}: {formatNum(unmatchedCount, lang)}</Link></div>
-                    <div style={{ fontSize: 13, marginTop: 6 }}>
-                      <Link href="/alerts/" onClick={() => setNotifOpen(false)}>
-                        {t(lang, "activeNetworkAlertsLabel")}: {formatNum(activeAlertsCount, lang)}
-                        {criticalAlertsCount > 0 ? ` (${formatNum(criticalAlertsCount, lang)} ${t(lang, "criticalAlertsLabel")})` : ""}
-                      </Link>
-                    </div>
-                    {panelNotifs.length === 0 ? (
-                      <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--line)" }}>
-                        {t(lang, "noNotificationsMsg")}
-                      </div>
-                    ) : panelNotifs.slice(0, 25).map((n) => (
-                      <div key={n.id} style={{ fontSize: 12, marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--line)", opacity: n.readAt ? 0.72 : 1 }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 4 }}>
-                          <span className={`pill ${n.readAt ? "gray" : "green"}`} style={{ fontSize: 10.5 }}>
-                            {n.readAt ? t(lang, "readBadge") : t(lang, "unreadBadge")}
-                          </span>
-                          <span style={{ fontSize: 11, color: "var(--muted)" }}>{formatDateTime(n.createdAt, lang)}</span>
-                        </div>
-                        <div>{n.message}</div>
-                        {!n.readAt && (
-                          <button
-                            type="button"
-                            className="sc-btn"
-                            style={{ minHeight: 24, padding: "2px 8px", fontSize: 11, marginTop: 4 }}
-                            onClick={async () => {
-                              await api(`/v1/merchant/accounts/notifications/${n.id}/read`, { method: "POST" });
-                              setPanelNotifs((prev) => prev.map((x) => (x.id === n.id ? { ...x, readAt: new Date().toISOString() } : x)));
-                            }}
-                          >
-                            {t(lang, "markReadBtn")}
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
+                  <Notifications lang={lang} canAlerts={hasPerm("mikrotik.view") || hasPerm("olt.view")} unmatched={unmatchedCount} items={panelNotifs} setItems={setPanelNotifs} onClose={() => setNotifOpen(false)} />
                 )}
               </div>
 
@@ -950,6 +941,24 @@ function ShellInner({ children }: { children: ReactNode }) {
                       </div>
                     </div>
 
+                    <Link href="/profile/" onClick={() => setMenuOpen(false)}><span>{t(lang, "myProfile")}</span><span>›</span></Link>
+                    <Link href="/settings/" onClick={() => setMenuOpen(false)}><span>{t(lang, "settings")}</span><span>›</span></Link>
+
+                    {/* Point 55: My Package / User Limit visible ONLY to Merchant */}
+                    {me?.role === "merchant" && (
+                      <Link href="/plan/" onClick={() => setMenuOpen(false)}>
+                        <span>
+                          <span style={{ display: "block" }}>{t(lang, "myPackage")}</span>
+                          <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                            {planInfo ? `${planInfo.planName} · ${formatNum(planInfo.usedClients, lang)} / ${planInfo.effectiveClientLimit === null ? t(lang, "s_noLimit") : formatNum(planInfo.effectiveClientLimit, lang)}` : "…"}
+                          </span>
+                        </span>
+                        <span>›</span>
+                      </Link>
+                    )}
+
+                    {me?.role === "merchant" && <Link href="/platform-support/" onClick={() => setMenuOpen(false)}><span>{t(lang, "h_nav")}</span><span>›</span></Link>}
+                    <hr style={{ borderColor: "var(--line)", margin: "8px 0" }} />
                     {/* Points 45, 51, 52: Only Current Branch + Switch Branch + All Branches return */}
                     {!isReseller && (
                       <>
@@ -990,24 +999,6 @@ function ShellInner({ children }: { children: ReactNode }) {
                         <hr style={{ borderColor: "var(--line)", margin: "8px 0" }} />
                       </>
                     )}
-
-                    <Link href="/profile/" onClick={() => setMenuOpen(false)}><span>{t(lang, "myProfile")}</span><span>›</span></Link>
-                    <Link href="/settings/" onClick={() => setMenuOpen(false)}><span>{t(lang, "settings")}</span><span>›</span></Link>
-
-                    {/* Point 55: My Package / User Limit visible ONLY to Merchant */}
-                    {me?.role === "merchant" && (
-                      <Link href="/plan/" onClick={() => setMenuOpen(false)}>
-                        <span>
-                          <span style={{ display: "block" }}>{t(lang, "myPackage")}</span>
-                          <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                            {planInfo ? `${planInfo.planName} · ${formatNum(planInfo.usedClients, lang)} / ${planInfo.effectiveClientLimit === null ? t(lang, "s_noLimit") : formatNum(planInfo.effectiveClientLimit, lang)}` : "…"}
-                          </span>
-                        </span>
-                        <span>›</span>
-                      </Link>
-                    )}
-
-                    {me?.role === "merchant" && <Link href="/platform-support/" onClick={() => setMenuOpen(false)}><span>{t(lang, "h_nav")}</span><span>›</span></Link>}
                     <button type="button" className="pm-item" onClick={() => setLanguage(lang === "bn" ? "en" : "bn")}><span>{lang === "bn" ? "English" : "বাংলা"}</span></button>
                     <button type="button" className="pm-item" onClick={toggleTheme}>
                       <span>{t(lang, "displayMode")}: {theme === "dark" ? t(lang, "themeDark") : t(lang, "themeLight")}</span>
@@ -1124,7 +1115,7 @@ function ShellInner({ children }: { children: ReactNode }) {
               <label>{t(lang, "pppoePassword")} *
                 <div style={{ position: "relative" }}>
                   <input required type={showShortPass ? "text" : "password"} autoComplete="new-password" value={pppoePassword} onChange={(e) => setPppoePassword(e.target.value)} style={{ width: "100%", paddingRight: 38 }} />
-                  <button type="button" onClick={() => setShowShortPass((v) => !v)} aria-label="Toggle Password" style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", padding: 4 }}>
+                  <button type="button" onClick={() => setShowShortPass((v) => !v)} aria-label={t(lang, "lg_showPass")} style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", padding: 4 }}>
                     <Icon name={showShortPass ? "eyeOff" : "eye"} />
                   </button>
                 </div>
@@ -1181,7 +1172,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
       {/* Part 13.1 & 13.2: Incoming Call Screen Pop before answer */}
       {screenPop?.activeCall && screenPop.activeCall.callId !== dismissedCallId && (
-        <div className="screen-pop-float" role="dialog" aria-label="Incoming Call Screen Pop">
+        <div className="screen-pop-float" role="dialog" aria-label={t(lang, "lg_call")}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <span className="pill green"><Icon name="call_center" size={13} />{screenPop.activeCall.status.toUpperCase()}</span>
@@ -1251,7 +1242,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                 <span className="pill amber">{t(lang, "ctiUnknownCallerBadge")}</span>
               </div>
               <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
-                <input
+                <input type="search"
                   value={popSearchQ}
                   onChange={(e) => {
                     const v = e.target.value;

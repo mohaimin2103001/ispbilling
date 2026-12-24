@@ -3,12 +3,13 @@ import Link from "next/link";
 import { useState } from "react";
 import { methodLabel, PAY_COLOR, payLabel, useAdmin } from "../../../components/AdminShell";
 import { useAppShell } from "../../../components/Shell";
-import { Modal, Pager } from "../../../components/ui";
+import { Modal } from "../../../components/ui";
 import { api } from "../../../lib/api";
 import { errText } from "../../../lib/errors";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum } from "../../../lib/format";
 import { t } from "../../../lib/i18n";
 import { useApi } from "../../../lib/useApi";
+import { TableBox, usePageSize, type SortState } from "../../../components/TableBox";
 
 interface Row { id: string; tenantId: string; tenantName: string; description: string; amountPaisa: number; status: string; method: string | null; trxId: string | null; senderNumber: string | null; createdAt: string; reviewNote: string | null; reviewedBy: string | null; periodEnd: string | null }
 
@@ -17,19 +18,21 @@ export default function AdminPayments() {
   const admin = useAdmin();
   const [status, setStatus] = useState("pending");
   const [page, setPage] = useState(1);
+  const [pageSize] = usePageSize();
+  const [by, setBy] = useState<SortState | null>(null);
   const [open, setOpen] = useState<{ row: Row; approve: boolean } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const { data, error, reload } = useApi<{ items: Row[]; total: number; pageSize: number }>(`/v1/platform/payments?status=${status}&page=${page}`);
+  const { data, error, reload } = useApi<{ items: Row[]; total: number; pageSize: number }>(`/v1/platform/payments?${new URLSearchParams({ status, page: String(page), pageSize: String(pageSize), ...(by ? { by: by.key, dir: by.dir } : {}) })}`);
   const close = () => (setOpen(null), setErr(null));
   return (
     <>
       <div className="page-head"><h1>{t(lang, "a_payments")}</h1></div>
       <div className="tabs">{["pending", "paid", "rejected", "all"].map((s) => <button key={s} type="button" className={status === s ? "active" : ""} onClick={() => (setStatus(s), setPage(1))}>{payLabel(lang, s)}</button>)}</div>
       {error && <div className="error">{error}</div>}
-      <div className="table-wrap">
+      <TableBox pager={{ page, total: data?.total ?? 0, onPage: setPage }} sort={{ value: by, onSort: (s) => (setBy(s), setPage(1)) }}>
         <table>
-          <thead><tr><th>{t(lang, "a_colMerchant")}</th><th>{t(lang, "p_what")}</th><th className="num">{t(lang, "a_amount")}</th><th>{t(lang, "p_trx")}</th><th>{t(lang, "a_colTime")}</th><th>{t(lang, "a_colState")}</th><th /></tr></thead>
+          <thead><tr><th data-key="merchant">{t(lang, "a_colMerchant")}</th><th data-key="what">{t(lang, "p_what")}</th><th className="num" data-key="amount">{t(lang, "a_amount")}</th><th data-key="trx">{t(lang, "p_trx")}</th><th data-key="time">{t(lang, "a_colTime")}</th><th data-key="status">{t(lang, "a_colState")}</th><th /></tr></thead>
           <tbody>
             {data?.items.map((p) => (
               <tr key={p.id}>
@@ -49,8 +52,7 @@ export default function AdminPayments() {
             {data?.items.length === 0 && <tr><td colSpan={7} className="empty">{t(lang, "a_nothing")}</td></tr>}
           </tbody>
         </table>
-      </div>
-      {data && <Pager page={page} total={data.total} pageSize={data.pageSize} onPage={setPage} lang={lang} />}
+      </TableBox>
       {open && (
         <Modal title={t(lang, open.approve ? "a_approve" : "a_reject")} lang={lang} onClose={close}>
           <dl className="kv">

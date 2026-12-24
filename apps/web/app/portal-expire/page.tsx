@@ -3,16 +3,19 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { useAppShell } from "../../components/Shell";
 import { LangTheme } from "../../components/SiteShell";
+import { PAY_NAMES } from "../../components/PaymentMethods";
 import { CopyBox, PasswordField } from "../../components/ui";
 import { api, ApiError } from "../../lib/api";
 import { errText } from "../../lib/errors";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
+import { Shop } from "./Shop";
 import { t, tf, type Lang } from "../../lib/i18n";
 
 interface Bill {
   slug: string; clientName: string; status: string; duePaisa: string; monthlyBillPaisa: string; expiresOn: string | null;
   companyName: string | null; supportPhone: string | null; brandColor: string | null;
   payTo: { provider: "bkash" | "nagad"; phoneNumber: string; label: string | null }[]; pendingClaims: number;
+  otherWays: { provider: string; number: string | null; name: string | null; instructions: string | null; qr: string | null }[];
 }
 interface Account {
   allowTickets: boolean;
@@ -152,6 +155,19 @@ function Pay({ bill, user, lang, onBill }: { bill: Bill; user: string; lang: Lan
         {msg && <div className={msg.ok ? "success" : "error"} role={msg.ok ? "status" : "alert"}>{msg.text}</div>}
         <button type="submit" className="sc-btn primary big" disabled={busy}>{t(lang, method === "voucher" ? "c_useVoucher" : "c_submit")}</button>
       </form>
+      {bill.otherWays.length > 0 && (
+        <div style={{ borderTop: "1px solid var(--line)", marginTop: 16, paddingTop: 14, display: "grid", gap: 14 }}>
+          <div><strong>{t(lang, "pm_other")}</strong><div className="hint">{t(lang, "pm_otherText")}</div></div>
+          {bill.otherWays.map((x) => (
+            <div key={x.provider + (x.number ?? "")} style={{ display: "grid", gap: 6 }}>
+              <strong>{PAY_NAMES[x.provider] ?? x.provider}{x.name ? ` · ${x.name}` : ""}</strong>
+              {x.number && <CopyBox text={x.number} lang={lang} />}
+              {x.qr && <img src={x.qr} alt={PAY_NAMES[x.provider] ?? x.provider} style={{ width: 200, maxWidth: "100%", background: "#fff", borderRadius: 10 }} />}
+              {x.instructions && <span style={{ whiteSpace: "pre-wrap" }}>{x.instructions}</span>}
+            </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
@@ -202,6 +218,7 @@ function AccountArea({ user, slug, lang }: { user: string; slug: string; lang: L
         {acc.payments.map((p) => <div key={p.id} className="line"><span>{formatDateTime(p.receivedAt, lang)}<span className="hint" style={{ display: "block" }}>{[p.receiptNo, p.trxId].filter(Boolean).join(" · ")}</span></span><strong style={p.isReversed ? { textDecoration: "line-through", color: "var(--muted)" } : undefined}>{formatMoney(p.amountPaisa, lang)}</strong></div>)}
         {!acc.payments.length && !acc.claims.length && <div className="hint">{t(lang, "noData")}</div>}
       </section>
+      <Shop token={token} lang={lang} />
       {acc.allowTickets && (
         <section className="card">
           <h3>{t(lang, "portalTicketsTabTitle")}</h3>

@@ -51,7 +51,7 @@
 5. **Theme Support:**
    - Default theme on first load & `/login/` is **Light** (`:root` / `data-theme="light"`). User can toggle Light/Dark (persisted per user in `/v1/auth/preferences`). Every page, modal, pill, table, and dropdown menu must look clean in both Light and Dark themes.
 6. **Out of Scope (Do Not Build):**
-   - **Hotspot** and **RADIUS** are explicitly NOT part of this project. Do not modify working PPPoE sync logic unless fixing a reported bug.
+   - **RADIUS** is explicitly NOT part of this project. (Hotspot is included since 24 Dec 2026, at the owner's request: RouterOS API only, see `packages/db/src/hotspot.ts` and `/hotspot/`.) Do not modify working PPPoE sync logic unless fixing a reported bug.
 
 ---
 
@@ -210,4 +210,14 @@
 - **Customer portal (`0035`, `portal-claims.ts`, `routes/public-portal.ts`):** a TrxID typed by a customer is only a claim. It pays the bill when it matches a received payment, or when the merchant approves it.
 - **Remote router (`0034`):** consent needs the connection password; panel cookies never pass through the proxy (tested).
 - **OLT (`0036`, `snmp-client.ts`, `olt-drivers.ts`, `olt-sync.ts`):** VSOL, BDCOM, Corelink, C-DATA. Verified with simulated devices only; ONU write actions stay blocked.
+- **Added 24 December 2026 (`0042`–`0046`):**
+  - Trash per section: call `keepDeleted` (`packages/db/src/deleted.ts`) before a DELETE and put `<SectionTrash section="…">` on the page.
+  - A client cannot be added without a **connection date**. In the BTRC report connection_type is always Wired, distribution point NOC and connectivity_type Shared; dates are yyyy-mm-dd.
+  - Permission `branches.all`: open a client of any branch. The merchant always can.
+  - Bank and cash figures are only what the merchant wrote down (`cash_entries`, `bank_transactions`). The software is not connected to a bank.
+  - Money taken for goods lives in `inventory_sales` and counts as income where `cancelled_at IS NULL`.
+  - A customer can change the app login password if the merchant allows it, **never** the PPPoE password.
+  - Clocks are 12-hour with AM/PM (`lib/format.ts`).
+  - The dashboard's month (bill, old due, advance, reseller, connection fee, sales) and `/monthly-report/` both read `apps/api/src/lib/monthly-collection.ts`, so a box always equals its report. The due and advance parts of a payment come from its activity entry: a new way to take money must write `paymentId` with `payDuePaisa` / `advance…` there.
+  - SMS and voice are paid from one balance. The top bar shows the voice side as the minutes that balance buys.
 - **Design:** tokens in `globals.css` (`--signal`, `--ok`, `--red`, `--amber`, `--chart-1..5`, `--btn`). No fixed colours and no emoji: use `<Icon>`. Row menus use `ref={floatMenu()}`. New text goes in `i18n-saas.ts`; server errors reach the user through `errText()`.

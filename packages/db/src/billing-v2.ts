@@ -397,6 +397,8 @@ export async function collectPaymentV2(tx: Tx, p: CollectV2Input): Promise<Colle
     diff: {
       paymentId: pay!.id,
       amountPaisa: p.amountPaisa,
+      priorDuePaisa: settled.paidPriorDuePaisa,
+      advancePaisa: Math.max(0, p.amountPaisa - settled.paidPriorDuePaisa - settled.paidCurrentBillPaisa),
       dueMode,
       fromDue: Number(client.due_paisa),
       toDue: remainingDuePaisa,
@@ -635,22 +637,23 @@ export async function applyClientAdvance(
       SET advance_paisa = ${newAdv}, due_paisa = ${newDue}, version = version + 1
       WHERE id = ${opts.clientId}`;
 
-    await tx`
+    const [pay] = await tx<{ id: string }[]>`
       INSERT INTO payments (
         tenant_id, client_id, amount_paisa, method, channel, collector_id,
-        received_by_name, received_by_role, received_by_panel, received_at
+        received_by_name, received_by_role, received_by_panel, received_at, from_advance
       )
       VALUES (
         ${opts.tenantId}, ${opts.clientId}, ${applied}, 'other', 'manual', ${opts.actorId},
-        ${recvName}, ${recvRole}, ${recvPanel}, now()
-      )`;
+        ${recvName}, ${recvRole}, ${recvPanel}, now(), true
+      )
+      RETURNING id`;
 
     await appendActivity(tx, opts.tenantId, {
       actorId: opts.actorId,
       action: "payment.advance_applied",
       entity: "client",
       entityId: opts.clientId,
-      diff: { target: "due", appliedPaisa: applied, fromAdvance: advBefore, toAdvance: newAdv, fromDue: dueBefore, toDue: newDue },
+      diff: { paymentId: pay!.id, payDuePaisa: applied, target: "due", appliedPaisa: applied, fromAdvance: advBefore, toAdvance: newAdv, fromDue: dueBefore, toDue: newDue },
     });
 
     return {
@@ -688,11 +691,11 @@ export async function applyClientAdvance(
   await tx`
     INSERT INTO payments (
       tenant_id, client_id, amount_paisa, method, channel, collector_id,
-      received_by_name, received_by_role, received_by_panel, received_at
+      received_by_name, received_by_role, received_by_panel, received_at, from_advance
     )
     VALUES (
       ${opts.tenantId}, ${opts.clientId}, ${applied}, 'other', 'manual', ${opts.actorId},
-      ${recvName}, ${recvRole}, ${recvPanel}, now()
+      ${recvName}, ${recvRole}, ${recvPanel}, now(), true
     )`;
 
   if (reactivated) {

@@ -68,7 +68,7 @@ describe("Client Add 3-Step Wizard — Acceptance Tests", () => {
         name: "Wizard Full User",
         phone: "+8801711223344",
         packageId: seed.packageIds[0],
-        expireDate: "2026-12-20",
+        expireDate: "2026-12-20", connectionDate: "2026-11-01",
         popId: seed.popId,
         zoneId: seed.zoneId,
         areaId: seed.areaId,
@@ -98,7 +98,7 @@ describe("Client Add 3-Step Wizard — Acceptance Tests", () => {
         name: "Wizard Minimal User",
         phone: "+8801711223355",
         packageId: seed.packageIds[0],
-        expireDate: "2026-12-20",
+        expireDate: "2026-12-20", connectionDate: "2026-11-01",
       },
     });
     expect(min.status).toBe(201);
@@ -120,7 +120,7 @@ describe("Client Add 3-Step Wizard — Acceptance Tests", () => {
         name: "Denied",
         phone: "+8801711223366",
         packageId: seed.packageIds[0],
-        expireDate: "2026-12-20",
+        expireDate: "2026-12-20", connectionDate: "2026-11-01",
       },
     });
     expect(denied.status).toBe(403);

@@ -4,8 +4,10 @@ import {
   blockLocalDeviceHosts,
   checkAbnormalBandwidthAlerts,
   createSql,
+  deliverMessages,
   evaluateAreaDownIncidents,
   heartbeat,
+  hotspotTick,
   pollTenantOlts,
   pollTenantRouters,
   processCommandQueueBatch,
@@ -34,6 +36,7 @@ let lastAbnBwHour = "";
 let pollingRouters = false;
 let pollingOlts = false;
 let processingCommands = false;
+let syncingHotspot = false;
 
 async function processCommandsTick() {
   if (processingCommands) return;
@@ -49,6 +52,37 @@ async function processCommandsTick() {
     console.error("command queue tick failed", e);
   } finally {
     processingCommands = false;
+  }
+}
+
+/** SMS and voice leave here. One merchant's slow gateway must not hold up the others, so each has its own turn. */
+const sendingFor = new Set<string>();
+async function deliverTick() {
+  try {
+    const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
+    for (const { id } of tenants) {
+      if (sendingFor.has(id) || sendingFor.size >= 5) continue;
+      sendingFor.add(id);
+      void deliverMessages(sql, id, kek)
+        .catch((e) => console.error(`message delivery failed for ${id}`, e))
+        .finally(() => sendingFor.delete(id));
+    }
+  } catch (e) {
+    console.error("message delivery tick failed", e);
+  }
+}
+
+/** Hotspot on its own clock, so a router that does not answer never holds up billing or SLA work. */
+async function hotspotMinute() {
+  if (syncingHotspot) return;
+  syncingHotspot = true;
+  try {
+    const tenants = await sql<{ id: string }[]>`SELECT id FROM list_active_tenants()`;
+    for (const t of tenants) await hotspotTick(sql, t.id, kek).catch((e) => console.error(`hotspot failed for ${t.id}`, e));
+  } catch (e) {
+    console.error("hotspot tick failed", e);
+  } finally {
+    syncingHotspot = false;
   }
 }
 
@@ -142,6 +176,8 @@ await pollRoutersTick();
 setInterval(tick, 60_000);
 setInterval(processCommandsTick, 15_000);
 setInterval(pollRoutersTick, 30_000);
+setInterval(hotspotMinute, 60_000);
+setInterval(deliverTick, 5_000);
 setInterval(pollOltsTick, 1_800_000);
 void pollOltsTick();
 console.log("worker started (60s scheduler + 15s command queue + 30s MikroTik poller + 30m OLT poller)");

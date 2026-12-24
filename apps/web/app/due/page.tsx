@@ -7,8 +7,10 @@ import { DateInput } from "../../components/DateInput";
 import { RechargeModal } from "../../components/RechargeModal";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
+import { errText } from "../../lib/errors";
+import { formatDisplayDate, formatHoldReason, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface DueRow {
   id: string;
@@ -73,6 +75,7 @@ interface UnmatchedTransfer {
   senderMsisdn: string | null;
   reference: string | null;
   amountPaisa: string | number;
+  holdReasonKey?: string | null;
   createdAt: string;
 }
 
@@ -262,7 +265,7 @@ function BillingDueInner() {
       setCollectDueRow(null);
       loadAll();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "Failed");
+      setErr(errText(lang, ex));
     }
   };
 
@@ -281,7 +284,7 @@ function BillingDueInner() {
       setPayReseller(null);
       loadAll();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "Failed");
+      setErr(errText(lang, ex));
     }
   };
 
@@ -294,7 +297,7 @@ function BillingDueInner() {
       });
       setMsg(`${emp.fullName}: ${formatMoney(emp.inHandPaisa, lang)} ✓`);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "Notify failed");
+      setErr(errText(lang, ex));
     }
   };
 
@@ -306,7 +309,7 @@ function BillingDueInner() {
       setMsg(t(lang, "assignedToClientMsg"));
       loadAll();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : "Assign failed");
+      setErr(errText(lang, ex));
     }
   };
 
@@ -329,7 +332,7 @@ function BillingDueInner() {
         <h3 style={{ margin: 0 }}>{title} ({formatNum(rows.length, lang)})</h3>
         <span className="pill amber">{t(lang, "dueSubtotalLabel")}: {formatMoney(subtotalPaisa, lang)}</span>
       </div>
-      <div className="table-wrap">
+      <TableBox>
         <table>
           <thead>
             <tr>
@@ -388,7 +391,7 @@ function BillingDueInner() {
             {rows.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noDueClients")}</td></tr>}
           </tbody>
         </table>
-      </div>
+      </TableBox>
     </div>
   );
 
@@ -481,7 +484,7 @@ function BillingDueInner() {
       {tab === "free" && (
         <div className="card">
           <h3>{t(lang, "freeClientsNav")} ({formatNum(specialLists.free.length, lang)})</h3>
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead><tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "packageCol")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
               <tbody>
@@ -498,7 +501,7 @@ function BillingDueInner() {
                 {specialLists.free.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -506,7 +509,7 @@ function BillingDueInner() {
       {tab === "vip" && (
         <div className="card">
           <h3>{t(lang, "vipClientsNav")} ({formatNum(specialLists.vip.length, lang)})</h3>
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -538,7 +541,7 @@ function BillingDueInner() {
                 {specialLists.vip.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -546,7 +549,7 @@ function BillingDueInner() {
       {tab === "advance" && (
         <div className="card">
           <h3>{t(lang, "advanceClientsNav")} ({formatNum(specialLists.advance.length, lang)})</h3>
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead><tr><th>{t(lang, "codeCol")}</th><th>{t(lang, "nameCol")}</th><th>PPPoE</th><th>{t(lang, "phone")}</th><th>{t(lang, "packageCol")}</th><th>{t(lang, "advanceAmountLabel")}</th><th>{t(lang, "expireDate")}</th></tr></thead>
               <tbody>
@@ -564,7 +567,7 @@ function BillingDueInner() {
                 {specialLists.advance.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -572,7 +575,7 @@ function BillingDueInner() {
       {tab === "resellers" && (
         <div className="card">
           <h3>{t(lang, "resellerDueNav")} ({formatNum(resellerDue.length, lang)})</h3>
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead><tr><th>{t(lang, "nameCol")}</th><th>{t(lang, "roleLabel")}</th><th>{t(lang, "clientsCountCol")}</th><th>{t(lang, "billCol")}</th><th>{t(lang, "paid")}</th><th>{t(lang, "dueAmountCol")}</th><th>{t(lang, "actionsCol")}</th></tr></thead>
               <tbody>
@@ -599,7 +602,7 @@ function BillingDueInner() {
                 {resellerDue.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -608,7 +611,7 @@ function BillingDueInner() {
         <div style={{ display: "grid", gap: 16 }}>
           <div className="card">
             <h3>{t(lang, "employeeDepositsNav")}</h3>
-            <div className="table-wrap">
+            <TableBox>
               <table>
                 <thead>
                   <tr>
@@ -647,14 +650,14 @@ function BillingDueInner() {
                   {cashRows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
           </div>
 
           <div className="card">
             <h3>{t(lang, "depositRequestsTitle")}</h3>
             <div className="toolbar" style={{ marginTop: 10 }}>
-              <div style={{ width: 145 }}><DateInput value={depFrom} onChange={setDepFrom} placeholder="From DD/MM/YYYY" /></div>
-              <div style={{ width: 145 }}><DateInput value={depTo} onChange={setDepTo} placeholder="To DD/MM/YYYY" /></div>
+              <div style={{ width: 145 }}><DateInput value={depFrom} onChange={setDepFrom} placeholder={t(lang, "ac_fromDate")} /></div>
+              <div style={{ width: 145 }}><DateInput value={depTo} onChange={setDepTo} placeholder={t(lang, "ac_toDate")} /></div>
               <select value={depStatus} onChange={(e) => setDepStatus(e.target.value)}>
                 <option value="">{t(lang, "statusCol")}: {t(lang, "allStatus")}</option>
                 <option value="pending">{t(lang, "pendingStatus")}</option>
@@ -668,7 +671,7 @@ function BillingDueInner() {
               <button type="button" className="sc-btn primary" onClick={() => loadDeposits(depFrom, depTo, depStatus, depBy)}>{t(lang, "filterBtn")}</button>
               <button type="button" className="sc-btn" onClick={() => { setDepFrom(""); setDepTo(""); setDepStatus(""); setDepBy(""); loadDeposits("", "", "", ""); }}>{t(lang, "resetFiltersBtn")}</button>
             </div>
-            <div className="table-wrap">
+            <TableBox>
               <table>
                 <thead><tr><th>{t(lang, "employeeCol")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "methodCol")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "dateCol")}</th></tr></thead>
                 <tbody>
@@ -684,7 +687,7 @@ function BillingDueInner() {
                   {depositRows.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
           </div>
         </div>
       )}
@@ -752,7 +755,7 @@ function BillingDueInner() {
                 <option value="cash">{t(lang, "cashMethod")}</option>
                 <option value="bkash">bKash</option>
                 <option value="nagad">Nagad</option>
-                <option value="gateway">Gateway</option>
+                <option value="gateway">{t(lang, "lg_gateway")}</option>
               </select>
             </label>
             <label className="wiz-field">
@@ -785,7 +788,7 @@ function BillingDueInner() {
               </select>
             </label>
             <label className="wiz-field">
-              <span>Box</span>
+              <span>{t(lang, "lg_box")}</span>
               <select value={repBoxId} onChange={(e) => setRepBoxId(e.target.value)}>
                 <option value="">{t(lang, "allStatus")}</option>
                 {boxes.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
@@ -890,7 +893,7 @@ function BillingDueInner() {
               <div style={{ marginBottom: 10, fontSize: 13 }}>
                 {t(lang, "countCol")}: <strong>{formatNum(repData.count, lang)}</strong> · {t(lang, "totalLabel")}: <strong>{formatMoney(repData.totalAmountPaisa, lang)}</strong> · {t(lang, "discountTitle")}: <strong>{formatMoney(repData.totalDiscountPaisa, lang)}</strong>
               </div>
-              <div className="table-wrap">
+              <TableBox>
                 <table>
                   <thead>
                     <tr>
@@ -925,7 +928,7 @@ function BillingDueInner() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </>
           )}
         </div>
@@ -936,8 +939,8 @@ function BillingDueInner() {
         <div className="card">
           <h3>{t(lang, "unmatchedPaymentsNav")} ({formatNum(unmatchedRows.length, lang)})</h3>
           <p style={{ color: "var(--muted)", marginTop: 4 }}>{t(lang, "unmatchedHint")}</p>
-          <div className="toolbar"><input placeholder={t(lang, "clientSearchPlaceholder")} value={unmatchedQ} onChange={(e) => setUnmatchedQ(e.target.value)} /></div>
-          <div className="table-wrap">
+          <div className="toolbar"><input type="search" placeholder={t(lang, "clientSearchPlaceholder")} value={unmatchedQ} onChange={(e) => setUnmatchedQ(e.target.value)} /></div>
+          <TableBox>
             <table>
               <thead><tr><th>{t(lang, "providerCol")}</th><th>{t(lang, "trxIdLabel")}</th><th>{t(lang, "senderCol")}</th><th>{t(lang, "referenceCol")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "selectClientLabel")}</th><th /></tr></thead>
               <tbody>
@@ -947,7 +950,10 @@ function BillingDueInner() {
                     <td>{tr.trxId}</td>
                     <td>{tr.senderMsisdn ?? "—"}</td>
                     <td>{tr.reference ?? "—"}</td>
-                    <td><strong>{formatMoney(Number(tr.amountPaisa), lang)}</strong></td>
+                    <td>
+                      <strong>{formatMoney(Number(tr.amountPaisa), lang)}</strong>
+                      <div style={{ fontSize: 12, color: "var(--muted)" }}>{formatHoldReason(tr.holdReasonKey, lang)}</div>
+                    </td>
                     <td>
                       <select value={unmatchedPick[tr.id] ?? ""} onChange={(e) => setUnmatchedPick({ ...unmatchedPick, [tr.id]: e.target.value })}>
                         <option value="">{t(lang, "selectShort")}</option>
@@ -960,7 +966,7 @@ function BillingDueInner() {
                 {unmatchedRows.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "allMatchedMsg")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -977,7 +983,7 @@ function BillingDueInner() {
                 <div className="stat"><div className="label">{t(lang, "vatLineLabel")}</div><div className="num">{formatMoney(vatData.totalVatPaisa, lang)}</div></div>
                 <div className="stat"><div className="label">{t(lang, "countCol")}</div><div className="num">{formatNum(vatData.count, lang)}</div></div>
               </div>
-              <div className="table-wrap">
+              <TableBox>
                 <table>
                   <thead>
                     <tr>
@@ -1011,7 +1017,7 @@ function BillingDueInner() {
                     {vatData.items.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </>
           )}
         </div>
@@ -1021,7 +1027,7 @@ function BillingDueInner() {
       {tab === "refunds" && (
         <div className="card">
           <h3>{t(lang, "refundsTab")} ({formatNum(refundRows.length, lang)})</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
+          <TableBox style={{ marginTop: 10 }}>
             <table>
               <thead>
                 <tr>
@@ -1051,7 +1057,7 @@ function BillingDueInner() {
                 {refundRows.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -1161,7 +1167,7 @@ function BillingDueInner() {
 
 export default function DuePage() {
   return (
-    <Suspense fallback={<div style={{ padding: 24 }}>Loading…</div>}>
+    <Suspense fallback={null}>
       <BillingDueInner />
     </Suspense>
   );

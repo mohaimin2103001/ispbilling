@@ -1,4 +1,5 @@
 "use client";
+import { readyName } from "../../lib/readyNames";
 import { planCyclePaisa, planMonthlyPaisa, slidingCapacity, type BillingCycle } from "@isp/domain";
 import { useEffect, useState, type FormEvent } from "react";
 import { methodLabel, PAY_COLOR, payLabel, StatePill } from "../../components/AdminShell";
@@ -10,6 +11,7 @@ import { errText } from "../../lib/errors";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum } from "../../lib/format";
 import { t, tf, type DictKey, type Lang } from "../../lib/i18n";
 import { useApi } from "../../lib/useApi";
+import { TableBox } from "../../components/TableBox";
 
 interface Sub {
   planCode: string; planName: string; chosenPlanCode: string; state: string; endsAt: string | null; clientLimit: number | null; staffLimit: number | null; branchLimit: number | null; routerLimit: number | null; resellerLimit: number | null;
@@ -89,8 +91,8 @@ export default function PlanPage() {
           <section className="card">
             <h3>{t(lang, "p_servicesTitle")}</h3>
             {services.filter((x) => x.pricePaisa > 0).map((x) => (
-              <div key={x.code} className="line"><span>{x.name}<span className="hint" style={{ display: "block" }}>{formatMoney(x.pricePaisa, lang)}{x.billingCycle === "monthly" ? ` ${t(lang, "s_perMonth")}` : ""}</span></span>
-                {x.active && !x.stackable ? <span className="pill green">{t(lang, "a_on")}</span> : <button type="button" className="sc-btn" onClick={() => setOrder({ title: x.name, totalPaisa: x.pricePaisa, json: { kind: "service", serviceCode: x.code, quantity: 1 } })}>{t(lang, "p_buy")}</button>}</div>
+              <div key={x.code} className="line"><span>{readyName(x.name, lang)}<span className="hint" style={{ display: "block" }}>{formatMoney(x.pricePaisa, lang)}{x.billingCycle === "monthly" ? ` ${t(lang, "s_perMonth")}` : ""}</span></span>
+                {x.active && !x.stackable ? <span className="pill green">{t(lang, "a_on")}</span> : <button type="button" className="sc-btn" onClick={() => setOrder({ title: readyName(x.name, lang), totalPaisa: x.pricePaisa, json: { kind: "service", serviceCode: x.code, quantity: 1 } })}>{t(lang, "p_buy")}</button>}</div>
             ))}
           </section>
         )}
@@ -98,13 +100,13 @@ export default function PlanPage() {
 
       <h2 style={{ margin: "30px 0 14px" }}>{t(lang, "p_history")}</h2>
       {s.payments.length === 0 ? <div className="card empty">{t(lang, "p_noHistory")}</div> : (
-        <div className="table-wrap"><table>
+        <TableBox><table>
           <thead><tr><th>{t(lang, "a_colTime")}</th><th>{t(lang, "p_what")}</th><th className="num">{t(lang, "a_amount")}</th><th>{t(lang, "p_trx")}</th><th>{t(lang, "a_colState")}</th></tr></thead>
           <tbody>{s.payments.map((p) => (
             <tr key={p.id}><td>{formatDateTime(p.createdAt, lang)}</td><td>{p.description}</td><td className="num">{formatMoney(p.amountPaisa, lang)}</td><td>{methodLabel(lang, p.method)} <code>{p.trxId ?? ""}</code></td>
               <td><span className={`pill ${PAY_COLOR[p.status] ?? "gray"}`}>{payLabel(lang, p.status)}</span>{p.reviewNote && <div className="hint">{p.reviewNote}</div>}</td></tr>
           ))}</tbody>
-        </table></div>
+        </table></TableBox>
       )}
       {order && <PayDialog order={order} payTo={s.payTo} packs={order.json.kind === "plan" ? planCyclePaisa(s.packsMonthlyPaisa, cycle) : 0} lang={lang} onClose={() => setOrder(null)} onSent={() => (setOrder(null), setSent(true), reload(), window.scrollTo({ top: 0 }))} />}
     </Shell>

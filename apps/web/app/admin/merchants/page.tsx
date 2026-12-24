@@ -3,13 +3,14 @@ import Link from "next/link";
 import { useEffect, useState, type FormEvent } from "react";
 import { StatePill, useAdmin } from "../../../components/AdminShell";
 import { useAppShell } from "../../../components/Shell";
-import { CopyBox, Modal, Pager } from "../../../components/ui";
+import { CopyBox, Modal } from "../../../components/ui";
 import { api } from "../../../lib/api";
 import { BD_DISTRICTS } from "../../../lib/bdGeo";
 import { errText } from "../../../lib/errors";
 import { formatDateTime, formatDisplayDate, formatNum } from "../../../lib/format";
 import { t, tf, type DictKey } from "../../../lib/i18n";
 import { useApi } from "../../../lib/useApi";
+import { TableBox, usePageSize, type SortState } from "../../../components/TableBox";
 
 interface Row { id: string; name: string; slug: string; createdAt: string; phone: string | null; email: string | null; state: string; planCode: string; endsAt: string | null; clientLimit: number | null; clients: number; online: number; lastActiveAt: string | null }
 const STATES = ["trial", "active", "grace", "free", "trial_ended", "expired", "suspended"];
@@ -23,6 +24,8 @@ export default function MerchantsPage() {
   const [plan, setPlan] = useState("");
   const [sort, setSort] = useState("newest");
   const [page, setPage] = useState(1);
+  const [pageSize] = usePageSize();
+  const [by, setBy] = useState<SortState | null>(null);
   const [adding, setAdding] = useState(false);
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get("new")) setAdding(true);
@@ -31,7 +34,7 @@ export default function MerchantsPage() {
     const id = setTimeout(() => (setAsked(q.trim()), setPage(1)), 250);
     return () => clearTimeout(id);
   }, [q]);
-  const { data, error, reload } = useApi<{ items: Row[]; total: number; pageSize: number }>(`/v1/platform/merchants?${new URLSearchParams({ q: asked, state, plan, sort, page: String(page) })}`);
+  const { data, error, reload } = useApi<{ items: Row[]; total: number; pageSize: number }>(`/v1/platform/merchants?${new URLSearchParams({ q: asked, state, plan, sort, page: String(page), pageSize: String(pageSize), ...(by ? { by: by.key, dir: by.dir } : {}) })}`);
   const plans = useApi<{ items: { code: string; name: string }[] }>("/v1/platform/plans").data?.items ?? [];
   const n = (v: number) => formatNum(v.toLocaleString("en-IN"), lang);
   return (
@@ -58,9 +61,9 @@ export default function MerchantsPage() {
         </select>
       </div>
       {error && <div className="error">{error}</div>}
-      <div className="table-wrap">
+      <TableBox pager={{ page, total: data?.total ?? 0, onPage: setPage }} sort={{ value: by, onSort: (s) => (setBy(s), setPage(1)) }}>
         <table>
-          <thead><tr><th>{t(lang, "a_colMerchant")}</th><th>{t(lang, "a_colState")}</th><th>{t(lang, "a_colPlan")}</th><th className="num">{t(lang, "a_colClients")}</th><th>{t(lang, "a_colEnds")}</th><th>{t(lang, "a_colActive")}</th><th>{t(lang, "a_colJoined")}</th></tr></thead>
+          <thead><tr><th data-key="merchant">{t(lang, "a_colMerchant")}</th><th data-key="state">{t(lang, "a_colState")}</th><th data-key="plan">{t(lang, "a_colPlan")}</th><th className="num" data-key="clients">{t(lang, "a_colClients")}</th><th data-key="ends">{t(lang, "a_colEnds")}</th><th data-key="active">{t(lang, "a_colActive")}</th><th data-key="joined">{t(lang, "a_colJoined")}</th></tr></thead>
           <tbody>
             {data?.items.map((m) => (
               <tr key={m.id}>
@@ -76,8 +79,7 @@ export default function MerchantsPage() {
             {data?.items.length === 0 && <tr><td colSpan={7} className="empty">{t(lang, "a_nothing")}</td></tr>}
           </tbody>
         </table>
-      </div>
-      {data && <Pager page={page} total={data.total} pageSize={data.pageSize} onPage={setPage} lang={lang} />}
+      </TableBox>
       {adding && <NewMerchant plans={plans} onClose={() => (setAdding(false), reload())} />}
     </>
   );

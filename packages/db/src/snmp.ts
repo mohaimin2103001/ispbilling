@@ -313,6 +313,8 @@ export interface StagedOltProbeResult {
   onuCount: number;
   reasonKey?: string;
   detail?: string;
+  /** Set when the OLT was reached through a forward on its MikroTik instead of the address that was entered. */
+  foundAt?: { host: string; port: number };
   stages: {
     reachable: { ok: boolean; detail: string };
     auth: { ok: boolean; detail: string };

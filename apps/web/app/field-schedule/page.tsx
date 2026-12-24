@@ -2,10 +2,13 @@
 import { floatMenu } from "../../lib/floatMenu";
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { DateInput } from "../../components/DateInput";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDateTime, formatDisplayDate, formatNum, formatStatusLabel, formatTime } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface ScheduleRow {
   id: string;
@@ -121,7 +124,7 @@ export default function FieldSchedulePage() {
     if (range === "all") {
       api<{ items: ScheduleRow[] }>(`/v1/merchant/schedules?all=1`)
         .then((r) => setItems(r.items))
-        .catch((ex) => setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")));
+        .catch((ex) => setErr(errText(lang, ex)));
       return;
     }
     const base = new Date();
@@ -133,7 +136,7 @@ export default function FieldSchedulePage() {
     const to = d1.toISOString().slice(0, 10);
     api<{ items: ScheduleRow[] }>(`/v1/merchant/schedules?from=${from}&to=${to}`)
       .then((r) => setItems(r.items))
-      .catch((ex) => setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel")));
+      .catch((ex) => setErr(errText(lang, ex)));
   }, [canViewField, range, lang]);
 
   useEffect(() => {
@@ -202,7 +205,7 @@ export default function FieldSchedulePage() {
       setOpenAdd(false);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   }
 
@@ -228,7 +231,7 @@ export default function FieldSchedulePage() {
       setPhotoDataUrl(null);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   }
 
@@ -242,7 +245,7 @@ export default function FieldSchedulePage() {
       setNotice(`${row.title}: ${formatStatusLabel(nextStatus, lang)}`);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   }
 
@@ -284,7 +287,7 @@ export default function FieldSchedulePage() {
       setEditTarget(null);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   }
 
@@ -298,7 +301,7 @@ export default function FieldSchedulePage() {
       setNotice(t(lang, "savedMsg"));
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   }
 
@@ -322,7 +325,7 @@ export default function FieldSchedulePage() {
       setReschedReason("");
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   }
 
@@ -334,7 +337,7 @@ export default function FieldSchedulePage() {
       setNotice(t(lang, "deletedMsg"));
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   }
 
@@ -347,6 +350,7 @@ export default function FieldSchedulePage() {
           <button type="button" className={`sc-btn ${range === "today" ? "primary" : ""}`} onClick={() => setRange("today")}>{t(lang, "rangeTodayBtn")}</button>
           <button type="button" className={`sc-btn ${range === "tomorrow" ? "primary" : ""}`} onClick={() => setRange("tomorrow")}>{t(lang, "rangeTomorrowBtn")}</button>
           <button type="button" className={`sc-btn ${range === "week" ? "primary" : ""}`} onClick={() => setRange("week")}>{t(lang, "rangeWeekBtn")}</button>
+          {(me?.role === "merchant" || me?.permissions.includes("schedule.manage")) && <SectionTrash section="schedule" lang={lang} onRestored={load} />}
           <button type="button" className="sc-btn primary" onClick={() => setOpenAdd(true)}>{t(lang, "scheduleAddBtn")}</button>
         </div>
       </div>
@@ -354,7 +358,7 @@ export default function FieldSchedulePage() {
       {notice && <div className="notice" style={{ marginBottom: 12 }}>{notice}</div>}
       {err && <div className="banner danger" style={{ marginBottom: 12 }}>{err}</div>}
 
-      <div className="table-wrap" style={{ overflow: openMenuId ? "visible" : undefined }}>
+      <TableBox style={{ overflow: openMenuId ? "visible" : undefined }}>
         <table>
           <thead>
             <tr>
@@ -373,7 +377,7 @@ export default function FieldSchedulePage() {
                 <td>
                   <div>{formatDisplayDate(s.scheduledDate, lang)}</div>
                   <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                    {lang === "bn" ? "শুরু" : "Start"}: {s.createdAt ? formatTime(s.createdAt, lang) : formatNum(s.slotStart, lang)}
+                    {lang === "bn" ? "শুরু" : "Start"}: {s.createdAt ? formatTime(s.createdAt, lang) : formatTime(s.slotStart, lang)}
                     {(s.workerFinishedAt || s.completedAt) && (
                       <> · {lang === "bn" ? "শেষ" : "End"}: {formatTime(s.workerFinishedAt || s.completedAt!, lang)}</>
                     )}
@@ -397,7 +401,7 @@ export default function FieldSchedulePage() {
                   {s.phone && <div>{formatNum(s.phone, lang)}</div>}
                   {s.mapLink && (
                     <a href={s.mapLink} target="_blank" rel="noreferrer" style={{ color: "var(--green-600)", fontSize: 11.5 }}>
-                      Map ↗
+                      {t(lang, "lg_map")} ↗
                     </a>
                   )}
                 </td>
@@ -483,7 +487,7 @@ export default function FieldSchedulePage() {
             {items.length === 0 && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
           </tbody>
         </table>
-      </div>
+      </TableBox>
 
       {/* Add Field Job Modal */}
       {openAdd && (

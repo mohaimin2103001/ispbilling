@@ -4,8 +4,10 @@ import { useCallback, useEffect, useState } from "react";
 import { LiveBandwidthChart } from "../../components/LiveBandwidthChart";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatBytes, formatDateTime, formatDisplayDate, formatNum, formatRateBps } from "../../lib/format";
 import { t } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface DayRow {
   day: string;
@@ -88,7 +90,7 @@ export default function BandwidthPage() {
         setData(r);
         setErr(null);
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
   }, []);
 
   useEffect(() => {
@@ -99,7 +101,7 @@ export default function BandwidthPage() {
   const pickClientLive = (clientId: string) => {
     api<ClientLivePayload>(`/v1/merchant/bandwidth/client/${clientId}/live`)
       .then((r) => setLiveClient(r))
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
   };
 
   const days = data?.days ?? [];
@@ -173,8 +175,8 @@ export default function BandwidthPage() {
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <h3 style={{ margin: 0 }}>{t(lang, "dailyTrafficTitle")}</h3>
           <div style={{ display: "flex", gap: 14, fontSize: 12.5 }}>
-            <span style={{ color: "var(--chart-1)", fontWeight: 600 }}>■ Download</span>
-            <span style={{ color: "var(--chart-2)", fontWeight: 600 }}>■ Upload</span>
+            <span style={{ color: "var(--chart-1)", fontWeight: 600 }}>■ {t(lang, "lg_down")}</span>
+            <span style={{ color: "var(--chart-2)", fontWeight: 600 }}>■ {t(lang, "lg_up")}</span>
           </div>
         </div>
 
@@ -186,7 +188,7 @@ export default function BandwidthPage() {
               <div
                 key={date}
                 style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "flex-end", height: "100%" }}
-                title={row ? `${date}: Download ${formatBytes(row.downloadBytes, lang)} · Upload ${formatBytes(row.uploadBytes, lang)}` : `${date}: ${t(lang, "bwNoLiveData")}`}
+                title={row ? `${date}: ${t(lang, "lg_down")} ${formatBytes(row.downloadBytes, lang)} · ${t(lang, "lg_up")} ${formatBytes(row.uploadBytes, lang)}` : `${date}: ${t(lang, "bwNoLiveData")}`}
               >
                 {row ? (
                   <div style={{ display: "flex", gap: 2, alignItems: "flex-end", width: "100%", justifyContent: "center" }}>
@@ -203,7 +205,7 @@ export default function BandwidthPage() {
         )}
 
         <h4 style={{ marginTop: 16, marginBottom: 8 }}>{t(lang, "bwDayListTitle")}</h4>
-        <div className="table-wrap">
+        <TableBox>
           <table>
             <thead>
               <tr>
@@ -225,13 +227,13 @@ export default function BandwidthPage() {
               {days.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "bwNoLiveData")}</td></tr>}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
 
       {/* Part 3: Top 10 Users */}
       <div className="card" style={{ marginBottom: 16 }}>
         <h3>{t(lang, "bwTopUsersTitle")}</h3>
-        <div className="table-wrap" style={{ marginTop: 10 }}>
+        <TableBox style={{ marginTop: 10 }}>
           <table>
             <thead>
               <tr>
@@ -266,7 +268,7 @@ export default function BandwidthPage() {
               {(data?.topUsers ?? []).length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "bwNoLiveData")}</td></tr>}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
 
       {/* Part 5: Picked Client Live Traffic Panel */}
@@ -297,7 +299,7 @@ export default function BandwidthPage() {
       <div className="card">
         <div className="toolbar" style={{ marginBottom: 10 }}>
           <h3 style={{ margin: 0 }}>{t(lang, "bwClientUsageTitle")}</h3>
-          <input
+          <input type="search"
             placeholder={t(lang, "bwSearchPlaceholder")}
             value={q}
             onChange={(e) => setQ(e.target.value)}
@@ -307,7 +309,7 @@ export default function BandwidthPage() {
             {t(lang, "bwSortLabel")}: {sort === "desc" ? "↓" : "↑"}
           </button>
         </div>
-        <div className="table-wrap">
+        <TableBox>
           <table>
             <thead>
               <tr>
@@ -350,7 +352,7 @@ export default function BandwidthPage() {
               )}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
     </Shell>
   );

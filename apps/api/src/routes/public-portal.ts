@@ -2,11 +2,16 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { decrypt } from "@isp/crypto";
 import {
   addTicketMessage,
+  cancelOwnStoreOrder,
   ClaimError,
   createTicket,
+  customerStoreOrders,
+  customerStoreProducts,
+  placeStoreOrder,
   pushClientSecretLive,
   rechargeClientV2,
   redeemOfferVoucher,
+  storeIsOpen,
   submitPortalClaim,
   tenantTx,
 } from "@isp/db";
@@ -87,6 +92,12 @@ async function snapshot(deps: Deps, pppoe: string, who: { slug: string; tenant_i
     payTo: await tx`
       SELECT provider, phone_number AS "phoneNumber", label FROM send_money_numbers
       WHERE active AND provider IN ('bkash', 'nagad') ORDER BY provider, created_at`,
+    // Paid by hand and checked by the office: the portal shows where to pay, it cannot confirm these.
+    otherWays: await tx`
+      SELECT provider, phone_number AS "number", label AS name, NULL AS instructions, NULL AS qr FROM send_money_numbers WHERE active AND provider = 'rocket'
+      UNION ALL
+      SELECT provider, account_number, account_name, instructions, qr_data_url FROM payment_gateways
+      WHERE enabled AND provider IN ('rocket', 'upay', 'bangla_qr') ORDER BY 1`,
     pendingClaims: (await tx<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM portal_payment_claims WHERE client_id = ${who.client_id} AND status = 'pending'`)[0]?.n ?? 0,
   }));
@@ -302,5 +313,43 @@ publicPortal.post(
       await addTicketMessage(tx, u.tenantId, null, id, "reply", c.req.valid("json").body);
     });
     return c.json({ ok: true }, 201);
+  },
+);
+
+/* ───────── Store ───────── */
+
+publicPortal.get("/portal-store", async (c) => {
+  const u = portalUser(c);
+  const out = await tenantTx(c.get("deps").sql, { tenantId: u.tenantId }, async (tx) => {
+    const open = await storeIsOpen(tx, u.tenantId);
+    return { open, products: open ? await customerStoreProducts(tx, u.tenantId) : [], orders: await customerStoreOrders(tx, u.clientId) };
+  });
+  c.header("Cache-Control", "no-store");
+  return c.json(out);
+});
+
+publicPortal.post(
+  "/portal-store/orders",
+  rateLimit("portal-order", 10, 10 * 60_000),
+  zValidator("json", z.object({
+    lines: z.array(z.object({ productId: z.string().uuid(), qty: z.number().int().min(1).max(50) })).min(1).max(30),
+    note: z.string().trim().max(300).optional(),
+  })),
+  async (c) => {
+    const u = portalUser(c);
+    const b = c.req.valid("json");
+    const out = await tenantTx(c.get("deps").sql, { tenantId: u.tenantId }, (tx) =>
+      placeStoreOrder(tx, { ...u, lines: b.lines, note: b.note ?? null, idempotencyKey: c.req.header("idempotency-key")?.slice(0, 80) ?? null }));
+    return c.json(out, 201);
+  },
+);
+
+publicPortal.post(
+  "/portal-store/orders/:id/cancel",
+  zValidator("param", z.object({ id: z.string().uuid() })),
+  async (c) => {
+    const u = portalUser(c);
+    await tenantTx(c.get("deps").sql, { tenantId: u.tenantId }, (tx) => cancelOwnStoreOrder(tx, u.tenantId, u.clientId, c.req.valid("param").id));
+    return c.json({ ok: true });
   },
 );

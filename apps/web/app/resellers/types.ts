@@ -1,0 +1,46 @@
+import type { ShareMode } from "../../lib/reseller-rate";
+
+export interface ResellerItem {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  parentUserId?: string | null;
+  maxExtendDays: number;
+  promiseDays?: number;
+  maxDiscountPaisa: number;
+  freeLineLimit: number;
+  clientCount: number;
+  balancePaisa: number;
+  panelStatus: string;
+  joinDate?: string | null;
+  nextInvoiceDate?: string | null;
+  extendedUntil?: string | null;
+  monthlyFeePaisa?: number;
+  phone?: string | null;
+  address?: string | null;
+  nidNumber?: string | null;
+  docNid?: boolean;
+  docTradeLicense?: boolean;
+  docPhoto?: boolean;
+  popId?: string | null;
+  popName?: string | null;
+  zoneId?: string | null;
+  zoneName?: string | null;
+  shareMode: ShareMode;
+  sharePercent: number;
+  packageRates: { routerId: string | null; packageId: string; shareType: "fixed" | "percent"; shareTaka: number; sharePercent: number }[];
+  ownRouterCount: number;
+  abilities: Record<string, boolean>;
+  permProfile?: boolean;
+  permClients?: boolean;
+  permClientTransfer?: boolean;
+  permLoginAs?: boolean;
+  useOwnGateway?: boolean;
+  hasOwnMikrotik?: boolean;
+  isMacPartner?: boolean;
+  permCustomClientId?: boolean;
+  clientIdCustomName?: string | null;
+  clientIdStart?: string | null;
+  allowedOltIds?: string[];
+}

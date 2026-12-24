@@ -1,12 +1,17 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { CopyIdField } from "../../components/CopyIdBadge";
 import { DateInput } from "../../components/DateInput";
 import { PasswordInput } from "../../components/PasswordInput";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
-import { t, type Lang } from "../../lib/i18n";
+import { t, tf, type Lang } from "../../lib/i18n";
+import { smallPhoto } from "../../lib/image";
+import { TableBox } from "../../components/TableBox";
 
 interface Emp {
   id: string;
@@ -17,6 +22,7 @@ interface Emp {
   phone: string | null;
   presentAddress: string | null;
   nidNumber: string | null;
+  idCardNumber: string | null;
   photoDataUrl: string | null;
   joiningDate: string | null;
   salaryPaisa: number;
@@ -109,6 +115,7 @@ const PERMISSION_GROUPS: {
     perms: [
       { code: "clients.view", en: "View Clients", bn: "ক্লায়েন্ট দেখা" },
       { code: "clients.list", en: "Browse List", bn: "তালিকা ব্রাউজ" },
+      { code: "branches.all", en: "Open Clients of Every Branch", bn: "সব ব্রাঞ্চের ক্লায়েন্ট খোলা" },
       { code: "clients.create", en: "Add Client", bn: "ক্লায়েন্ট যোগ" },
       { code: "clients.edit", en: "Edit Client", bn: "ক্লায়েন্ট সম্পাদনা" },
       { code: "clients.edit.package_fee", en: "Edit Package & Fee", bn: "প্যাকেজ ও ফি পরিবর্তন" },
@@ -156,6 +163,8 @@ const PERMISSION_GROUPS: {
       { code: "olt.view", en: "OLT / ONU View", bn: "OLT / ONU দেখা" },
       { code: "olt.manage", en: "OLT / ONU Manage", bn: "OLT / ONU পরিচালনা" },
       { code: "olt.onu_control", en: "ONU Reboot / Enable / Disable", bn: "ONU রিবুট / চালু / বন্ধ" },
+      { code: "hotspot.view", en: "Hotspot View", bn: "হটস্পট দেখা" },
+      { code: "hotspot.manage", en: "Hotspot Manage, Sell & See Codes", bn: "হটস্পট পরিচালনা, বিক্রি ও কোড দেখা" },
       { code: "bandwidth.view", en: "Bandwidth View", bn: "ব্যান্ডউইথ দেখা" },
       { code: "iplog.view", en: "IP Log View", bn: "IP লগ দেখা" },
     ],
@@ -277,6 +286,7 @@ export default function EmployeesPage() {
   const [email, setEmail] = useState("");
   const [presentAddress, setPresentAddress] = useState("");
   const [nidNumber, setNidNumber] = useState("");
+  const [idCard, setIdCard] = useState("");
   const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
   const [joiningDate, setJoiningDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [username, setUsername] = useState("");
@@ -336,7 +346,7 @@ export default function EmployeesPage() {
           setPermDraft(new Set(firstStaff.effectivePermissions ?? []));
         }
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
     api<{ items: typeof branches }>("/v1/merchant/branches/accessible")
       .then((r) => {
         setBranches(r.items);
@@ -366,7 +376,7 @@ export default function EmployeesPage() {
         for (const row of r.items) advs[row.userId] = String(Math.round(row.advancePaisa / 100));
         setAdvEdits(advs);
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
   }, [month]);
 
   useEffect(() => { load(); }, [load]);
@@ -386,6 +396,7 @@ export default function EmployeesPage() {
     setEmail("");
     setPresentAddress("");
     setNidNumber("");
+    setIdCard("");
     setPhotoDataUrl(null);
     setJoiningDate(new Date().toISOString().slice(0, 10));
     setUsername("");
@@ -417,6 +428,7 @@ export default function EmployeesPage() {
     setEmail(u.email);
     setPresentAddress(u.presentAddress ?? "");
     setNidNumber(u.nidNumber ?? "");
+    setIdCard(u.idCardNumber ?? "");
     setPhotoDataUrl(u.photoDataUrl ?? null);
     setJoiningDate(u.joiningDate ?? new Date().toISOString().slice(0, 10));
     setUsername(u.username ?? "");
@@ -434,12 +446,30 @@ export default function EmployeesPage() {
   const handlePhotoUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") setPhotoDataUrl(reader.result);
-    };
-    reader.readAsDataURL(file);
+    setErr(null);
+    smallPhoto(file).then(setPhotoDataUrl).catch(() => setErr(t(lang, "em_badPhoto")));
   };
+
+  const canManage = me?.role === "merchant" || !!me?.permissions.includes("employees.manage");
+  const toTrash = async (u: Emp) => {
+    if (!window.confirm(tf(lang, "em_deleteAsk", { n: u.name }))) return;
+    setErr(null);
+    try {
+      await api(`/v1/merchant/employees/${u.id}`, { method: "DELETE" });
+      setMsg(tf(lang, "em_deleted", { n: u.name }));
+      load();
+    } catch (e) {
+      setErr(errText(lang, e));
+    }
+  };
+  // The profile page links here with ?edit=<id>.
+  const editAsked = useRef(false);
+  useEffect(() => {
+    if (editAsked.current || !emps.length) return;
+    const u = emps.find((x) => x.id === new URLSearchParams(window.location.search).get("edit"));
+    editAsked.current = true;
+    if (u) openEditEmp(u);
+  });
 
   const submitEmployee = async (e: FormEvent) => {
     e.preventDefault();
@@ -499,7 +529,7 @@ export default function EmployeesPage() {
       resetEmpForm();
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -564,7 +594,7 @@ export default function EmployeesPage() {
       setShowRoleForm(false);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -576,7 +606,7 @@ export default function EmployeesPage() {
       setMsg(`${r.name}: ${t(lang, "deletedMsg")}`);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -592,7 +622,7 @@ export default function EmployeesPage() {
       setMsg(`${selectedPermEmp.name}: ${t(lang, "savedMsg")}`);
       load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -611,7 +641,7 @@ export default function EmployeesPage() {
       setMsg(`${row.employeeName}: ${t(lang, "empAdvanceUpdateSaved")}`);
       loadPayroll();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -640,7 +670,7 @@ export default function EmployeesPage() {
       setMsg(`${payModalRow.employeeName}: ${t(lang, "empPaidBtn")} ✓`);
       loadPayroll();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     } finally {
       setPayingBusy(false);
     }
@@ -671,9 +701,10 @@ export default function EmployeesPage() {
           {t(lang, "empTabPayroll")}
         </button>
         {tab === "employees" && (
-          <button type="button" className="sc-btn primary" style={{ marginLeft: "auto" }} onClick={openAddEmp}>
-            + {t(lang, "addEmployeeTitle")}
-          </button>
+          <span style={{ marginLeft: "auto", display: "inline-flex", gap: 8 }}>
+            {canManage && <SectionTrash section="employees" lang={lang} onRestored={load} />}
+            <button type="button" className="sc-btn primary" onClick={openAddEmp}>+ {t(lang, "addEmployeeTitle")}</button>
+          </span>
         )}
         {tab === "roles" && (
           <button type="button" className="sc-btn primary" style={{ marginLeft: "auto" }} onClick={openAddRole}>
@@ -728,6 +759,7 @@ export default function EmployeesPage() {
                   <label>{t(lang, "emailInputLabel")} *<input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
                   <label>{t(lang, "empAddressLabel")}<input value={presentAddress} onChange={(e) => setPresentAddress(e.target.value)} /></label>
                   <label>{t(lang, "empNidLabel")}<input value={nidNumber} onChange={(e) => setNidNumber(e.target.value)} /></label>
+                  <label>{t(lang, "em_idCard")}<input value={idCard} maxLength={40} onChange={(e) => setIdCard(e.target.value)} /></label>
                   <label>{t(lang, "empJoiningDateLabel")}<DateInput value={joiningDate} onChange={(v) => setJoiningDate(v)} /></label>
                   <label>
                     {t(lang, "empPhotoLabel")}
@@ -767,7 +799,7 @@ export default function EmployeesPage() {
                   <label>
                     {editingEmp ? `${t(lang, "passwordInputLabel")} (${t(lang, "keepPassPlaceholder")})` : `${t(lang, "passwordInputLabel")} *`}
                     <PasswordInput
-                      minLength={8}
+                      minLength={6}
                       required={!editingEmp}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
@@ -839,7 +871,7 @@ export default function EmployeesPage() {
                     <div style={{ marginTop: 8, padding: 10, background: "var(--surface2)", borderRadius: 8 }}>
                       <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
                         <span style={{ fontSize: 12.5 }}>{t(lang, "empSelectClientsHint")}</span>
-                        <input
+                        <input type="search"
                           value={clientFilter}
                           onChange={(e) => setClientFilter(e.target.value)}
                           placeholder={labelText(lang, "Search...", "খুঁজুন...")}
@@ -882,7 +914,7 @@ export default function EmployeesPage() {
             </form>
           )}
 
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -910,7 +942,7 @@ export default function EmployeesPage() {
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                           <Avatar name={u.name} photoDataUrl={u.photoDataUrl} />
                           <div>
-                            <strong>{u.name}</strong>
+                            <Link href={`/employees/profile/?id=${u.id}`}><strong>{u.name}</strong></Link>
                             <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{u.username ?? u.email}</div>
                           </div>
                         </div>
@@ -944,6 +976,7 @@ export default function EmployeesPage() {
                       </td>
                       <td>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <Link className="sc-btn" href={`/employees/profile/?id=${u.id}`}>{t(lang, "em_view")}</Link>
                           <button type="button" className="sc-btn" onClick={() => openEditEmp(u)}>{t(lang, "editBtn")}</button>
                           {me?.role === "merchant" && (u.hardLocked || (u.lockedUntil && new Date(u.lockedUntil).getTime() > Date.now())) && (
                             <button
@@ -981,6 +1014,7 @@ export default function EmployeesPage() {
                               {t(lang, "empReactivateBtn")}
                             </button>
                           )}
+                          {canManage && <button type="button" className="sc-btn danger" onClick={() => void toTrash(u)}>{t(lang, "deleteBtn")}</button>}
                         </div>
                       </td>
                     </tr>
@@ -991,7 +1025,7 @@ export default function EmployeesPage() {
                 )}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </>
       )}
 
@@ -1053,7 +1087,7 @@ export default function EmployeesPage() {
             </form>
           )}
 
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -1088,7 +1122,7 @@ export default function EmployeesPage() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </>
       )}
 
@@ -1202,7 +1236,7 @@ export default function EmployeesPage() {
             </div>
           </div>
 
-          <div className="table-wrap payroll-table-wrap">
+          <TableBox className="payroll-table-wrap">
             <table>
               <thead>
                 <tr>
@@ -1299,7 +1333,7 @@ export default function EmployeesPage() {
                 </tfoot>
               )}
             </table>
-          </div>
+          </TableBox>
 
           {payModalRow && (
             <div className="modal-backdrop">

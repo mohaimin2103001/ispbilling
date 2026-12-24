@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import { CodedError } from "../lib/errors.js";
 import { getBranchScope, requirePermission } from "../middleware.js";
 
 export const bankAccounts = new Hono<AppEnv>();
@@ -55,8 +56,8 @@ bankAccounts.post(
   "/banks",
   requirePermission("accounts.manage"),
   zValidator("json", z.object({
-    accountName: z.string().trim().min(1).max(120),
-    accountNo: z.string().trim().min(1).max(64),
+    accountName: z.string().trim().max(120).default(""),
+    accountNo: z.string().trim().max(64).default(""),
     bankName: z.string().trim().min(1).max(120),
     branchName: z.string().trim().max(120).default(""),
     status: z.enum(["active", "inactive"]).default("active"),
@@ -81,7 +82,7 @@ bankAccounts.post(
       return res;
     }).catch((e: unknown) => {
       if (e && typeof e === "object" && "code" in e && e.code === "23505") {
-        throw new HTTPException(409, { message: "Bank account number already exists for this bank" });
+        throw new CodedError(409, "bank_taken", "Bank account number already exists for this bank");
       }
       throw e;
     });
@@ -142,7 +143,7 @@ bankAccounts.get("/statement", requirePermission("accounts.view"), async (c) => 
       AND (${from}::date IS NULL OR bt.occurred_on >= ${from}::date)
       AND (${to}::date IS NULL OR bt.occurred_on <= ${to}::date)
     ORDER BY bt.occurred_on DESC, bt.created_at DESC
-    LIMIT 500`);
+    LIMIT 5000`);
   return c.json({
     items: items.map((r: any) => ({ ...r, amountPaisa: Number(r.amountPaisa) })),
   });

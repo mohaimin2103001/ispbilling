@@ -15,8 +15,8 @@ export const payments = new Hono<AppEnv>();
 payments.get("/unmatched", requirePermission("payments.unmatched.manage"), async (c) => {
   const rows = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`
     SELECT id, provider, trx_id AS "trxId", sender_msisdn AS "senderMsisdn", reference,
-           amount_paisa AS "amountPaisa", created_at AS "createdAt"
-    FROM incoming_transfers WHERE status = 'unmatched' ORDER BY created_at DESC LIMIT 200`);
+           amount_paisa AS "amountPaisa", hold_reason_key AS "holdReasonKey", created_at AS "createdAt"
+    FROM incoming_transfers WHERE status = 'unmatched' ORDER BY created_at DESC LIMIT 5000`);
   return c.json({ items: rows });
 });
 
@@ -45,7 +45,7 @@ payments.get("/portal-claims", requirePermission("payments.unmatched.manage"), a
     JOIN clients cl ON cl.id = pc.client_id
     LEFT JOIN users u ON u.id = pc.reviewed_by
     WHERE CASE WHEN ${status} = 'pending' THEN pc.status = 'pending' ELSE pc.status <> 'pending' END
-    ORDER BY pc.created_at DESC LIMIT 200`);
+    ORDER BY pc.created_at DESC LIMIT 5000`);
   return c.json({ items });
 });
 

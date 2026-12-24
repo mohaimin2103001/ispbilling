@@ -109,18 +109,32 @@ describe("send-money matching", () => {
     expect([c!.status, Number(c!.due_paisa)]).toEqual(["active", 0]);
   });
 
-  it("falls back to mobile, and never guesses on an ambiguous amount", async () => {
+  it("never guesses the client from the sender's phone or the amount", async () => {
     const t = await setup("tr-b");
     const byMobile = await tenantTx(db.sql, ctx(t.tenantId), (tx) =>
       ingestTransfer(tx, t.tenantId, { provider: "nagad", trxId: "TX-B1", senderMsisdn: "01700000001", amountPaisa: 5000 }));
-    expect(byMobile).toMatchObject({ status: "matched", by: "mobile", clientId: t.clientIds[1] });
-    // both clients now: one has due 75000, so use a fresh tenant for the ambiguity case
+    expect(byMobile).toMatchObject({ status: "unmatched", reason: "no_reference@username" });
     const u = await setup("tr-c");
     const amb = await tenantTx(db.sql, ctx(u.tenantId), (tx) =>
       ingestTransfer(tx, u.tenantId, { provider: "bkash", trxId: "TX-C1", amountPaisa: 80000 }));
     expect(amb).toMatchObject({ status: "unmatched" });
     const list = await db.admin`SELECT status FROM incoming_transfers WHERE tenant_id = ${u.tenantId}`;
     expect(list.map((x) => x.status)).toEqual(["unmatched"]);
+  });
+
+  it("holds more than 3x the monthly bill, also when split, and accepts exactly 3x", async () => {
+    const t = await setup("tr-e"); // bill 80000
+    const send = (trxId: string, amountPaisa: number, reference = "tr-e-user1") => tenantTx(db.sql, ctx(t.tenantId), (tx) =>
+      ingestTransfer(tx, t.tenantId, { provider: "bkash", trxId, reference, amountPaisa }));
+    expect(await send("TX-E1", 5_000_000)).toMatchObject({ status: "unmatched", reason: "amount_over_3x_bill" });
+    expect(await send("TX-E2", 240_001)).toMatchObject({ status: "unmatched", reason: "amount_over_3x_bill" });
+    const [c] = await db.admin`SELECT due_paisa, advance_paisa FROM clients WHERE id = ${t.clientIds[0]!}`;
+    expect([Number(c!.due_paisa), Number(c!.advance_paisa)]).toEqual([80_000, 0]);
+    expect(await send("TX-E3", 240_000)).toMatchObject({ status: "matched", clientId: t.clientIds[0] });
+    expect(await send("TX-E4", 100)).toMatchObject({ status: "unmatched", reason: "amount_over_3x_bill" });
+    expect(await send("tx-e3", 240_000)).toEqual({ status: "duplicate" });
+    // the Client ID works as a reference too
+    expect(await send("TX-E5", 80_000, "c-2")).toMatchObject({ status: "matched", clientId: t.clientIds[1] });
   });
 
   it("replayed webhooks are no-ops and manual assignment works", async () => {

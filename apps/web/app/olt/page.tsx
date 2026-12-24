@@ -3,11 +3,17 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Fragment, Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
+import { MacAddress } from "../../components/MacAddress";
+import { OnuInfoModal } from "../../components/OnuInfoModal";
 import { PasswordInput } from "../../components/PasswordInput";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDateTime, formatNum, formatStatusLabel, formatTime, toBanglaDigits } from "../../lib/format";
-import { t, type Lang } from "../../lib/i18n";
+import { t, tf, type Lang } from "../../lib/i18n";
+import { downCauseText, offlineReasonText, rxGradeInfo, type OnuUser } from "../../lib/onu";
+import { TableBox } from "../../components/TableBox";
 
 interface OltSummary {
   totalOlts: number;
@@ -31,6 +37,9 @@ type OltDriver = "auto" | (typeof OLT_TYPES)[number]["key"];
 const oltTypeName = (key: string | null | undefined) => OLT_TYPES.find((x) => x.key === key)?.name ?? null;
 
 interface OltRow {
+  /** Set when the OLT belongs to a reseller. */
+  resellerId?: string | null;
+  resellerName?: string | null;
   id: string;
   name: string;
   host: string;
@@ -89,16 +98,7 @@ interface OnuRow {
   disabledOnOlt?: boolean;
   downCause: string | null;
   clientId: string | null;
-  pppoeUsername: string | null;
-  clientName: string | null;
-}
-
-function rxGradeInfo(rx: number | null, lang: Lang): { cls: string; label: string } | null {
-  if (rx === null || rx === 0 || rx <= -45 || rx >= 10) return null;
-  if (rx > -12) return { cls: "amber", label: t(lang, "rxTooStrongLabel") };
-  if (rx >= -24) return { cls: "green", label: t(lang, "rxGoodLabel") };
-  if (rx >= -27) return { cls: "amber", label: t(lang, "rxWeakLabel") };
-  return { cls: "red", label: t(lang, "rxBadLabel") };
+  users: OnuUser[];
 }
 
 interface OpticalPoint {
@@ -139,7 +139,13 @@ function OltPageInner() {
   const [routers, setRouters] = useState<{ id: string; name: string }[]>([]);
   const [pops, setPops] = useState<{ id: string; name: string }[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const [err, setErrText] = useState<string | null>(null);
+  /** The OLT whose saved SNMP community was refused; its error gets a button to the right field. */
+  const [badCommunity, setBadCommunity] = useState<OltRow | null>(null);
+  const setErr = (text: string | null, olt: OltRow | null = null) => {
+    setErrText(text);
+    setBadCommunity(olt);
+  };
 
   // Add / Edit OLT Modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -149,7 +155,8 @@ function OltPageInner() {
   const [fHost, setFHost] = useState("");
   const [fPort, setFPort] = useState("161");
   const [fUsername, setFUsername] = useState("");
-  const [fPassword, setFPassword] = useState("public");
+  const [fPassword, setFPassword] = useState("");
+  const [fCommunity, setFCommunity] = useState("public");
   const [fMethod, setFMethod] = useState<"auto" | "snmp" | "telnet">("auto");
   const [fDriver, setFDriver] = useState<OltDriver>("auto");
   const [fPopId, setFPopId] = useState("");
@@ -166,11 +173,10 @@ function OltPageInner() {
   const [onuTab, setOnuTab] = useState<"all" | "matched" | "unmatched" | "extra">("all");
   const [onuQ, setOnuQ] = useState("");
   const [onus, setOnus] = useState<OnuRow[]>([]);
-  const [onuMeta, setOnuMeta] = useState<{ extraCount: number; activeCount: number; isStale: boolean; lastSuccessfulSyncAt: string | null; writeVerified: boolean }>({
-    extraCount: 0, activeCount: 0, isStale: false, lastSuccessfulSyncAt: null, writeVerified: false,
+  const [onuMeta, setOnuMeta] = useState<{ extraCount: number; activeCount: number; isStale: boolean; lastSuccessfulSyncAt: string | null }>({
+    extraCount: 0, activeCount: 0, isStale: false, lastSuccessfulSyncAt: null,
   });
-  const [actingOnuId, setActingOnuId] = useState<string | null>(null);
-  const [confirmOnu, setConfirmOnu] = useState<{ onu: OnuRow; action: "reboot" | "enable" | "disable" } | null>(null);
+  const [infoOnu, setInfoOnu] = useState<{ id: string; askReboot: boolean } | null>(null);
   const [expandedOnuId, setExpandedOnuId] = useState<string | null>(null);
   const [onuHistory, setOnuHistory] = useState<OpticalPoint[]>([]);
 
@@ -221,15 +227,13 @@ function OltPageInner() {
       activeCount?: number;
       isStale?: boolean;
       lastSuccessfulSyncAt?: string | null;
-      writeVerified?: boolean;
-    }>(`/v1/merchant/olts/${oltId}/onus?${params}`).then((r) => {
+      }>(`/v1/merchant/olts/${oltId}/onus?${params}`).then((r) => {
       setOnus(r.items);
       setOnuMeta({
         extraCount: r.extraCount ?? 0,
         activeCount: r.activeCount ?? 0,
         isStale: Boolean(r.isStale),
         lastSuccessfulSyncAt: r.lastSuccessfulSyncAt ?? null,
-        writeVerified: Boolean(r.writeVerified),
       });
     }).catch(() => {});
   }, []);
@@ -260,7 +264,8 @@ function OltPageInner() {
     setFHost("");
     setFPort("161");
     setFUsername("");
-    setFPassword("public");
+    setFPassword("");
+    setFCommunity("public");
     setFMethod("auto");
     setFDriver("auto");
     setFPopId("");
@@ -280,6 +285,7 @@ function OltPageInner() {
     setFPort(String(o.snmpPort));
     setFUsername(o.username ?? "");
     setFPassword("");
+    setFCommunity("");
     setFMethod(o.connectionMethod ?? "auto");
     setFDriver(o.driver ?? "auto");
     setFPopId(o.popId ?? "");
@@ -306,6 +312,8 @@ function OltPageInner() {
         sysObjectId?: string | null;
         verified?: boolean;
         detail?: string;
+        reasonKey?: string;
+        foundAt?: { host: string; port: number };
         stages?: ProbeStages;
       }>("/v1/merchant/olts/test", {
         method: "POST",
@@ -316,7 +324,9 @@ function OltPageInner() {
           driver: fDriver,
           username: fUsername.trim() || undefined,
           password: fPassword || undefined,
-          community: fMethod !== "telnet" ? (fPassword || "public") : undefined,
+          community: fMethod !== "telnet" ? fCommunity.trim() || undefined : undefined,
+          routerId: fRouterId || undefined,
+          oltId: editingOlt?.id,
         },
       });
       if (res.stages) setStages(res.stages);
@@ -325,14 +335,19 @@ function OltPageInner() {
         setDetectedObjId(res.sysObjectId ?? null);
         setDetectedDescr(res.sysDescr ?? null);
         const brandText = res.brand ? `${res.brand}${res.ponType ? ` (${res.ponType.toUpperCase()})` : ""}${res.verified ? "" : ` — ${t(lang, "unverifiedVendorBadge")}`}` : "";
-        setTestBanner({ ok: true, text: `${t(lang, "snmpOnlineMsg")}${brandText ? ` · ${brandText}` : ""}` });
+        const at = res.foundAt ? ` · ${tf(lang, "olt_foundAt", { addr: `${res.foundAt.host}:${res.foundAt.port}` })}` : "";
+        if (res.foundAt) {
+          setFHost(res.foundAt.host);
+          setFPort(String(res.foundAt.port));
+        }
+        setTestBanner({ ok: true, text: `${t(lang, "snmpOnlineMsg")}${brandText ? ` · ${brandText}` : ""}${at}` });
       } else {
         setTestedStatus("failed");
-        setTestBanner({ ok: false, text: `${t(lang, "snmpOfflineMsg")}${res.detail ? ` (${res.detail})` : ""}` });
+        setTestBanner({ ok: false, text: syncErrorText(res.reasonKey, res.detail) });
       }
     } catch (ex) {
       setTestedStatus("failed");
-      setTestBanner({ ok: false, text: ex instanceof Error ? ex.message : t(lang, "snmpOfflineMsg") });
+      setTestBanner({ ok: false, text: errText(lang, ex) });
     } finally {
       setTesting(false);
     }
@@ -358,14 +373,17 @@ function OltPageInner() {
             connectionMethod: fMethod,
             driver: fDriver,
             username: fUsername.trim() || null,
-            ...(fPassword ? { password: fPassword, ...(fMethod !== "telnet" ? { community: fPassword } : {}) } : {}),
+            ...(fPassword ? { password: fPassword } : {}),
+            ...(fMethod !== "telnet" && fCommunity.trim() ? { community: fCommunity.trim() } : {}),
             routerId: fRouterId,
             popId: fPopId || null,
             status: testedStatus,
           },
         });
+        // Use the new details at once instead of leaving the old result on the list.
+        void syncNow({ ...editingOlt, name: fName.trim() });
       } else {
-        const res = await api<{ id: string; lastSyncStatus?: string; lastSyncError?: string | null }>("/v1/merchant/olts", {
+        const res = await api<{ id: string; lastSyncStatus?: string; lastSyncError?: string | null; lastSyncReason?: string | null }>("/v1/merchant/olts", {
           method: "POST",
           json: {
             name: fName.trim(),
@@ -375,7 +393,7 @@ function OltPageInner() {
             driver: fDriver,
             username: fUsername.trim() || null,
             password: fPassword || null,
-            community: fMethod !== "telnet" ? (fPassword || "public") : "public",
+            community: fCommunity.trim() || "public",
             routerId: fRouterId,
             popId: fPopId || null,
             status: testedStatus,
@@ -384,13 +402,13 @@ function OltPageInner() {
           },
         });
         if (res.lastSyncStatus === "failed") {
-          setMsg(`${fName.trim()}: ${t(lang, "syncFailedLabel")}`);
+          setErr(`${fName.trim()}: ${t(lang, "syncFailedLabel")} — ${syncErrorText(res.lastSyncReason, res.lastSyncError ?? undefined)}`);
         }
       }
       setModalOpen(false);
       loadOlts();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     } finally {
       setSaving(false);
     }
@@ -400,11 +418,12 @@ function OltPageInner() {
     setMsg(null);
     setErr(null);
     try {
-      const res = await api<{ ok: boolean; brand?: string; detail?: string }>(`/v1/merchant/olts/${o.id}/test`, { method: "POST" });
-      setMsg(res.ok ? `${o.name}: ${t(lang, "snmpOnlineMsg")} (${res.brand ?? ""})` : `${o.name}: ${res.detail ?? t(lang, "snmpOfflineMsg")}`);
+      const res = await api<{ ok: boolean; brand?: string; detail?: string; reasonKey?: string }>(`/v1/merchant/olts/${o.id}/test`, { method: "POST" });
+      if (res.ok) setMsg(`${o.name}: ${t(lang, "snmpOnlineMsg")} (${res.brand ?? ""})`);
+      else setErr(`${o.name}: ${syncErrorText(res.reasonKey, res.detail)}`, res.reasonKey === "olt_no_snmp_answer" ? o : null);
       loadOlts();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -422,13 +441,13 @@ function OltPageInner() {
           `${o.name}: ${t(lang, "syncedAtResult")} ${timeStr} · ${t(lang, "foundLabel")}: ${formatNum(res.found ?? 0, lang)} · ${t(lang, "newOnusLabel")}: ${formatNum(res.newCount ?? 0, lang)} · ${t(lang, "goneOnusLabel")}: ${formatNum(res.goneCount ?? 0, lang)}`,
         );
       } else {
-        setErr(`${o.name}: ${t(lang, "syncFailedLabel")} — ${syncErrorText(res.reasonKey, res.error)}`);
+        setErr(`${o.name}: ${t(lang, "syncFailedLabel")} — ${syncErrorText(res.reasonKey, res.error)}`, res.reasonKey === "olt_no_snmp_answer" ? o : null);
       }
       loadOlts();
       if (selectedOlt?.id === o.id) loadOnus(o.id, onuTab, onuQ);
       if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("alerts-updated"));
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     }
   };
 
@@ -450,29 +469,15 @@ function OltPageInner() {
     setOnuHistory(res.items);
   };
 
-  const causeText = (cause: string | null) => {
-    if (!cause) return "—";
-    if (cause === "power_off") return t(lang, "cause_power_off");
-    if (cause === "fiber_cut" || cause === "fiber_cut_or_onu_fault") return t(lang, "cause_fiber_cut");
-    if (cause === "olt_pop_down") return t(lang, "cause_olt_pop_down");
-    return t(lang, "cause_unknown");
-  };
-
-  /** The reason saved with an ONU: one of our own keys, or the OLT's own wording. */
-  const offlineReasonText = (reason: string | null | undefined, cause: string | null) => {
-    if (!reason) return causeText(cause);
-    if (reason === "not_on_olt") return t(lang, "cause_not_on_olt");
-    if (reason === "unauthorised") return t(lang, "cause_unauthorised");
-    if (["power_off", "fiber_cut", "fiber_cut_or_onu_fault", "olt_pop_down", "unknown"].includes(reason)) return causeText(reason);
-    return reason;
-  };
-
   const syncErrorText = (key: string | null | undefined, detail: string | undefined) => {
     if (key === "onu_table_empty") return t(lang, "oltErr_onu_table_empty");
     if (key === "onu_status_missing") return t(lang, "oltErr_onu_status_missing");
     if (key === "unsupported_model") return t(lang, "oltErr_unsupported_model");
     if (key === "needs_snmp") return t(lang, "oltErr_needs_snmp");
-    if (key === "unreachable") return t(lang, "snmpOfflineMsg");
+    if (key === "unreachable") return t(lang, "olt_checkAddress");
+    if (key === "olt_no_snmp_answer") return t(lang, "olt_noSnmpAnswer");
+    if (key === "olt_needs_forward") return t(lang, "olt_needsForward");
+    if (key === "olt_router_no_ping") return t(lang, "olt_routerNoPing");
     return detail ?? t(lang, "snmpOfflineMsg");
   };
 
@@ -483,35 +488,39 @@ function OltPageInner() {
   };
 
   const canManage = !me || me.role === "merchant" || me.permissions.includes("olt.manage");
+  const isReseller = ["reseller", "sub_reseller", "retailer"].includes(me?.role ?? "");
   const canOnuControl = !me || me.role === "merchant" || me.permissions.includes("olt.onu_control");
-
-  const controlOnu = async (onuId: string, action: "reboot" | "enable" | "disable") => {
-    setActingOnuId(onuId);
-    setErr(null);
-    try {
-      await api(`/v1/merchant/olts/onus/${onuId}/control`, { method: "POST", json: { action } });
-      setMsg(`ONU ${action} ✓`);
-      if (selectedOlt) loadOnus(selectedOlt.id, onuTab, onuQ);
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    } finally {
-      setActingOnuId(null);
-    }
-  };
 
   return (
     <Shell>
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
-      {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
+      {err && (
+        <div className="error" style={{ marginBottom: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <span style={{ flex: "1 1 300px" }}>{err}</span>
+          {badCommunity && canManage && (
+            <button
+              type="button"
+              className="sc-btn primary"
+              onClick={() => {
+                openEditModal(badCommunity);
+                setTimeout(() => document.getElementById("olt-community")?.focus(), 50);
+              }}
+            >
+              {t(lang, "olt_enterCommunity")}
+            </button>
+          )}
+        </div>
+      )}
 
       {!selectedOlt ? (
         <>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
             <h2 style={{ margin: 0 }}>{t(lang, "oltTitle")}</h2>
             {canManage && (
-              <button type="button" className="sc-btn primary" onClick={openAddModal}>
-                {t(lang, "addOltBtn")}
-              </button>
+              <span style={{ display: "inline-flex", gap: 8 }}>
+                <SectionTrash section="olt" lang={lang} onRestored={loadOlts} />
+                <button type="button" className="sc-btn primary" onClick={openAddModal}>{t(lang, "addOltBtn")}</button>
+              </span>
             )}
           </div>
 
@@ -526,7 +535,7 @@ function OltPageInner() {
             <div className="stat"><div className="k">{t(lang, "extraUsersLabel")}</div><div className="v" style={{ color: "var(--amber)" }}>{formatNum(summary.extraOnus ?? 0, lang)}</div></div>
           </div>
 
-          <div className="table-wrap" style={{ marginBottom: 16 }}>
+          <TableBox style={{ marginBottom: 16 }}>
             <table>
               <thead>
                 <tr>
@@ -546,7 +555,7 @@ function OltPageInner() {
               <tbody>
                 {olts.map((o) => (
                   <tr key={o.id}>
-                    <td><strong>{o.name}</strong></td>
+                    <td><strong>{o.name}</strong>{o.resellerName && !isReseller && <div className="hint">{o.resellerName}</div>}</td>
                     <td>{o.routerName ?? "—"}</td>
                     <td><code>{o.host}:{formatNum(o.snmpPort, lang)}</code></td>
                     <td>
@@ -590,7 +599,7 @@ function OltPageInner() {
                       )}
                     </td>
                     <td>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "nowrap" }}>
                         {canManage && <button type="button" className="sc-btn" onClick={() => syncNow(o)}>{t(lang, "syncNowBtn")}</button>}
                         <button type="button" className="sc-btn" onClick={() => testSavedOlt(o)}>{t(lang, "oltTestBtn")}</button>
                         <button type="button" className="sc-btn primary" onClick={() => { setSelectedOlt(o); setOnuTab("all"); setOnuQ(""); setExpandedOnuId(null); }}>{t(lang, "viewOnusBtn")}</button>
@@ -607,7 +616,7 @@ function OltPageInner() {
                 )}
               </tbody>
             </table>
-          </div>
+          </TableBox>
 
           <div className="card">
             <h3>{t(lang, "oltAlertsTitle")}</h3>
@@ -641,11 +650,6 @@ function OltPageInner() {
                   {t(lang, "staleWarningLabel")}: {onuMeta.lastSuccessfulSyncAt ? formatDateTime(onuMeta.lastSuccessfulSyncAt, lang) : "—"}
                 </span>
               )}
-              {!onuMeta.writeVerified && (
-                <span className="pill gray" title={t(lang, "unverifiedHwLabel")}>
-                  ONU Control: {t(lang, "unverifiedHwLabel")}
-                </span>
-              )}
             </div>
             {canManage && (
               <button type="button" className="sc-btn" onClick={() => syncNow(selectedOlt)}>{t(lang, "syncNowBtn")}</button>
@@ -671,10 +675,10 @@ function OltPageInner() {
                 </button>
               ))}
             </div>
-            <input placeholder={t(lang, "onuSearchPlaceholder")} value={onuQ} onChange={(e) => setOnuQ(e.target.value)} />
+            <input type="search" placeholder={t(lang, "onuSearchPlaceholder")} value={onuQ} onChange={(e) => setOnuQ(e.target.value)} />
           </div>
 
-          <div className="table-wrap">
+          <TableBox>
             <table>
               <thead>
                 <tr>
@@ -687,7 +691,7 @@ function OltPageInner() {
                   <th>{t(lang, "rxPowerCol")}</th>
                   <th>{t(lang, "txPowerCol")}</th>
                   <th>{t(lang, "runStateCol")}</th>
-                  <th>PPPoE</th>
+                  <th>{t(lang, "pppoeCol")}</th>
                   <th>{t(lang, "offlineReasonCol")}</th>
                   <th>{t(lang, "matchStateCol")}</th>
                 </tr>
@@ -703,12 +707,12 @@ function OltPageInner() {
                         <td>{u.ponPort}</td>
                         <td>{formatNum(u.onuIndex, lang)}</td>
                         <td>
-                          <code>{u.macAddress ?? u.serialNumber ?? "—"}</code>
+                          {u.macAddress ? <MacAddress mac={u.macAddress} lang={lang} /> : (u.serialNumber ?? "—")}
                           <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{u.vendor} · VLAN {u.vlan ?? "—"}</div>
                         </td>
                         <td>{u.onuModel ?? "—"}</td>
                         <td>
-                          <code>{u.routerMac ?? "—"}</code>
+                          <MacAddress mac={u.routerMac} lang={lang} />
                           {u.routerVendor && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{u.routerVendor}</div>}
                           {(u.cpeMacs?.length ?? 0) > 1 && (
                             <div style={{ fontSize: 11.5, color: "var(--muted)" }} title={u.cpeMacs!.join("\n")}>
@@ -735,24 +739,29 @@ function OltPageInner() {
                           </span>
                         </td>
                         <td>
-                          {u.clientId && u.pppoeUsername ? (
-                            <Link href={`/clients/profile/?id=${u.clientId}`} style={{ fontWeight: 700, color: "var(--ink)", display: "inline-flex", alignItems: "center", gap: 6 }}>
-                              <ClientStatusDot online={u.runState === "online"} lang={lang} />
-                              {u.pppoeUsername}
-                            </Link>
-                          ) : (
-                            "—"
-                          )}
+                          {u.users.length === 0 && "—"}
+                          {u.users.map((x, i) => (
+                            <div key={x.pppoeUsername ?? i} style={{ marginTop: i ? 6 : 0 }}>
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 700 }}>
+                                <ClientStatusDot online={x.online} lang={lang} />
+                                {x.clientId ? <Link href={`/clients/profile/?id=${x.clientId}`} style={{ color: "var(--ink)" }}>{x.pppoeUsername}</Link> : x.pppoeUsername}
+                              </span>
+                              <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                {x.clientId ? `${x.clientCode} · ${x.clientName}` : t(lang, "laser_notAdded")}{x.ipAddress ? ` · ${x.ipAddress}` : ""}
+                              </div>
+                            </div>
+                          ))}
                           {u.isExtraUser && <span className="pill amber" style={{ marginLeft: 6 }}>{t(lang, "oltExtraUsersTab")}</span>}
                           {u.disabledOnOlt && <span className="pill red" style={{ marginLeft: 6 }}>{t(lang, "disabledOnOltBadge")}</span>}
                         </td>
-                        <td>{u.runState === "online" ? "—" : u.runState === "unknown" ? causeText(u.downCause) : offlineReasonText(u.offlineReason, u.downCause)}</td>
+                        <td>{u.runState === "online" ? "—" : u.runState === "unknown" ? downCauseText(u.downCause, lang) : offlineReasonText(u.offlineReason, u.downCause, lang)}</td>
                         <td>
-                          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                          <div className="row-actions">
                             {u.clientId ? (
                               <>
-                                <span className="pill green">{u.matchSource ?? t(lang, "matchedLabel")}</span>
-                                {canManage && (
+                                <span className="pill green">{t(lang, "matchedLabel")}</span>
+                                {/* A link found from the router's address would come straight back. */}
+                                {canManage && u.matchSource === "manual" && (
                                   <button type="button" className="sc-btn" onClick={async () => {
                                     await api(`/v1/merchant/olts/onus/${u.id}/unlink`, { method: "POST" });
                                     loadOnus(selectedOlt.id, onuTab, onuQ);
@@ -769,27 +778,13 @@ function OltPageInner() {
                                 )}
                               </>
                             )}
-                            {canOnuControl && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="sc-btn"
-                                  disabled={!onuMeta.writeVerified || actingOnuId === u.id}
-                                  title={!onuMeta.writeVerified ? t(lang, "unverifiedHwLabel") : ""}
-                                  onClick={() => setConfirmOnu({ onu: u, action: "reboot" })}
-                                >
-                                  {t(lang, "onuRebootBtn")}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="sc-btn"
-                                  disabled={!onuMeta.writeVerified || actingOnuId === u.id}
-                                  title={!onuMeta.writeVerified ? t(lang, "unverifiedHwLabel") : ""}
-                                  onClick={() => setConfirmOnu({ onu: u, action: u.disabledOnOlt ? "enable" : "disable" })}
-                                >
-                                  {u.disabledOnOlt ? t(lang, "onuEnableBtn") : t(lang, "onuDisableBtn")}
-                                </button>
-                              </>
+                            <button type="button" className="sc-btn" onClick={() => setInfoOnu({ id: u.id, askReboot: false })}>
+                              {t(lang, "laser_title")}
+                            </button>
+                            {canOnuControl && u.runState === "online" && (
+                              <button type="button" className="sc-btn" onClick={() => setInfoOnu({ id: u.id, askReboot: true })}>
+                                {t(lang, "onuRebootBtn")}
+                              </button>
                             )}
                             <button type="button" className="sc-btn" onClick={() => toggleOnuHistory(u.id)}>
                               {t(lang, "historyBtn")}
@@ -829,7 +824,7 @@ function OltPageInner() {
                 )}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -853,10 +848,26 @@ function OltPageInner() {
                 <label>{t(lang, "ipCol")} *<input required value={fHost} onChange={(e) => { setFHost(e.target.value); setTestedStatus("unknown"); }} /></label>
                 <label>{t(lang, "oltPortLabel")} *<input type="number" required min={1} max={65535} value={fPort} onChange={(e) => { setFPort(e.target.value); setTestedStatus("unknown"); }} /></label>
               </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                <label>{t(lang, "routerUserLabel")}<input autoComplete="off" value={fUsername} onChange={(e) => setFUsername(e.target.value)} /></label>
-                <label>{t(lang, "routerPassLabel")}<PasswordInput value={fPassword} onChange={(e) => { setFPassword(e.target.value); setTestedStatus("unknown"); }} placeholder={editingOlt ? t(lang, "keepPassPlaceholder") : "public"} /></label>
-              </div>
+              {fMethod !== "telnet" && (
+                <label>{t(lang, "snmpCommunityLabel")}
+                  <input
+                    autoComplete="off"
+                    spellCheck={false}
+                    maxLength={128}
+                    id="olt-community"
+              value={fCommunity}
+                    onChange={(e) => { setFCommunity(e.target.value); setTestedStatus("unknown"); }}
+                    placeholder={editingOlt ? t(lang, "keepPassPlaceholder") : "public"}
+                  />
+                  <span style={{ color: "var(--muted)", fontSize: 12.5, fontWeight: 400 }}>{t(lang, "olt_communityHint")}</span>
+                </label>
+              )}
+              {fMethod !== "snmp" && (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <label>{t(lang, "routerUserLabel")}<input autoComplete="off" value={fUsername} onChange={(e) => setFUsername(e.target.value)} /></label>
+                  <label>{t(lang, "routerPassLabel")}<PasswordInput value={fPassword} onChange={(e) => { setFPassword(e.target.value); setTestedStatus("unknown"); }} placeholder={editingOlt ? t(lang, "keepPassPlaceholder") : ""} /></label>
+                </div>
+              )}
               <label>{t(lang, "oltModelTypeLabel")}
                 <select value={fDriver} onChange={(e) => { setFDriver(e.target.value as OltDriver); setTestedStatus("unknown"); }}>
                   <option value="auto">{t(lang, "oltModelAutoOpt")}</option>
@@ -876,7 +887,7 @@ function OltPageInner() {
                   </select>
                 </label>
                 <label>{t(lang, "popLabel")}
-                  <select value={fPopId} onChange={(e) => setFPopId(e.target.value)}>
+                  <select value={pops.length === 1 && isReseller ? pops[0]!.id : fPopId} disabled={isReseller} onChange={(e) => setFPopId(e.target.value)}>
                     <option value="">—</option>
                     {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                   </select>
@@ -922,7 +933,7 @@ function OltPageInner() {
               <h3 style={{ margin: 0 }}>{t(lang, "linkClientBtn")}: {linkOnu.ponPort} #{formatNum(linkOnu.onuIndex, lang)}</h3>
               <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={() => setLinkOnu(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
-            <input placeholder={t(lang, "clientSearchPlaceholder")} value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} style={{ width: "100%", marginBottom: 10 }} />
+            <input type="search" placeholder={t(lang, "clientSearchPlaceholder")} value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} style={{ width: "100%", marginBottom: 10 }} />
             <div style={{ display: "grid", gap: 6, maxHeight: 240, overflowY: "auto" }}>
               {clientHits.map((c) => (
                 <button
@@ -947,43 +958,15 @@ function OltPageInner() {
         </div>
       )}
 
-      {/* Confirm ONU Reboot / Enable / Disable Modal */}
-      {confirmOnu && (
-        <div className="modal-backdrop">
-          <div className="modal-card" style={{ width: "min(440px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "onuConfirmActionTitle")}</h3>
-              <button type="button" className="sc-btn" onClick={() => setConfirmOnu(null)} aria-label={t(lang, "cancel")}>×</button>
-            </div>
-            <p style={{ marginTop: 4 }}>
-              {t(lang, "onuConfirmActionBody")}{" "}
-              <strong>{confirmOnu.onu.ponPort} #{formatNum(confirmOnu.onu.onuIndex, lang)}</strong>{" "}
-              ({confirmOnu.onu.serialNumber || confirmOnu.onu.macAddress}) —{" "}
-              <span className="pill amber">
-                {confirmOnu.action === "reboot"
-                  ? t(lang, "onuRebootBtn")
-                  : confirmOnu.action === "enable"
-                  ? t(lang, "onuEnableBtn")
-                  : t(lang, "onuDisableBtn")}
-              </span>
-            </p>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 14 }}>
-              <button type="button" className="sc-btn" onClick={() => setConfirmOnu(null)}>{t(lang, "cancel")}</button>
-              <button
-                type="button"
-                className="sc-btn primary"
-                disabled={actingOnuId === confirmOnu.onu.id}
-                onClick={async () => {
-                  const target = confirmOnu;
-                  setConfirmOnu(null);
-                  await controlOnu(target.onu.id, target.action);
-                }}
-              >
-                {t(lang, "onuConfirmBtn")}
-              </button>
-            </div>
-          </div>
-        </div>
+      {infoOnu && (
+        <OnuInfoModal
+          key={infoOnu.id}
+          onuId={infoOnu.id}
+          askReboot={infoOnu.askReboot}
+          mayControl={canOnuControl}
+          lang={lang}
+          onClose={() => setInfoOnu(null)}
+        />
       )}
     </Shell>
   );

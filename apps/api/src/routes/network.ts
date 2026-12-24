@@ -1,19 +1,24 @@
 import { isResellerRole } from "@isp/authz";
 import { decrypt, encrypt, sha256Hex } from "@isp/crypto";
-import {
+import { keepDeleted,
   appendActivity,
   getHierarchyOverview,
   getIpLogLive,
   listIpLogHistory,
+  listOnuUsers,
   normalizeRouterEndpoint,
   readOlt,
   loadOltAccess,
+  loadOltRouter,
   applyOltReading,
+  canRebootOnu,
+  rebootOnu,
   OLT_DRIVERS,
   raiseOrUpdateNetworkAlert,
   resolveDefaultBranchId,
   resolveHierarchyPath,
   resolveOltConnectivityAlert,
+  resellerPackageRules,
   resolveSessionSnapshot,
   reverseSearchIpLogs,
   runRouterUserSync,
@@ -21,14 +26,17 @@ import {
   syncOltOnus,
   tenantTx,
 } from "@isp/db";
-import { detectOltVendorProfile, takaToPaisa } from "@isp/domain";
+import { detectOltVendorProfile, normalizeMac, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import type { AppEnv } from "../context.js";
-import { getBranchScope, getResellerScopeIds, normalizeSearchQuery, requirePermission, sanitizeForReseller, SESSION_COOKIE } from "../middleware.js";
+import type { OnuUser, Tx } from "@isp/db";
+import type { AppEnv, AuthUser } from "../context.js";
+import { reachesAllBranches, assertClientInScope, getBranchScope, getResellerScopeIds, normalizeSearchQuery, requireAnyPermission, requirePermission, sanitizeForReseller, SESSION_COOKIE } from "../middleware.js";
+import { orderBy, pageSizeOf } from "../lib/lists.js";
+import { requireResellerPlace, resellerPlace } from "../lib/reseller.js";
 import { tenantDek } from "../secrets.js";
 
 export const network = new Hono<AppEnv>();
@@ -54,8 +62,9 @@ network.get("/search", async (c) => {
           FROM users u WHERE u.id = ${user.userId}`
       : [];
     const specificUid = empScope?.specific_clients_only ? user.userId : null;
-    const empBranchUid = isEmployee && empScope?.has_branches ? user.userId : null;
-    const singleBranchScope = isEmployee && !empScope?.has_branches ? branchScope : null;
+    const empBranchUid = isEmployee && !reachesAllBranches(user) && empScope?.has_branches ? user.userId : null;
+    const everywhere = reachesAllBranches(user);
+    const singleBranchScope = isEmployee && !everywhere && !empScope?.has_branches ? branchScope : null;
     return tx<Record<string, unknown>[]>`
       SELECT c.id, c.code, c.name, c.phone, c.pppoe_username AS "pppoeUsername",
              c.branch_id AS "branchId", b.name AS "branchName", c.status, c.is_online AS "isOnline",
@@ -78,6 +87,14 @@ network.get("/search", async (c) => {
       ORDER BY c.name LIMIT 25`;
   });
   return c.json({ items: rows.map((r) => sanitizeForReseller(user, r)) });
+});
+
+/** Who made this device? Any signed-in user may ask: the list is public knowledge, not customer data. */
+network.get("/mac-vendor/:mac", async (c) => {
+  const mac = normalizeMac(c.req.param("mac"));
+  if (!mac) throw new HTTPException(400, { message: "not a MAC address" });
+  const [row] = await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx<{ vendor: string | null }[]>`SELECT mac_vendor(${mac}) AS vendor`);
+  return c.json({ mac, vendor: row?.vendor ?? null });
 });
 
 /* ───────── Branch Access & Entry (Backend-Enforced) ───────── */
@@ -105,7 +122,8 @@ network.get("/branches/accessible", async (c) => {
       FROM branches b
       LEFT JOIN employee_branches eb ON eb.branch_id = b.id AND eb.user_id = ${user.userId}
       LEFT JOIN users u ON u.id = ${user.userId}
-      WHERE eb.user_id IS NOT NULL
+      WHERE ${reachesAllBranches(user)}
+         OR eb.user_id IS NOT NULL
          OR u.managed_branch_id = b.id
          OR (NOT EXISTS (SELECT 1 FROM employee_branches eb2 WHERE eb2.user_id = ${user.userId}) AND (u.branch_id = b.id OR u.home_branch_id = b.id))
       ORDER BY b.name`;
@@ -130,7 +148,7 @@ network.post(
       const [branch] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM branches WHERE id = ${branchId}`;
       if (!branch) throw new HTTPException(404, { message: "branch not found" });
 
-      if (user.role !== "merchant") {
+      if (!reachesAllBranches(user)) {
         const [allowed] = await tx<{ ok: boolean }[]>`
           SELECT EXISTS (
             SELECT 1 FROM employee_branches WHERE user_id = ${user.userId} AND branch_id = ${branchId}
@@ -390,6 +408,10 @@ network.delete("/hierarchy/pops/:id", requirePermission("settings.manage"), asyn
         message: `This POP has ${zCnt} Zones and ${cCnt} clients. Move them first.`,
       });
     }
+    await keepDeleted(tx, user.tenantId, user.userId, {
+      section: "places", table: "pops", id, name: cur.name,
+      children: [{ table: "areas", column: "pop_id" }, { table: "splitter_boxes", column: "pop_id" }],
+    });
     await tx`DELETE FROM splitter_boxes WHERE pop_id = ${id}`;
     await tx`DELETE FROM areas WHERE pop_id = ${id} AND zone_id IS NULL`;
     await tx`DELETE FROM pops WHERE id = ${id}`;
@@ -404,30 +426,82 @@ network.delete("/hierarchy/pops/:id", requirePermission("settings.manage"), asyn
   return c.json({ ok: true });
 });
 
+/** Zones and areas a reseller works with: the merchant's and its own side's, inside its POP (and its zone). */
+async function resellerZones(tx: Tx, user: AuthUser) {
+  const place = await requireResellerPlace(tx, user);
+  const { ownerIds } = await getResellerScopeIds(tx, user);
+  const [me] = await tx<{ parent_user_id: string | null }[]>`SELECT parent_user_id FROM users WHERE id = ${user.userId}`;
+  const seen = [...(ownerIds ?? []), ...(me?.parent_user_id ? [me.parent_user_id] : [])];
+  const zones = await tx<{ id: string; popId: string; name: string; note: string | null; own: boolean }[]>`
+    SELECT z.id, z.pop_id AS "popId", z.name, z.note, COALESCE(z.reseller_id = ANY(${ownerIds}::uuid[]), false) AS own
+    FROM zones z
+    WHERE z.pop_id = ${place.popId} AND (${place.zoneId}::uuid IS NULL OR z.id = ${place.zoneId})
+      AND (z.reseller_id IS NULL OR z.reseller_id = ANY(${seen}::uuid[]) OR z.id = ${place.zoneId})
+    ORDER BY z.name`;
+  const areas = await tx<{ id: string; popId: string; zoneId: string; name: string; note: string | null; own: boolean }[]>`
+    SELECT a.id, a.pop_id AS "popId", a.zone_id AS "zoneId", a.name, a.note, COALESCE(a.reseller_id = ANY(${ownerIds}::uuid[]), false) AS own
+    FROM areas a
+    WHERE a.zone_id = ANY(${zones.map((z) => z.id)}::uuid[]) AND (a.reseller_id IS NULL OR a.reseller_id = ANY(${seen}::uuid[]))
+    ORDER BY a.name`;
+  return { place, ownerIds: ownerIds ?? [], zones, areas };
+}
+
+/** Merchant staff may change any zone or area; a reseller only those of its own side, inside its POP. */
+async function assertPlaceEditable(tx: Tx, user: AuthUser, kind: "zones" | "areas", id: string | null, zoneId?: string) {
+  if (!isResellerRole(user.role)) return;
+  const mine = await resellerZones(tx, user);
+  if ((id && !mine[kind].some((x) => x.id === id && x.own)) || (zoneId && !mine.zones.some((z2) => z2.id === zoneId))) {
+    throw new HTTPException(403, { message: "Forbidden: not your zone or area" });
+  }
+}
+
+/** The reseller's own page of zones and areas, with its own clients counted. */
+network.get("/hierarchy/mine", requireAnyPermission("zones.manage", "areas.manage"), async (c) => {
+  const user = c.get("user");
+  if (!isResellerRole(user.role)) throw new HTTPException(403, { message: "Only for resellers" });
+  const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { place, ownerIds, zones, areas } = await resellerZones(tx, user);
+    const counts = await tx<{ zone_id: string | null; area_id: string | null; n: number }[]>`
+      SELECT zone_id, area_id, COUNT(*)::int AS n FROM clients
+      WHERE deleted_at IS NULL AND (reseller_id = ANY(${ownerIds}::uuid[]) OR sub_reseller_id = ANY(${ownerIds}::uuid[]))
+      GROUP BY zone_id, area_id`;
+    const sum = (match: (r: (typeof counts)[number]) => boolean) => counts.filter(match).reduce((s, r) => s + r.n, 0);
+    return {
+      place,
+      clientCount: sum(() => true),
+      zones: zones.map((z2) => ({ ...z2, clientCount: sum((r) => r.zone_id === z2.id) })),
+      areas: areas.map((a) => ({ ...a, clientCount: sum((r) => r.area_id === a.id) })),
+    };
+  });
+  return c.json(out);
+});
+
 network.post(
   "/hierarchy/zones",
-  requirePermission("settings.manage"),
+  requireAnyPermission("settings.manage", "zones.manage"),
   zValidator("json", z.object({
-    popId: z.string().uuid(),
+    popId: z.string().uuid().optional(), // a reseller's zone always goes in its own POP
     name: z.string().trim().min(1).max(80),
     note: z.string().trim().max(300).nullable().optional(),
   })),
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
+    const asReseller = isResellerRole(user.role);
     const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [pop] = await tx`SELECT id FROM pops WHERE id = ${b.popId}`;
-      if (!pop) throw new HTTPException(404, { message: "POP not found" });
+      const popId = asReseller ? (await requireResellerPlace(tx, user)).popId : b.popId;
+      const [pop] = popId ? await tx`SELECT id FROM pops WHERE id = ${popId}` : [];
+      if (!pop || !popId) throw new HTTPException(404, { message: "POP not found" });
       const [ins] = await tx<{ id: string; popId: string; name: string; note: string | null }[]>`
-        INSERT INTO zones (tenant_id, pop_id, name, note)
-        VALUES (${user.tenantId}, ${b.popId}, ${b.name}, ${b.note ?? null})
+        INSERT INTO zones (tenant_id, pop_id, name, note, reseller_id)
+        VALUES (${user.tenantId}, ${popId}, ${b.name}, ${b.note ?? null}, ${asReseller ? user.userId : null})
         RETURNING id, pop_id AS "popId", name, note`;
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
         action: "hierarchy.zone_created",
         entity: "zone",
         entityId: ins!.id,
-        diff: { name: b.name, popId: b.popId },
+        diff: { name: b.name, popId },
       });
       return ins!;
     }).catch((e) => throwIfUniqueViolation(e, "A Zone with this name already exists under this POP."));
@@ -437,7 +511,7 @@ network.post(
 
 network.patch(
   "/hierarchy/zones/:id",
-  requirePermission("settings.manage"),
+  requireAnyPermission("settings.manage", "zones.manage"),
   zValidator("json", z.object({
     popId: z.string().uuid().optional(),
     name: z.string().trim().min(1).max(80).optional(),
@@ -451,7 +525,8 @@ network.patch(
       const [cur] = await tx<{ id: string; pop_id: string; name: string; note: string | null }[]>`
         SELECT id, pop_id, name, note FROM zones WHERE id = ${id}`;
       if (!cur) throw new HTTPException(404, { message: "Zone not found" });
-      const nextPop = b.popId ?? cur.pop_id;
+      await assertPlaceEditable(tx, user, "zones", id);
+      const nextPop = isResellerRole(user.role) ? cur.pop_id : (b.popId ?? cur.pop_id);
       const [pop] = await tx<{ id: string; branch_id: string }[]>`
         SELECT id, branch_id FROM pops WHERE id = ${nextPop}`;
       if (!pop) throw new HTTPException(404, { message: "Target POP not found" });
@@ -461,7 +536,7 @@ network.patch(
         UPDATE zones SET pop_id = ${nextPop}, name = ${nextName}, note = ${nextNote}
         WHERE id = ${id}
         RETURNING id, pop_id AS "popId", name, note`;
-      const moved = b.popId !== undefined && b.popId !== cur.pop_id;
+      const moved = nextPop !== cur.pop_id;
       if (moved) {
         await tx`UPDATE areas SET pop_id = ${nextPop} WHERE zone_id = ${id}`;
         await tx`
@@ -482,12 +557,15 @@ network.patch(
   },
 );
 
-network.delete("/hierarchy/zones/:id", requirePermission("settings.manage"), async (c) => {
+network.delete("/hierarchy/zones/:id", requireAnyPermission("settings.manage", "zones.manage"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
     const [cur] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM zones WHERE id = ${id}`;
     if (!cur) throw new HTTPException(404, { message: "Zone not found" });
+    await assertPlaceEditable(tx, user, "zones", id);
+    const [sub] = await tx`SELECT 1 FROM reseller_profiles rp JOIN users u ON u.id = rp.user_id WHERE rp.zone_id = ${id} AND u.deleted_at IS NULL LIMIT 1`;
+    if (sub) throw new HTTPException(409, { message: "A sub-reseller works in this Zone. Move the sub-reseller first." });
     const [counts] = await tx<{ areas_cnt: string; clients_cnt: string }[]>`
       SELECT
         (SELECT COUNT(*) FROM areas WHERE zone_id = ${id})::text AS areas_cnt,
@@ -499,6 +577,7 @@ network.delete("/hierarchy/zones/:id", requirePermission("settings.manage"), asy
         message: `This Zone has ${aCnt} Areas and ${cCnt} clients. Move them first.`,
       });
     }
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "places", table: "zones", id, name: cur.name });
     await tx`DELETE FROM zones WHERE id = ${id}`;
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
@@ -513,7 +592,7 @@ network.delete("/hierarchy/zones/:id", requirePermission("settings.manage"), asy
 
 network.post(
   "/hierarchy/areas",
-  requirePermission("settings.manage"),
+  requireAnyPermission("settings.manage", "areas.manage"),
   zValidator("json", z.object({
     zoneId: z.string().uuid(),
     name: z.string().trim().min(1).max(80),
@@ -525,9 +604,10 @@ network.post(
     const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const [zRow] = await tx<{ id: string; pop_id: string }[]>`SELECT id, pop_id FROM zones WHERE id = ${b.zoneId}`;
       if (!zRow) throw new HTTPException(404, { message: "Zone not found" });
+      await assertPlaceEditable(tx, user, "areas", null, b.zoneId);
       const [ins] = await tx<{ id: string; zoneId: string; popId: string; name: string; note: string | null }[]>`
-        INSERT INTO areas (tenant_id, pop_id, zone_id, name, note)
-        VALUES (${user.tenantId}, ${zRow.pop_id}, ${b.zoneId}, ${b.name}, ${b.note ?? null})
+        INSERT INTO areas (tenant_id, pop_id, zone_id, name, note, reseller_id)
+        VALUES (${user.tenantId}, ${zRow.pop_id}, ${b.zoneId}, ${b.name}, ${b.note ?? null}, ${isResellerRole(user.role) ? user.userId : null})
         RETURNING id, zone_id AS "zoneId", pop_id AS "popId", name, note`;
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
@@ -544,7 +624,7 @@ network.post(
 
 network.patch(
   "/hierarchy/areas/:id",
-  requirePermission("settings.manage"),
+  requireAnyPermission("settings.manage", "areas.manage"),
   zValidator("json", z.object({
     zoneId: z.string().uuid().optional(),
     name: z.string().trim().min(1).max(80).optional(),
@@ -558,6 +638,7 @@ network.patch(
       const [cur] = await tx<{ id: string; zone_id: string | null; pop_id: string; name: string; note: string | null }[]>`
         SELECT id, zone_id, pop_id, name, note FROM areas WHERE id = ${id}`;
       if (!cur) throw new HTTPException(404, { message: "Area not found" });
+      await assertPlaceEditable(tx, user, "areas", id, b.zoneId);
       const nextZone = b.zoneId ?? cur.zone_id;
       if (!nextZone) throw new HTTPException(400, { message: "Area must belong to a Zone" });
       const [zRow] = await tx<{ id: string; pop_id: string; branch_id: string }[]>`
@@ -591,12 +672,13 @@ network.patch(
   },
 );
 
-network.delete("/hierarchy/areas/:id", requirePermission("settings.manage"), async (c) => {
+network.delete("/hierarchy/areas/:id", requireAnyPermission("settings.manage", "areas.manage"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
     const [cur] = await tx<{ id: string; name: string }[]>`SELECT id, name FROM areas WHERE id = ${id}`;
     if (!cur) throw new HTTPException(404, { message: "Area not found" });
+    await assertPlaceEditable(tx, user, "areas", id);
     const [counts] = await tx<{ clients_cnt: string }[]>`
       SELECT COUNT(*)::text AS clients_cnt FROM clients WHERE area_id = ${id} AND deleted_at IS NULL`;
     const cCnt = Number(counts?.clients_cnt ?? 0);
@@ -605,6 +687,7 @@ network.delete("/hierarchy/areas/:id", requirePermission("settings.manage"), asy
         message: `This Area has ${cCnt} clients. Move them first.`,
       });
     }
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "places", table: "areas", id, name: cur.name });
     await tx`DELETE FROM areas WHERE id = ${id}`;
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
@@ -635,6 +718,18 @@ network.get("/hierarchy/options", requirePermission("clients.view"), async (c) =
   const user = c.get("user");
   const branchScope = getBranchScope(user);
   const data = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    if (isResellerRole(user.role)) {
+      const place = await resellerPlace(tx, user.userId);
+      const rules = await resellerPackageRules(tx, user.userId);
+      const routers = await tx`
+        SELECT id, name FROM routers
+        WHERE reseller_id = ${user.userId} OR id = ANY(${(rules ?? []).map((r) => r.routerId).filter((x) => x !== null)}::uuid[]) ORDER BY name`;
+      if (!place) return { pops: [], zones: [], areas: [], boxes: [], routers, place: null };
+      const { zones, areas } = await resellerZones(tx, user);
+      const boxes = await tx`SELECT id, pop_id AS "popId", area_id AS "areaId", name FROM splitter_boxes WHERE pop_id = ${place.popId} ORDER BY name`;
+      return { pops: [{ id: place.popId, name: place.popName }], zones, areas, boxes, routers, place };
+    }
+    const routers = await tx`SELECT id, name FROM routers WHERE (${branchScope}::uuid IS NULL OR branch_id = ${branchScope}) ORDER BY name`;
     const pops = await tx`
       SELECT p.id, p.branch_id AS "branchId", b.name AS "branchName", p.name
       FROM pops p
@@ -655,13 +750,14 @@ network.get("/hierarchy/options", requirePermission("clients.view"), async (c) =
       WHERE (${branchScope}::uuid IS NULL OR p.branch_id = ${branchScope})
       ORDER BY a.name`;
     const boxes = await tx`SELECT id, pop_id AS "popId", area_id AS "areaId", name FROM splitter_boxes ORDER BY name`;
-    return { pops, zones, areas, boxes };
+    return { pops, zones, areas, boxes, routers, place: null };
   });
   return c.json(data);
 });
 
 network.get("/hierarchy/accounting", requirePermission("billing.view"), async (c) => {
   const user = c.get("user");
+  if (isResellerRole(user.role)) throw new HTTPException(403, { message: "Forbidden: not available for resellers" });
   const branchScope = getBranchScope(user);
   const ov = await tenantTx(c.get("deps").sql, user, (tx) =>
     getHierarchyOverview(tx, user.tenantId, { branchScope }),
@@ -678,12 +774,38 @@ network.get("/hierarchy/accounting", requirePermission("billing.view"), async (c
 });
 
 /* ───────── Module 4: MikroTik & Sync ───────── */
+/** The merchant's MikroTiks a reseller was given, only to look at: no address, no login, nothing to change. */
+network.get("/my-routers", requirePermission("clients.view"), async (c) => {
+  const user = c.get("user");
+  if (!isResellerRole(user.role)) throw new HTTPException(403, { message: "Only for resellers" });
+  const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const { ownerIds } = await getResellerScopeIds(tx, user);
+    return tx`
+      SELECT r.id, r.name, r.poll_reachable AS reachable,
+             (SELECT COUNT(*)::int FROM clients c WHERE c.router_id = r.id AND c.deleted_at IS NULL
+                AND (c.reseller_id = ANY(${ownerIds}::uuid[]) OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]))) AS "clientCount",
+             CASE WHEN r.poll_reachable THEN (
+               SELECT COUNT(DISTINCT c.id)::int FROM open_sessions os JOIN clients c ON c.id = os.client_id
+               WHERE os.router_id = r.id AND c.deleted_at IS NULL
+                 AND (c.reseller_id = ANY(${ownerIds}::uuid[]) OR c.sub_reseller_id = ANY(${ownerIds}::uuid[]))) END AS "onlineCount",
+             (SELECT jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name, 'pricePaisa', p.price_paisa) ORDER BY p.price_paisa)
+              FROM reseller_packages k JOIN packages p ON p.id = k.package_id
+              WHERE k.reseller_id = ${user.userId} AND k.router_id = r.id) AS packages
+      FROM routers r
+      WHERE r.reseller_id IS DISTINCT FROM ${user.userId}
+        AND r.id IN (SELECT router_id FROM reseller_packages WHERE reseller_id = ${user.userId})
+      ORDER BY r.name`;
+  });
+  return c.json({ items });
+});
+
 network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
   const user = c.get("user");
   const branchScope = getBranchScope(user);
   const { items, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const rows = await tx<Record<string, unknown>[]>`
-      SELECT r.id, r.branch_id AS "branchId", br.name AS "branchName", r.pop_id AS "popId", r.name, r.host, r.api_port AS "apiPort",
+      SELECT r.id, r.branch_id AS "branchId", br.name AS "branchName", r.pop_id AS "popId", r.name,
+             r.reseller_id AS "resellerId", (SELECT u.name FROM users u WHERE u.id = r.reseller_id) AS "resellerName", r.host, r.api_port AS "apiPort",
              r.use_tls AS "useTls",
              host(r.nat_public_ip) AS "natPublicIp",
              r.username, r.board_model AS "boardModel", r.routeros_version AS "routerosVersion",
@@ -703,6 +825,7 @@ network.get("/routers", requirePermission("mikrotik.view"), async (c) => {
       FROM routers r
       LEFT JOIN branches br ON br.id = r.branch_id
       WHERE (${branchScope}::uuid IS NULL OR r.branch_id = ${branchScope})
+        AND (${isResellerRole(user.role) ? user.userId : null}::uuid IS NULL OR r.reseller_id = ${user.userId})
       ORDER BY r.name`;
     const mapped = rows.map((r) => {
       const total = Number(r["totalUsers"] ?? 0);
@@ -750,17 +873,21 @@ network.post(
     const useTls = b.useTls ?? ep.port === 8729;
     const normalizedStatus = b.status === "online" ? "connected" : b.status === "offline" ? "failed" : b.status;
     const branchScope = getBranchScope(user);
+    const asReseller = isResellerRole(user.role);
     const created = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      // A reseller's own MikroTik stands in the reseller's POP.
+      const popId = asReseller ? (await requireResellerPlace(tx, user)).popId : (b.popId ?? null);
       const branchId = await resolveDefaultBranchId(tx, user.tenantId, {
-        explicitBranchId: b.branchId ?? null,
+        explicitBranchId: asReseller ? null : (b.branchId ?? null),
+        popBranchId: asReseller ? (await resolveHierarchyPath(tx, user.tenantId, { popId })).branchId : null,
         userBranchId: branchScope,
       }).catch(() => {
         throw new HTTPException(400, { message: "Invalid branch" });
       });
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       const [r] = await tx<{ id: string; status: string }[]>`
-        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, use_tls, sync_interval_minutes, auto_heal, nat_public_ip, status, board_model, routeros_version)
-        VALUES (${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.name}, ${ep.host}, ${ep.port}, ${b.username}, ${useTls}, ${b.syncIntervalMinutes}, ${b.autoHeal}, ${b.natPublicIp ?? null}::inet, ${normalizedStatus}, ${b.boardModel ?? null}, ${b.routerosVersion ?? null})
+        INSERT INTO routers (tenant_id, branch_id, pop_id, name, host, api_port, username, use_tls, sync_interval_minutes, auto_heal, nat_public_ip, status, board_model, routeros_version, reseller_id)
+        VALUES (${user.tenantId}, ${branchId}, ${popId}, ${b.name}, ${ep.host}, ${ep.port}, ${b.username}, ${useTls}, ${b.syncIntervalMinutes}, ${b.autoHeal}, ${b.natPublicIp ?? null}::inet, ${normalizedStatus}, ${b.boardModel ?? null}, ${b.routerosVersion ?? null}, ${asReseller ? user.userId : null})
         RETURNING id, status`;
       const enc = encrypt(b.password, dek);
       await tx`UPDATE routers SET password_enc = ${enc} WHERE id = ${r!.id}`;
@@ -914,6 +1041,7 @@ network.get("/olts", requirePermission("olt.view"), async (c) => {
       id: string;
       name: string;
       host: string;
+      own: boolean;
       snmpPort: number;
       connectionMethod: string;
       username: string | null;
@@ -939,7 +1067,8 @@ network.get("/olts", requirePermission("olt.view"), async (c) => {
       weakOnus: number;
       extraOnus: number;
     }[]>`
-      SELECT o.id, o.name, o.host, o.snmp_port AS "snmpPort",
+      SELECT o.id, o.name, o.host, o.snmp_port AS "snmpPort", o.reseller_id IS NOT DISTINCT FROM ${user.userId} AS own,
+             o.reseller_id AS "resellerId", (SELECT u.name FROM users u WHERE u.id = o.reseller_id) AS "resellerName",
              o.connection_method AS "connectionMethod", o.username,
              o.router_id AS "routerId", r.name AS "routerName",
              o.pop_id AS "popId", p.name AS "popName",
@@ -960,8 +1089,19 @@ network.get("/olts", requirePermission("olt.view"), async (c) => {
       LEFT JOIN routers r ON r.id = o.router_id
       LEFT JOIN pops p ON p.id = o.pop_id
       WHERE (${branchScope}::uuid IS NULL OR o.branch_id = ${branchScope})
-        AND (${allowedOltIds}::uuid[] IS NULL OR o.id = ANY(${allowedOltIds}::uuid[]))
+        AND (${allowedOltIds}::uuid[] IS NULL OR o.id = ANY(${allowedOltIds}::uuid[]) OR o.reseller_id = ${user.userId})
       ORDER BY o.created_at DESC`;
+    if (isRes) {
+      // On the merchant's OLT a reseller sees its own users only: no login details, and only its own ONUs are counted.
+      const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
+      for (const o of rows.filter((x) => !x.own)) {
+        const ids = [...(await listOnuUsers(tx, { oltId: o.id }, { ownerIds, subOnly })).keys()];
+        const [n] = await tx<{ online: number; weak: number }[]>`
+          SELECT COUNT(*) FILTER (WHERE status = 'online')::int AS online, COUNT(*) FILTER (WHERE weak_signal AND status = 'online')::int AS weak
+          FROM olt_onus WHERE id = ANY(${ids}::uuid[])`;
+        Object.assign(o, { host: "", username: null, totalOnus: ids.length, onlineOnus: n!.online, weakOnus: n!.weak, extraOnus: 0 });
+      }
+    }
 
     const nowMs = Date.now();
     const enriched = rows.map((o) => {
@@ -1003,18 +1143,28 @@ network.post(
     community: z.string().trim().min(1).max(128).optional(),
     username: z.string().trim().max(64).optional(),
     password: z.string().max(128).optional(),
+    routerId: z.string().uuid().optional(),
+    // When editing: use the saved community or password for whatever was left blank.
+    oltId: z.string().uuid().optional(),
   })),
   async (c) => {
+    const user = c.get("user");
     const b = c.req.valid("json");
+    const { kek, sql } = c.get("deps");
+    const { saved, router } = await tenantTx(sql, user, async (tx) => ({
+      saved: b.oltId ? (await loadOltAccess(tx, user.tenantId, kek, b.oltId))[0] : undefined,
+      router: b.routerId ? await loadOltRouter(tx, user.tenantId, kek, b.routerId) : null,
+    }));
     const { probe } = await readOlt(
       {
         host: b.host,
         port: b.port ?? b.snmpPort ?? (b.method === "telnet" ? 23 : 161),
         method: b.method,
         username: b.username,
-        password: b.password,
-        community: b.community ?? "public",
+        password: b.password ?? saved?.password,
+        community: b.community ?? saved?.community ?? "public",
         driver: b.driver === "auto" ? null : b.driver,
+        router,
       },
       { deadlineMs: 45_000 },
     );
@@ -1045,7 +1195,7 @@ network.post(
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
-    const branchId = getBranchScope(user);
+    const asReseller = isResellerRole(user.role);
     const profile = detectOltVendorProfile(b.sysObjectId ?? undefined);
     if (b.expectedPonType && profile.ponType !== "generic" && profile.ponType !== b.expectedPonType) {
       throw new HTTPException(400, { message: `PON type mismatch: detected ${profile.ponType.toUpperCase()} (${profile.brand}), not ${b.expectedPonType.toUpperCase()}` });
@@ -1054,6 +1204,8 @@ network.post(
     const communityPlain = b.community ?? "public";
 
     const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const popId = asReseller ? (await requireResellerPlace(tx, user)).popId : (b.popId ?? null);
+      const branchId = asReseller ? (await resolveHierarchyPath(tx, user.tenantId, { popId })).branchId : getBranchScope(user);
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       const commEnc = encrypt(communityPlain, dek);
       const passEnc = b.password ? encrypt(b.password, dek) : null;
@@ -1061,13 +1213,13 @@ network.post(
         INSERT INTO olts (
           tenant_id, branch_id, pop_id, router_id, name, host, snmp_port, snmp_community_enc,
           connection_method, username, password_enc,
-          sys_object_id, sys_descr, brand, pon_type, status, driver
+          sys_object_id, sys_descr, brand, pon_type, status, driver, reseller_id
         )
         VALUES (
-          ${user.tenantId}, ${branchId}, ${b.popId ?? null}, ${b.routerId},
+          ${user.tenantId}, ${branchId}, ${popId}, ${b.routerId},
           ${b.name}, ${b.host}, ${port}, ${commEnc},
           ${b.connectionMethod}, ${b.username ?? null}, ${passEnc},
-          ${b.sysObjectId ?? null}, ${b.sysDescr ?? null}, ${profile.brand}, ${profile.ponType}, ${b.status}, ${b.driver}
+          ${b.sysObjectId ?? null}, ${b.sysDescr ?? null}, ${profile.brand}, ${profile.ponType}, ${b.status}, ${b.driver}, ${asReseller ? user.userId : null}
         )
         RETURNING id, name, brand, pon_type AS "ponType", status`;
 
@@ -1091,10 +1243,10 @@ network.post(
         UPDATE olts
         SET last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${reading.probe.detail ?? "Sync failed"}
         WHERE id = ${row.id}`);
-      return c.json({ ...row, lastSyncStatus: "failed", lastSyncError: reading.probe.detail ?? "Sync failed" }, 201);
+      return c.json({ ...row, lastSyncStatus: "failed", lastSyncError: reading.probe.detail ?? "Sync failed", lastSyncReason: reading.probe.reasonKey ?? null }, 201);
     }
     const res = await tenantTx(sql, user, (tx) => applyOltReading(tx, user.tenantId, access!, reading));
-    return c.json({ ...row, status: res.status, brand: res.brand, found: res.found, lastSyncStatus: res.ok ? "done" : "failed", lastSyncError: res.error }, 201);
+    return c.json({ ...row, status: res.status, brand: res.brand, found: res.found, lastSyncStatus: res.ok ? "done" : "failed", lastSyncError: res.error, lastSyncReason: res.reasonKey }, 201);
   },
 );
 
@@ -1124,6 +1276,11 @@ network.patch(
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       const commEnc = b.community ? encrypt(b.community, dek) : null;
       const passEnc = b.password ? encrypt(b.password, dek) : null;
+      if (isResellerRole(user.role)) {
+        delete b.popId;
+        const [own] = b.routerId ? await tx`SELECT 1 FROM routers WHERE id = ${b.routerId} AND reseller_id = ${user.userId}` : [{}];
+        if (!own) throw new HTTPException(403, { message: "Forbidden: not your MikroTik" });
+      }
       const resetFailures = Boolean(b.community || b.password);
       const r = await tx`
         UPDATE olts
@@ -1164,6 +1321,8 @@ network.post("/olts/:id/test", requirePermission("olt.view"), async (c) => {
     await tx`
       UPDATE olts
       SET status = ${probe.ok ? "online" : "failed"},
+          host = COALESCE(${probe.foundAt?.host ?? null}, host),
+          snmp_port = COALESCE(${probe.foundAt?.port ?? null}, snmp_port),
           sys_object_id = COALESCE(${probe.sysObjectId}, sys_object_id),
           sys_descr = COALESCE(${probe.sysDescr}, sys_descr),
           brand = CASE WHEN ${probe.ok}::boolean THEN ${probe.brand} ELSE brand END,
@@ -1221,8 +1380,10 @@ network.delete("/olts/:id", requirePermission("olt.manage"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const r = await tx`DELETE FROM olts WHERE id = ${id}`;
-    if (!r.count) throw new HTTPException(404, { message: "OLT not found" });
+    const [olt] = await tx<{ name: string }[]>`SELECT name FROM olts WHERE id = ${id}`;
+    if (!olt) throw new HTTPException(404, { message: "OLT not found" });
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "olt", table: "olts", id, name: olt.name, children: [{ table: "olt_onus", column: "olt_id" }] });
+    await tx`DELETE FROM olts WHERE id = ${id}`;
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
       action: "olt.deleted",
@@ -1325,8 +1486,10 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
   const branchScope = getBranchScope(user);
   const isRes = isResellerRole(user.role);
   const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
-    if (isRes) {
+    const [own] = isRes ? await tx`SELECT 1 FROM olts WHERE id = ${oltId} AND reseller_id = ${user.userId}` : [];
+    // Behind its own OLT a reseller sees everything, like the merchant does.
+    const { ownerIds, subOnly } = own ? { ownerIds: null, subOnly: false } : await getResellerScopeIds(tx, user);
+    if (isRes && !own) {
       const [rp] = await tx<{ allowed_olt_ids: string[] | null }[]>`
         SELECT allowed_olt_ids FROM reseller_profiles WHERE user_id = ${user.userId}`;
       if (!(rp?.allowed_olt_ids ?? []).includes(oltId)) {
@@ -1352,17 +1515,23 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
              COUNT(*) FILTER (WHERE COALESCE(is_extra_user, false) = false)::int AS "activeCount"
       FROM olt_onus WHERE olt_id = ${oltId}`;
 
+    const users = await listOnuUsers(tx, { oltId }, { branchId: branchScope, ownerIds, subOnly });
+    const withUsers = [...users.keys()];
+    const withClient = withUsers.filter((id) => users.get(id)!.some((u) => u.clientId));
+    const needle = q.toLowerCase();
+    const found = withUsers.filter((id) => needle && users.get(id)!.some((u) =>
+      [u.pppoeUsername, u.clientName, u.clientCode, u.ipAddress].some((v) => v?.toLowerCase().includes(needle))));
+
     const rows = await tx<Record<string, unknown>[]>`
       SELECT o.id, o.pon_port AS "ponPort", o.onu_index AS "onuIndex", o.mac_address AS "macAddress",
-             o.serial_number AS "serialNumber", COALESCE(o.vendor, 'Unknown') AS vendor, o.vlan,
-             COALESCE(host(os.assigned_ip), o.ip_address::text) AS "ipAddress",
+             o.serial_number AS "serialNumber", COALESCE(NULLIF(o.vendor, 'Unknown'), mac_vendor(o.mac_address), 'Unknown') AS vendor, o.vlan,
+             o.ip_address AS "ipAddress",
              o.status, o.rx_power_dbm AS "rxPowerDbm", o.tx_power_dbm AS "txPowerDbm",
              o.weak_signal AS "weakSignal",
              COALESCE(o.distance_m, o.distance_meters) AS "distanceMeters",
              o.voltage_v AS "voltageV", o.temperature_c AS "temperatureC",
              o.onu_model AS "onuModel",
-             COALESCE(cl.last_caller_id_mac, o.router_mac) AS "routerMac",
-             COALESCE(cl.router_mac_vendor, o.router_vendor) AS "routerVendor",
+             o.router_mac AS "routerMac", mac_vendor(o.router_mac) AS "routerVendor",
              COALESCE(o.match_source, CASE WHEN o.client_id IS NOT NULL THEN 'manual' ELSE 'unmatched' END) AS "matchSource",
              COALESCE(o.offline_reason, o.last_down_cause) AS "offlineReason",
              COALESCE(o.is_extra_user, false) AS "isExtraUser",
@@ -1374,20 +1543,17 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
              cl.pppoe_username AS "pppoeUsername"
       FROM olt_onus o
       LEFT JOIN clients cl ON cl.id = o.client_id
-      LEFT JOIN LATERAL (
-        SELECT assigned_ip FROM open_sessions WHERE client_id = cl.id ORDER BY last_seen_at DESC LIMIT 1
-      ) os ON true
       WHERE o.olt_id = ${oltId}
-        AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope} OR o.client_id IS NULL)
-        AND (${ownerIds}::uuid[] IS NULL OR (o.client_id IS NOT NULL AND (cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))))
+        AND (${branchScope}::uuid IS NULL OR cl.branch_id = ${branchScope} OR o.client_id IS NULL OR o.id = ANY(${withUsers}::uuid[]))
+        AND (${ownerIds}::uuid[] IS NULL OR o.id = ANY(${withUsers}::uuid[]) OR (o.client_id IS NOT NULL AND (cl.sub_reseller_id = ANY(${ownerIds}::uuid[]) OR (NOT ${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[])) OR (${subOnly}::boolean AND cl.reseller_id = ANY(${ownerIds}::uuid[]) AND cl.sub_reseller_id IS NULL))))
         AND (${matched ?? null}::text IS NULL
-             OR (${matched ?? ""} = 'true' AND o.client_id IS NOT NULL)
-             OR (${matched ?? ""} = 'false' AND o.client_id IS NULL))
+             OR (${matched ?? ""} = 'true') = (o.client_id IS NOT NULL OR o.id = ANY(${withClient}::uuid[])))
         AND (${extra ?? null}::text IS NULL
              OR (${extra ?? ""} = 'true' AND COALESCE(o.is_extra_user, false) = true)
              OR (${extra ?? ""} = 'false' AND COALESCE(o.is_extra_user, false) = false))
         AND (
           ${like}::text IS NULL
+          OR o.id = ANY(${found}::uuid[])
           OR o.pon_port ILIKE ${like}
           OR COALESCE(o.mac_address, '') ILIKE ${like}
           OR COALESCE(o.router_mac, '') ILIKE ${like}
@@ -1401,7 +1567,8 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
         )
       ORDER BY o.pon_port, o.onu_index`;
     const mapped = rows.map((r) => ({
-      ...r,
+      ...withOnuUsers(r, users.get(r["id"] as string) ?? []),
+      ...(ownerIds ? { cpeMacs: (users.get(r["id"] as string) ?? []).map((u) => u.routerMac).filter(Boolean) } : {}),
       runState: oltUnreachable ? "unknown" : r["status"] === "online" ? "online" : "offline",
       downCause: oltUnreachable ? "olt_pop_down" : (r["lastDownCause"] ?? null),
     }));
@@ -1412,8 +1579,8 @@ network.get("/olts/:id/onus", requirePermission("olt.view"), async (c) => {
       lastSuccessfulSyncAt: lastOk,
       syncIntervalMin: syncMin,
       writeVerified: Boolean(olt?.write_verified),
-      extraCount: cnt?.extraCount ?? 0,
-      activeCount: cnt?.activeCount ?? 0,
+      extraCount: ownerIds ? 0 : (cnt?.extraCount ?? 0),
+      activeCount: ownerIds ? withUsers.length : (cnt?.activeCount ?? 0),
     };
   });
   return c.json(result);
@@ -1428,6 +1595,7 @@ network.post(
     const onuId = c.req.param("onuId");
     const { clientId } = c.req.valid("json");
     await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientInScope(tx, user, clientId);
       await tx`UPDATE olt_onus SET client_id = ${clientId}, match_source = 'manual', updated_at = now() WHERE id = ${onuId}`;
       await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "onu.linked", entity: "olt_onu", entityId: onuId, diff: { clientId } });
     });
@@ -1453,41 +1621,99 @@ network.post(
     const user = c.get("user");
     const onuId = c.req.param("onuId");
     const { action } = c.req.valid("json");
-    const out = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const [row] = await tx<{
-        id: string;
-        olt_id: string;
-        olt_name: string;
-        brand: string;
-        write_verified: boolean;
-        pon_port: string;
-        onu_index: number;
-      }[]>`
-        SELECT u.id, u.olt_id, o.name AS olt_name, o.brand, COALESCE(o.write_verified, false) AS write_verified, u.pon_port, u.onu_index
-        FROM olt_onus u
-        JOIN olts o ON o.id = u.olt_id
-        WHERE u.id = ${onuId}`;
-      if (!row) throw new HTTPException(404, { message: "ONU not found" });
-      if (!row.write_verified) {
-        throw new HTTPException(400, {
-          message: `Unverified OLT vendor (${row.brand}): ONU ${action} is disabled until verified on real hardware`,
-        });
-      }
-      if (action === "disable" || action === "enable") {
-        await tx`UPDATE olt_onus SET disabled_on_olt = ${action === "disable"}, updated_at = now() WHERE id = ${onuId}`;
-      }
+    const { sql, kek } = c.get("deps");
+    const { onu, access } = await tenantTx(sql, user, async (tx) => {
+      const found = await loadOnuInfo(tx, user, onuId);
+      // A restart cuts everyone behind the ONU, so the client it is linked to must be this user's own.
+      if (found.linkedClientId) await assertClientInScope(tx, user, found.linkedClientId);
+      return { onu: found, access: (await loadOltAccess(tx, user.tenantId, kek, found.oltId))[0] };
+    });
+    // Only a restart has a known command. Turning ONUs on and off is refused rather than faked.
+    const failure = action !== "reboot" || !access
+      ? "onu_reboot_unsupported"
+      : await rebootOnu(access, onu.driver, onu);
+    await tenantTx(sql, user, async (tx) => {
+      if (!failure) await tx`UPDATE olts SET write_verified = true WHERE id = ${onu.oltId} AND write_verified IS NOT TRUE`;
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
-        action: `onu.${action}`,
+        action: failure ? `onu.${action}_failed` : `onu.${action}`,
         entity: "olt_onu",
         entityId: onuId,
-        diff: { oltId: row.olt_id, oltName: row.olt_name, ponPort: row.pon_port, onuIndex: row.onu_index },
+        diff: { oltId: onu.oltId, oltName: onu.oltName, ponPort: onu.ponPort, onuIndex: onu.onuIndex, clientId: onu.clientId, ...(failure ? { reasonKey: failure } : {}) },
       });
-      return { ok: true, action };
     });
-    return c.json(out);
+    if (failure) {
+      const status = failure === "onu_reboot_unsupported" ? 400 : failure === "olt_unreachable" ? 502 : 409;
+      return c.json({ title: `ONU ${action} was not done: ${failure}`, code: failure }, status);
+    }
+    return c.json({ ok: true, action });
   },
 );
+
+/** Puts the PPPoE users behind an ONU on its row; the first one fills the row's own client columns. */
+function withOnuUsers<T extends Record<string, unknown>>(row: T, users: OnuUser[]) {
+  const main = users[0];
+  if (!main) return { ...row, users };
+  return {
+    ...row,
+    users,
+    clientAddress: main.clientId === row["clientId"] ? row["clientAddress"] : null,
+    clientId: main.clientId,
+    clientName: main.clientName,
+    clientCode: main.clientCode,
+    pppoeUsername: main.pppoeUsername,
+    ipAddress: main.ipAddress ?? row["ipAddress"],
+    routerMac: main.routerMac ?? row["routerMac"],
+    routerVendor: main.routerMac ? main.routerVendor : row["routerVendor"],
+    matchSource: main.clientId && row["clientId"] === main.clientId ? row["matchSource"] : main.clientId ? "caller_id_mac" : "unmatched",
+  };
+}
+
+/** One ONU with everything the OLT gave, if this user may see its client. */
+async function loadOnuInfo(tx: Tx, user: AuthUser, onuId: string) {
+  if (!z.string().uuid().safeParse(onuId).success) throw new HTTPException(404, { message: "ONU not found" });
+  const [row] = await tx<{
+    id: string; oltId: string; oltName: string; oltStatus: string; ponType: string; driver: string | null;
+    ponPort: string; onuIndex: number; macAddress: string | null; status: string; lastDownCause: string | null;
+    clientId: string | null; [key: string]: unknown;
+  }[]>`
+    SELECT u.id, u.olt_id AS "oltId", o.name AS "oltName", o.status AS "oltStatus", o.pon_type AS "ponType",
+           COALESCE(NULLIF(o.driver, 'auto'), o.detected_driver) AS driver, o.reseller_id AS "oltOwnerId",
+           u.pon_port AS "ponPort", u.onu_index AS "onuIndex", u.mac_address AS "macAddress", u.serial_number AS "serialNumber",
+           COALESCE(NULLIF(u.vendor, 'Unknown'), mac_vendor(u.mac_address)) AS vendor, u.vlan, u.status,
+           u.ip_address AS "ipAddress", u.router_mac AS "routerMac", mac_vendor(u.router_mac) AS "routerVendor",
+           u.rx_power_dbm AS "rxPowerDbm", u.tx_power_dbm AS "txPowerDbm",
+           u.voltage_v::float AS "voltageV", u.temperature_c::float AS "temperatureC",
+           COALESCE(u.distance_m, u.distance_meters) AS "distanceMeters",
+           u.offline_reason AS "offlineReason", u.last_down_cause AS "lastDownCause",
+           u.created_at AS "createdAt", COALESCE(u.last_synced_at, u.updated_at) AS "lastSyncedAt",
+           u.client_id AS "clientId", cl.name AS "clientName", cl.code AS "clientCode", cl.pppoe_username::text AS "pppoeUsername"
+    FROM olt_onus u
+    JOIN olts o ON o.id = u.olt_id
+    LEFT JOIN clients cl ON cl.id = u.client_id
+    WHERE u.id = ${onuId}`;
+  if (!row) throw new HTTPException(404, { message: "ONU not found" });
+  const ownOlt = isResellerRole(user.role) && row["oltOwnerId"] === user.userId;
+  const { ownerIds, subOnly } = ownOlt ? { ownerIds: null, subOnly: false } : await getResellerScopeIds(tx, user);
+  const users = (await listOnuUsers(tx, { onuId }, { branchId: getBranchScope(user), ownerIds, subOnly })).get(onuId) ?? [];
+  const shown = { ...withOnuUsers(row, users), linkedClientId: row.clientId };
+  if (ownOlt) return shown;
+  if (shown.clientId) await assertClientInScope(tx, user, shown.clientId);
+  else if (isResellerRole(user.role)) throw new HTTPException(404, { message: "ONU not found" });
+  return shown;
+}
+
+network.get("/olts/onus/:onuId", requirePermission("olt.view"), async (c) => {
+  const user = c.get("user");
+  const { oltStatus, status, lastDownCause, driver, linkedClientId: _linked, ...onu } = await tenantTx(c.get("deps").sql, user, (tx) => loadOnuInfo(tx, user, c.req.param("onuId")));
+  const known = oltStatus === "online";
+  return c.json({
+    ...onu,
+    runState: !known ? "unknown" : status === "online" ? "online" : "offline",
+    downCause: known ? lastDownCause : "olt_pop_down",
+    canReboot: canRebootOnu(driver) && user.permissions.has("olt.onu_control"),
+  });
+});
 
 network.get("/olts/onus/:onuId/history", requirePermission("olt.view"), async (c) => {
   const onuId = c.req.param("onuId");
@@ -1566,14 +1792,26 @@ network.get("/ip-logs/live", requirePermission("iplog.view"), async (c) => {
 network.get("/ip-logs/history", requirePermission("iplog.view"), async (c) => {
   const user = c.get("user");
   const page = Math.max(1, Number(c.req.query("page") ?? 1) || 1);
-  const pageSize = Math.min(100, Math.max(1, Number(c.req.query("pageSize") ?? 25) || 25));
+  const pageSize = pageSizeOf(c.req.query("pageSize"), 25);
+  const order = orderBy({
+    pppoe: "lower(e.pppoe_username)",
+    name: "lower(cl.name)",
+    ip: "e.assigned_ip::inet",
+    publicIp: "e.public_ip::inet",
+    mac: "upper(e.mac_address)",
+    router: "lower(COALESCE(e.router_name, r.name))",
+    olt: "lower(COALESCE(e.olt_name, o.name))",
+    started: "e.started_at",
+    ended: "e.ended_at",
+    duration: "(e.ended_at - e.started_at)",
+  }, c.req.query("sort"), c.req.query("dir"), "e.ended_at DESC, e.id");
   const routerId = c.req.query("routerId") || null;
   const oltId = c.req.query("oltId") || null;
   const from = c.req.query("from") || null;
   const to = c.req.query("to") || null;
   const q = c.req.query("q") || null;
   const data = await tenantTx(c.get("deps").sql, user, (tx) =>
-    listIpLogHistory(tx, user.tenantId, { q, routerId, oltId, from, to, page, pageSize }),
+    listIpLogHistory(tx, user.tenantId, { q, routerId, oltId, from, to, page, pageSize, orderBy: order }),
   );
   return c.json(data);
 });
@@ -1654,10 +1892,12 @@ network.get("/network-diagram", requirePermission("olt.view"), async (c) => {
       oltId: string;
       ponPort: string;
       onlineCount: number;
+      unknownCount: number;
       totalCount: number;
     }[]>`
       SELECT olt_id AS "oltId", pon_port AS "ponPort",
              COUNT(*) FILTER (WHERE status = 'online')::int AS "onlineCount",
+             COUNT(*) FILTER (WHERE status = 'unknown')::int AS "unknownCount",
              COUNT(*)::int AS "totalCount"
       FROM olt_onus
       GROUP BY olt_id, pon_port
@@ -1677,12 +1917,12 @@ network.get("/network-diagram", requirePermission("olt.view"), async (c) => {
       WHERE state IN ('active', 'acknowledged') AND alert_type IN ('fiber_cut', 'olt_down', 'login_failed') AND olt_id IS NOT NULL
       ORDER BY started_at DESC LIMIT 30`;
 
-    const ponByOlt = new Map<string, { ponPort: string; onlineCount: number; totalCount: number; capacity: number }[]>();
+    const ponByOlt = new Map<string, { ponPort: string; onlineCount: number; unknownCount: number; totalCount: number; capacity: number }[]>();
     for (const p of ponAggs) {
       const olt = olts.find((o) => o.id === p.oltId);
       const cap = olt?.ponType === "gpon" ? 128 : 64;
       const arr = ponByOlt.get(p.oltId) ?? [];
-      arr.push({ ponPort: p.ponPort, onlineCount: p.onlineCount, totalCount: p.totalCount, capacity: cap });
+      arr.push({ ponPort: p.ponPort, onlineCount: p.onlineCount, unknownCount: p.unknownCount, totalCount: p.totalCount, capacity: cap });
       ponByOlt.set(p.oltId, arr);
     }
 
@@ -1692,6 +1932,7 @@ network.get("/network-diagram", requirePermission("olt.view"), async (c) => {
         ...o,
         ponPorts,
         onlineOnus: ponPorts.reduce((s, p) => s + p.onlineCount, 0),
+        unknownOnus: ponPorts.reduce((s, p) => s + p.unknownCount, 0),
         totalOnus: ponPorts.reduce((s, p) => s + p.totalCount, 0),
       };
     });
@@ -1700,11 +1941,13 @@ network.get("/network-diagram", requirePermission("olt.view"), async (c) => {
       const rOlts = enrichedOlts.filter((o) => o.routerId === r.id);
       const onlineOnus = rOlts.reduce((s, o) => s + o.onlineOnus, 0);
       const totalOnus = rOlts.reduce((s, o) => s + o.totalOnus, 0);
+      const unknownOnus = rOlts.reduce((s, o) => s + o.unknownOnus, 0);
       return {
         ...r,
         oltCount: rOlts.length,
         onlineOnus,
-        offlineOnus: Math.max(0, totalOnus - onlineOnus),
+        unknownOnus,
+        offlineOnus: Math.max(0, totalOnus - onlineOnus - unknownOnus),
       };
     });
 
@@ -1766,10 +2009,10 @@ network.get("/network-diagram/search", requirePermission("olt.view"), async (c) 
              cl.pppoe_username::text AS "pppoeUsername"
       FROM olt_onus u
       JOIN olts o ON o.id = u.olt_id
-      JOIN clients cl ON cl.id = u.client_id
+      JOIN clients cl ON cl.id = u.client_id OR upper(cl.last_caller_id_mac) = ANY(u.cpe_macs)
       WHERE cl.deleted_at IS NULL
         AND LOWER(cl.pppoe_username::text) = LOWER(${q})
-      LIMIT 1`;
+      ORDER BY (upper(cl.last_caller_id_mac) = ANY(u.cpe_macs)) DESC NULLS LAST LIMIT 1`;
     if (onu) return { kind: "pppoe" as const, ...onu };
 
     // 2. OLT name search
@@ -1795,7 +2038,7 @@ network.get("/network-diagram/search", requirePermission("olt.view"), async (c) 
              cl.pppoe_username::text AS "pppoeUsername"
       FROM olt_onus u
       JOIN olts o ON o.id = u.olt_id
-      JOIN clients cl ON cl.id = u.client_id
+      JOIN clients cl ON cl.id = u.client_id OR upper(cl.last_caller_id_mac) = ANY(u.cpe_macs)
       WHERE cl.deleted_at IS NULL
         AND cl.pppoe_username::text ILIKE ${`%${q}%`}
       ORDER BY u.updated_at DESC LIMIT 1`;

@@ -47,3 +47,32 @@ export function matchTransfer(t: IncomingTransfer, candidates: MatchCandidate[])
   if (hits.length > 1) return { kind: "unmatched", reason: "ambiguous", step: "amount" };
   return { kind: "unmatched", reason: "no_candidate", step: "none" };
 }
+
+export type ReferenceMatch =
+  | { kind: "matched"; clientId: string; by: "username" }
+  | { kind: "unmatched"; reason: "no_reference" | "no_candidate" | "ambiguous"; step: "username" };
+
+/**
+ * Send Money rule: only the reference (PPPoE username or Client ID) identifies the client.
+ * A missing or wrong reference is never guessed from the phone number or the amount.
+ */
+export function matchByReference(
+  reference: string | null | undefined,
+  candidates: { clientId: string; pppoeUsername: string | null; code: string | null }[],
+): ReferenceMatch {
+  const ref = reference?.trim().toLowerCase();
+  if (!ref) return { kind: "unmatched", reason: "no_reference", step: "username" };
+  const hits = new Set(
+    candidates.filter((c) => c.pppoeUsername?.toLowerCase() === ref || c.code?.toLowerCase() === ref).map((c) => c.clientId),
+  );
+  if (hits.size === 1) return { kind: "matched", clientId: [...hits][0]!, by: "username" };
+  return { kind: "unmatched", reason: hits.size > 1 ? "ambiguous" : "no_candidate", step: "username" };
+}
+
+/** Send Money above this many monthly bills is never credited without a staff member. */
+export const AUTO_CREDIT_MAX_BILLS = 3;
+
+/** `recentPaisa` = already credited automatically in the last 24 hours, so splitting a transfer does not help. */
+export function exceedsAutoCreditLimit(amountPaisa: number, monthlyBillPaisa: number, recentPaisa = 0): boolean {
+  return amountPaisa + recentPaisa > monthlyBillPaisa * AUTO_CREDIT_MAX_BILLS;
+}

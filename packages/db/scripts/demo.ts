@@ -116,8 +116,17 @@ function serveBuilt() {
     if (existsSync(path) && statSync(path).isDirectory()) path = join(path, "index.html");
     const found = path.startsWith(out + sep) && existsSync(path);
     const file = found ? path : join(out, "404.html");
-    res.writeHead(found ? 200 : 404, { "content-type": types[extname(file)] ?? "application/octet-stream" });
-    createReadStream(file).pipe(res);
+    // Files can vanish while the web app is being rebuilt: answer, and keep the database and API running.
+    const stream = createReadStream(file);
+    stream.once("open", () => {
+      res.writeHead(found ? 200 : 404, { "content-type": types[extname(file)] ?? "application/octet-stream" });
+      stream.pipe(res);
+    });
+    stream.on("error", () => {
+      if (res.headersSent) { res.destroy(); return; }
+      res.writeHead(503, { "content-type": "text/plain", "retry-after": "30" });
+      res.end("The web app is being rebuilt. Try again in a minute.");
+    });
   }).listen(3000, "localhost");
 }
 

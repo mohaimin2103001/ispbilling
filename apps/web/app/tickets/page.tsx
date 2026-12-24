@@ -1,10 +1,14 @@
 "use client";
+import { readyName } from "../../lib/readyNames";
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
 import { DateInput } from "../../components/DateInput";
 import { PasswordInput } from "../../components/PasswordInput";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
+import { activityText } from "../../lib/activityText";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import {
   formatDateTime,
   formatDisplayDate,
@@ -13,8 +17,9 @@ import {
   formatPriorityLabel,
   formatStatusLabel,
 } from "../../lib/format";
-import { t, type Lang } from "../../lib/i18n";
+import { t, tf, type Lang } from "../../lib/i18n";
 import { useApi } from "../../lib/useApi";
+import { TableBox } from "../../components/TableBox";
 
 interface Ticket {
   id: string;
@@ -208,6 +213,7 @@ export default function TicketsPage() {
   const [ccPppoePass, setCcPppoePass] = useState("");
   const [ccPkgId, setCcPkgId] = useState("");
   const [ccRouterId, setCcRouterId] = useState("");
+  const [ccConnected, setCcConnected] = useState(() => new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 10));
   const [ccExpireDate, setCcExpireDate] = useState(() => {
     const d = new Date();
     d.setDate(d.getDate() + 30);
@@ -278,7 +284,7 @@ export default function TicketsPage() {
         setQ((prev) => prev.trim() ? prev : r.client.pppoeUsername);
       }
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -388,7 +394,7 @@ export default function TicketsPage() {
       setClientLookup(null);
       reload();
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -403,7 +409,7 @@ export default function TicketsPage() {
       reload();
       if (detailTk?.id === tk.id) void openDetailDrawer({ ...tk, status: nextStatus });
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -420,7 +426,7 @@ export default function TicketsPage() {
       setDetailTk(null);
       reload();
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -460,7 +466,7 @@ export default function TicketsPage() {
       setDetailFull(full);
       reload();
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -492,7 +498,7 @@ export default function TicketsPage() {
       setDetailTk(null);
       reload();
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     } finally {
       setDetailSaving(false);
     }
@@ -533,7 +539,7 @@ export default function TicketsPage() {
       topics.reload();
       setMsg(t(lang, "savedMsg"));
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -557,7 +563,7 @@ export default function TicketsPage() {
       setFieldTarget(null);
       reload();
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -573,6 +579,7 @@ export default function TicketsPage() {
           packageId: ccPkgId,
           ...(ccRouterId ? { routerId: ccRouterId } : {}),
           expireDate: ccExpireDate,
+          connectionDate: ccConnected,
         },
       });
       setMsg(`${createClientTk.ticketNo}: ${t(lang, "savedMsg")}`);
@@ -581,7 +588,7 @@ export default function TicketsPage() {
       setCcPppoePass("");
       reload();
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -592,7 +599,7 @@ export default function TicketsPage() {
       setMsg(`${tk.ticketNo}: ${t(lang, "deletedMsg")}`);
       reload();
     } catch (ex) {
-      setMsg(`${t(lang, "failedLabel")}: ${(ex as Error).message}`);
+      setMsg(`${t(lang, "failedLabel")}: ${errText(lang, ex)}`);
     }
   }
 
@@ -629,6 +636,7 @@ export default function TicketsPage() {
             {t(lang, "ticketTopicsManageBtn")}
           </button>
         </div>
+        {(me?.role === "merchant" || me?.permissions.includes("tickets.manage")) && <SectionTrash section="tickets" lang={lang} onRestored={reload} />}
       </div>
 
       {/* Create Ticket Modal / Drawer (5.4: never sits open in the middle of page) */}
@@ -681,7 +689,7 @@ export default function TicketsPage() {
             <div style={{ display: "grid", gridTemplateColumns: "minmax(180px, 1fr) minmax(200px, 1fr) auto", gap: 10, alignItems: "end" }}>
               <label className="wiz-field">
                 <span>{t(lang, "clientSearchPlaceholder")}</span>
-                <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={t(lang, "clientSearchPlaceholder")} />
+                <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t(lang, "clientSearchPlaceholder")} />
               </label>
               <label className="wiz-field">
                 <span>{t(lang, "selectClientLabel")} *</span>
@@ -701,7 +709,7 @@ export default function TicketsPage() {
                   <span>{clientLookup.client.packageName} · {t(lang, "dueBucketLabel")}: {formatMoney(clientLookup.client.duePaisa, lang)} · {t(lang, "advanceBucketLabel")}: {formatMoney(clientLookup.client.advancePaisa, lang)}</span>
                 </div>
                 <div style={{ color: "var(--muted)", marginTop: 4 }}>
-                  {t(lang, "recent30DaysHistory")}: {formatNum(clientLookup.recentPayments.length, lang)} payments · {formatNum(clientLookup.recentTickets.length, lang)} tickets
+                  {t(lang, "recent30DaysHistory")}: {tf(lang, "lg_payTickets", { p: formatNum(clientLookup.recentPayments.length, lang), k: formatNum(clientLookup.recentTickets.length, lang) })}
                 </div>
               </div>
             )}
@@ -749,7 +757,7 @@ export default function TicketsPage() {
             <select name="topicId" required value={selectedTopicId} onChange={(e) => setSelectedTopicId(e.target.value)}>
               <option value="">{t(lang, "selectShort")}</option>
               {(topics.data?.items ?? []).map((tp) => (
-                <option key={tp.id} value={tp.id}>{tp.name} · {formatNum(tp.slaHours, lang)}{t(lang, "hoursUnit")} ({tp.team})</option>
+                <option key={tp.id} value={tp.id}>{readyName(tp.name, lang)} · {formatNum(tp.slaHours, lang)}{t(lang, "hoursUnit")}</option>
               ))}
             </select>
           </label>
@@ -863,7 +871,7 @@ export default function TicketsPage() {
           </button>
         ))}
 
-        <input value={searchQ} onChange={(e) => setSearchQ(e.target.value)} placeholder={t(lang, "clientSearchPlaceholder")} style={{ minWidth: 160 }} />
+        <input type="search" value={searchQ} onChange={(e) => setSearchQ(e.target.value)} placeholder={t(lang, "clientSearchPlaceholder")} style={{ minWidth: 160 }} />
         <select value={priorityFilter} onChange={(e) => setPriorityFilter(e.target.value)}>
           <option value="">{t(lang, "ticketPriorityLabel")}: {t(lang, "allStatus")}</option>
           <option value="low">{formatPriorityLabel("low", lang)}</option>
@@ -879,7 +887,7 @@ export default function TicketsPage() {
         </select>
         <select value={topicFilter} onChange={(e) => setTopicFilter(e.target.value)}>
           <option value="">{t(lang, "topicLabel")}: {t(lang, "allStatus")}</option>
-          {(topics.data?.items ?? []).map((tp) => <option key={tp.id} value={tp.id}>{tp.name}</option>)}
+          {(topics.data?.items ?? []).map((tp) => <option key={tp.id} value={tp.id}>{readyName(tp.name, lang)}</option>)}
         </select>
         <select value={assigneeFilter} onChange={(e) => setAssigneeFilter(e.target.value)}>
           <option value="">{t(lang, "assignedToLabel")}: {t(lang, "allStatus")}</option>
@@ -888,7 +896,7 @@ export default function TicketsPage() {
       </div>
 
       {/* Ticket List Table */}
-      <div className="table-wrap">
+      <TableBox>
         <table>
           <thead>
             <tr>
@@ -929,7 +937,7 @@ export default function TicketsPage() {
                   )}
                 </td>
                 <td>
-                  <div>{tk.topic}</div>
+                  <div>{readyName(tk.topic, lang)}</div>
                   {tk.team && <div style={{ fontSize: 11, color: "var(--muted)" }}>{tk.team}</div>}
                 </td>
                 <td>
@@ -994,7 +1002,7 @@ export default function TicketsPage() {
             {(data?.items ?? []).length === 0 && <tr><td colSpan={10} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
           </tbody>
         </table>
-      </div>
+      </TableBox>
 
       {/* Topics & SLA Manager Modal */}
       {topicModalOpen && (
@@ -1004,13 +1012,13 @@ export default function TicketsPage() {
               <h3 style={{ margin: 0 }}>{t(lang, "ticketTopicsManageBtn")}</h3>
               <button type="button" className="sc-btn" onClick={() => { setTopicModalOpen(false); setEditTopicId(null); }} aria-label={t(lang, "cancel")}>×</button>
             </div>
-            <div className="table-wrap" style={{ marginBottom: 12 }}>
+            <TableBox style={{ marginBottom: 12 }}>
               <table>
                 <thead><tr><th>{t(lang, "nameCol")}</th><th>{t(lang, "teamLabel")}</th><th>SLA</th><th></th></tr></thead>
                 <tbody>
                   {(topics.data?.items ?? []).map((tp) => (
                     <tr key={tp.id}>
-                      <td>{tp.name}</td>
+                      <td>{readyName(tp.name, lang)}</td>
                       <td>{tp.team}</td>
                       <td>{formatNum(tp.slaHours, lang)} {t(lang, "hoursUnit")}</td>
                       <td>
@@ -1027,23 +1035,23 @@ export default function TicketsPage() {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
             <form className="form" onSubmit={submitTopicForm}>
               <label>{t(lang, "nameCol")} *<input required value={newTopicName} onChange={(e) => setNewTopicName(e.target.value)} /></label>
               <div className="wiz-grid">
                 <label>{t(lang, "teamLabel")}
                   <select value={newTopicTeam} onChange={(e) => setNewTopicTeam(e.target.value)}>
-                    <option value="support">support</option>
-                    <option value="field">field</option>
-                    <option value="billing">billing</option>
-                    <option value="noc">noc</option>
+                    <option value="support">{t(lang, "lg_support")}</option>
+                    <option value="field">{t(lang, "lg_field")}</option>
+                    <option value="billing">{t(lang, "lg_billing")}</option>
+                    <option value="noc">NOC</option>
                   </select>
                 </label>
                 <label>SLA ({t(lang, "hoursUnit")})<input type="number" min={1} value={newTopicSla} onChange={(e) => setNewTopicSla(e.target.value)} /></label>
               </div>
               <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
                 <input type="checkbox" checked={newTopicIsConn} onChange={(e) => setNewTopicIsConn(e.target.checked)} style={{ width: "auto" }} />
-                <span>New Connection Workflow</span>
+                <span>{t(lang, "lg_newConn")}</span>
               </label>
               <label>{t(lang, "checklistStepsLabel")}<textarea rows={3} value={newTopicSteps} onChange={(e) => setNewTopicSteps(e.target.value)} /></label>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 8 }}>
@@ -1141,7 +1149,8 @@ export default function TicketsPage() {
                     {(routers.data?.items ?? []).map((rt) => <option key={rt.id} value={rt.id}>{rt.name}</option>)}
                   </select>
                 </label>
-                <label>{t(lang, "expireDate")}<DateInput required value={ccExpireDate} onChange={setCcExpireDate} /></label>
+                <label>{t(lang, "cd_label")} *<DateInput required value={ccConnected} onChange={setCcConnected} /></label>
+              <label>{t(lang, "expireDate")} *<DateInput required value={ccExpireDate} onChange={setCcExpireDate} /></label>
               </div>
               <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 8 }}>
                 <button type="button" className="sc-btn" onClick={() => setCreateClientTk(null)}>{t(lang, "cancel")}</button>
@@ -1157,7 +1166,7 @@ export default function TicketsPage() {
         <div className="modal-backdrop">
           <div className="modal-card" style={{ width: "min(680px, 96vw)", maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-              <h3 style={{ margin: 0 }}>{detailTk.ticketNo} · {detailTk.topic} ({formatStatusLabel(detailTk.status, lang)})</h3>
+              <h3 style={{ margin: 0 }}>{detailTk.ticketNo} · {readyName(detailTk.topic, lang)} ({formatStatusLabel(detailTk.status, lang)})</h3>
               <button type="button" className="sc-btn" onClick={() => setDetailTk(null)} aria-label={t(lang, "cancel")}>×</button>
             </div>
 
@@ -1193,7 +1202,7 @@ export default function TicketsPage() {
                     {detailTk.checklistSteps!.map((stepLabel, idx) => (
                       <label key={idx} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
                         <input type="checkbox" checked={Boolean(detailProgress[idx])} onChange={(e) => setDetailProgress((prev) => prev.map((v, i) => (i === idx ? e.target.checked : v)))} style={{ width: "auto" }} />
-                        <span>{stepLabel}</span>
+                        <span>{readyName(stepLabel, lang)}</span>
                       </label>
                     ))}
                   </div>
@@ -1274,7 +1283,7 @@ export default function TicketsPage() {
                 <strong style={{ fontSize: 12.5 }}>{t(lang, "ticketActivityTitle")}</strong>
                 <div style={{ display: "grid", gap: 4, marginTop: 6, fontSize: 11.5, color: "var(--muted)" }}>
                   {detailFull!.activityLog.map((a) => (
-                    <div key={a.id}>{formatDateTime(a.at, lang)} · {a.actorName ?? "System"} · {a.action}</div>
+                    <div key={a.id}>{formatDateTime(a.at, lang)} · {a.actorName ?? t(lang, "systemLabel")} · {activityText(a.action, lang)}</div>
                   ))}
                 </div>
               </div>

@@ -9,12 +9,13 @@ import { allocateClientCode, resolveOwnerPromiseDays } from "./client-code.js";
 import { resolveDefaultBranchId } from "./hierarchy.js";
 import { resolveSessionSnapshot } from "./ip-logs.js";
 import { appendActivity } from "./ledger.js";
+import { markRouterClientsUnknown } from "./live-status.js";
 import { closeOpenSession, type OpenSessionRow } from "./online-sessions.js";
 import { RouterOsError, withRouterOs, type RouterConnectOpts } from "./routeros-api.js";
 import { unwrapDekFromMaster } from "./seed-helpers.js";
 import type { Tx } from "./tenant.js";
 
-async function getRouterOpts(tx: Tx, tenantId: string, routerId: string, kek: Buffer): Promise<RouterConnectOpts> {
+export async function getRouterOpts(tx: Tx, tenantId: string, routerId: string, kek: Buffer): Promise<RouterConnectOpts> {
   const [r] = await tx<{
     host: string;
     api_port: number;
@@ -119,6 +120,7 @@ export async function testLiveRouterConnection(tx: Tx, tenantId: string, routerI
       UPDATE routers SET status = 'failed', poll_reachable = false, last_test_reason = ${classified.reasonKey},
              last_poll_error = ${classified.reasonText}
       WHERE id = ${routerId}`;
+    await markRouterClientsUnknown(tx, tenantId, routerId);
     await raiseOrUpdateNetworkAlert(tx, {
       tenantId,
       category: "mikrotik",
@@ -172,7 +174,9 @@ export async function fetchRouterProfilesLive(tx: Tx, tenantId: string, routerId
   const linkedMap = new Map(linkedRows.map((r) => [r.profile_name, { aliasName: r.pkg_name, priceTaka: Math.round(Number(r.price_paisa) / 100) }]));
 
   const swPackages = await tx<{ id: string; name: string; mikrotik_profile: string }[]>`
-    SELECT id, name, mikrotik_profile FROM packages WHERE tenant_id = ${tenantId} AND active = true`;
+    SELECT id, name, mikrotik_profile FROM packages
+    WHERE tenant_id = ${tenantId} AND active = true
+      AND reseller_id IS NOT DISTINCT FROM (SELECT reseller_id FROM routers WHERE id = ${routerId})`;
 
   const routerSet = new Set(routerProfiles.map((p) => p["name"]).filter((x): x is string => Boolean(x)));
   const swSet = new Set(swPackages.map((p) => p.mikrotik_profile));
@@ -213,8 +217,13 @@ export async function selectivePackageSyncLive(
   selected: { profileName: string; aliasName?: string; pricePaisa: number; realSpeedMbps?: number; displaySpeedMbps?: number }[],
 ) {
   const imported: { profileName: string; aliasName: string; packageId: string }[] = [];
+  const [router] = await tx<{ name: string; reseller_id: string | null }[]>`SELECT name, reseller_id FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  const ownerId = router?.reseller_id ?? null;
   for (const s of selected) {
-    const alias = (s.aliasName ?? "").trim() || s.profileName;
+    let alias = (s.aliasName ?? "").trim() || s.profileName;
+    // The same name may already be a package of somebody else: never change their price.
+    const [other] = await tx`SELECT 1 FROM packages WHERE tenant_id = ${tenantId} AND name = ${alias} AND reseller_id IS DISTINCT FROM ${ownerId}`;
+    if (other) alias = `${alias} · ${router?.name ?? ""}`;
     const [existingLink] = await tx<{ package_id: string | null; rate_limit: string | null }[]>`
       SELECT package_id, rate_limit FROM router_ppp_profiles
       WHERE router_id = ${routerId} AND profile_name = ${s.profileName}`;
@@ -243,8 +252,8 @@ export async function selectivePackageSyncLive(
     } else {
       const insertSpeed = parsedSpeed ?? 10;
       const [pkg] = await tx<{ id: string }[]>`
-        INSERT INTO packages (tenant_id, name, price_paisa, real_speed_mbps, display_speed_mbps, mikrotik_profile)
-        VALUES (${tenantId}, ${alias}, ${s.pricePaisa}, ${insertSpeed}, ${s.displaySpeedMbps ?? insertSpeed}, ${s.profileName})
+        INSERT INTO packages (tenant_id, name, price_paisa, real_speed_mbps, display_speed_mbps, mikrotik_profile, reseller_id)
+        VALUES (${tenantId}, ${alias}, ${s.pricePaisa}, ${insertSpeed}, ${s.displaySpeedMbps ?? insertSpeed}, ${s.profileName}, ${ownerId})
         ON CONFLICT (tenant_id, name) DO UPDATE SET
           active = true,
           mikrotik_profile = EXCLUDED.mikrotik_profile,
@@ -284,8 +293,8 @@ export async function syncRouterUsersLive(
   opts: { importNew?: boolean } = {},
 ) {
   const importNew = opts.importNew ?? true;
-  const [router] = await tx<{ id: string; name: string; host: string; branch_id: string | null; pop_id: string | null; auto_heal: boolean }[]>`
-    SELECT id, name, host, branch_id, pop_id, auto_heal FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  const [router] = await tx<{ id: string; name: string; host: string; branch_id: string | null; pop_id: string | null; auto_heal: boolean; reseller_id: string | null }[]>`
+    SELECT id, name, host, branch_id, pop_id, auto_heal, reseller_id FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
   if (!router) throw new Error("router not found");
 
   const [run] = await tx<{ id: string }[]>`
@@ -343,7 +352,8 @@ export async function syncRouterUsersLive(
         FROM clients c
         JOIN packages p ON p.id = c.package_id
         LEFT JOIN client_secrets cs ON cs.client_id = c.id
-        WHERE c.tenant_id = ${tenantId} AND (c.router_id IS NULL OR c.router_id = ${routerId})`;
+        -- Clients without a MikroTik belong here only when the MikroTik is the merchant's own.
+        WHERE c.tenant_id = ${tenantId} AND (c.router_id = ${routerId} OR (c.router_id IS NULL AND ${router.reseller_id === null}))`;
 
       const billingByName = new Map(allClients.map((c) => [c.pppoe_username.toLowerCase(), c]));
 
@@ -376,7 +386,7 @@ export async function syncRouterUsersLive(
           continue;
         }
 
-        const code = await allocateClientCode(tx, tenantId, { pppoeUsername: uname });
+        const code = await allocateClientCode(tx, tenantId, { pppoeUsername: uname, resellerId: router.reseller_id });
         const disabled = s["disabled"] === "true" || s["disabled"] === "yes";
 
         const isOnlineNow = activeNames.has(uname.toLowerCase());
@@ -394,11 +404,13 @@ export async function syncRouterUsersLive(
           RETURNING id`;
 
         if (cl) {
-          const pwEnc = encrypt(s["password"] ?? "changeme", dek);
-          await tx`
-            INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
-            VALUES (${cl.id}, ${tenantId}, ${pwEnc})
-            ON CONFLICT (client_id) DO NOTHING`;
+          // The router hides passwords from users without the "sensitive" policy; never store a made-up one.
+          if (s["password"] !== undefined) {
+            await tx`
+              INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+              VALUES (${cl.id}, ${tenantId}, ${encrypt(s["password"], dek)})
+              ON CONFLICT (client_id) DO NOTHING`;
+          }
           importedCount++;
           slotsLeft--;
         }
@@ -596,6 +608,7 @@ export async function syncRouterUsersLive(
       const classified = classifyRouterErrorReason(rawKey, reason);
       await tx`
         UPDATE routers SET status = 'failed', poll_reachable = false, last_sync_at = now(), last_sync_status = 'failed', last_sync_error = ${classified.reasonText} WHERE id = ${routerId}`;
+      await markRouterClientsUnknown(tx, tenantId, routerId);
       await raiseOrUpdateNetworkAlert(tx, {
         tenantId,
         category: "mikrotik",
@@ -799,9 +812,104 @@ export async function removeClientSecretLive(tx: Tx, tenantId: string, clientId:
   return { removed: true };
 }
 
+/** What every pushed user carries in MikroTik's comment, so the operator can tell who it is in Winbox. */
+const routerComment = (c: { name: string; code: string }) => `${c.name} / ${c.code}`;
+
+const isOffOnRouter = (c: { is_blocked: boolean; is_inactive: boolean; status: string }) =>
+  c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
+
+export interface PushPreviewRow {
+  id: string;
+  code: string;
+  name: string;
+  login: string;
+  packageName: string;
+  profile: string;
+  /** Already belongs to this router in the software; false = has no router yet. */
+  onThisRouter: boolean;
+  action: "create" | "update" | "same";
+  /** What a push would overwrite on the router. */
+  changes: ("password" | "profile" | "comment" | "turn_on" | "turn_off")[];
+  blocked: "profile_missing_on_router" | "missing_password" | "missing_mac" | null;
+  comment: string;
+  currentComment: string | null;
+}
+
+/**
+ * Read-only check before a push: every client that could go to this router, and exactly what would change there.
+ * Passwords are compared but never returned.
+ */
+export async function previewBulkPushLive(
+  tx: Tx,
+  tenantId: string,
+  routerId: string,
+  kek: Buffer,
+  clientIds?: string[],
+): Promise<{ routerName: string; items: PushPreviewRow[] }> {
+  const [router] = await tx<{ name: string }[]>`
+    SELECT name FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  if (!router) throw new Error("router not found");
+  const conn = await getRouterOpts(tx, tenantId, routerId, kek);
+  const dek = await unwrapDekFromMaster(tx, tenantId, kek);
+  const only = clientIds?.length ? clientIds : null;
+  const clients = await tx<{
+    id: string; code: string; name: string; login: string | null; is_mac_user: boolean; mac_address: string | null;
+    status: string; is_blocked: boolean; is_inactive: boolean; router_id: string | null;
+    package_name: string; profile: string; pw: Buffer | null;
+  }[]>`
+    SELECT c.id, c.code, c.name, c.pppoe_username::text AS login, COALESCE(c.is_mac_user, false) AS is_mac_user, c.mac_address,
+           c.status, c.is_blocked, c.is_inactive, c.router_id, p.name AS package_name, p.mikrotik_profile AS profile,
+           cs.pppoe_password_enc AS pw
+    FROM clients c
+    JOIN packages p ON p.id = c.package_id
+    LEFT JOIN client_secrets cs ON cs.client_id = c.id
+    WHERE c.tenant_id = ${tenantId} AND c.deleted_at IS NULL
+      AND CASE WHEN ${only}::uuid[] IS NOT NULL THEN c.id = ANY(${only ?? []}::uuid[])
+               -- A reseller's own MikroTik never lists the merchant's clients that have no MikroTik.
+               ELSE c.router_id = ${routerId}
+                 OR (c.router_id IS NULL AND (SELECT r.reseller_id IS NULL FROM routers r WHERE r.id = ${routerId})) END
+    ORDER BY c.router_id NULLS LAST, c.created_at`;
+
+  const { profiles, secrets, leases } = await withRouterOs(conn, async (api) => ({
+    profiles: await api.command(["/ppp/profile/print"]),
+    secrets: await api.command(["/ppp/secret/print"]),
+    leases: clients.some((c) => c.is_mac_user) ? await api.command(["/ip/dhcp-server/lease/print"]) : [],
+  }));
+  const profileSet = new Set(profiles.map((p) => p["name"]));
+  const secretByName = new Map(secrets.map((s) => [(s["name"] ?? "").toLowerCase(), s]));
+  const leaseByMac = new Map(leases.map((l) => [(l["mac-address"] ?? "").toUpperCase(), l]));
+
+  const items = clients.map((c): PushPreviewRow => {
+    const comment = routerComment(c);
+    const off = isOffOnRouter(c);
+    const live = c.is_mac_user ? leaseByMac.get((c.mac_address ?? "").toUpperCase()) : secretByName.get((c.login ?? "").toLowerCase());
+    const blocked = c.is_mac_user
+      ? (c.mac_address ? null : "missing_mac")
+      : !profileSet.has(c.profile) ? "profile_missing_on_router" : !c.pw || !c.login ? "missing_password" : null;
+    const changes: PushPreviewRow["changes"] = [];
+    if (live && !blocked) {
+      if (!c.is_mac_user) {
+        if (live["password"] !== decrypt(c.pw!, dek).toString("utf8")) changes.push("password");
+        if ((live["profile"] ?? "") !== c.profile) changes.push("profile");
+      }
+      if ((live["comment"] ?? "") !== comment) changes.push("comment");
+      const offNow = live["disabled"] === "true" || live["disabled"] === "yes";
+      if (offNow !== off) changes.push(off ? "turn_off" : "turn_on");
+    }
+    return {
+      id: c.id, code: c.code, name: c.name, login: c.login || c.mac_address || c.code,
+      packageName: c.package_name, profile: c.profile, onThisRouter: c.router_id === routerId,
+      action: !live ? "create" : changes.length > 0 ? "update" : "same",
+      changes, blocked, comment, currentComment: live ? (live["comment"] ?? "") : null,
+    };
+  });
+  return { routerName: router.name, items };
+}
+
 /**
  * Bulk Push (Part 7: Unknown Client Push + existing router push) with strict Profile Rule:
  * NEVER creates a profile on the router. Missing profile marks that client's push as Failed with reason.
+ * Pushes the given clients and nobody else.
  */
 export async function bulkPushClientsLive(
   tx: Tx,
@@ -809,7 +917,7 @@ export async function bulkPushClientsLive(
   routerId: string,
   actorId: string | null,
   kek: Buffer,
-  clientIds?: string[],
+  clientIds: string[],
 ) {
   const [router] = await tx<{ id: string; name: string }[]>`
     SELECT id, name FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
@@ -843,10 +951,7 @@ export async function bulkPushClientsLive(
     LEFT JOIN client_secrets cs ON cs.client_id = c.id
     WHERE c.tenant_id = ${tenantId}
       AND c.deleted_at IS NULL
-      AND (
-        (${clientIds && clientIds.length > 0 ? clientIds : null}::uuid[] IS NOT NULL AND c.id = ANY(${clientIds ?? []}::uuid[]))
-        OR (${clientIds && clientIds.length > 0 ? clientIds : null}::uuid[] IS NULL AND (c.router_id IS NULL OR c.router_id = ${routerId}))
-      )`;
+      AND c.id = ANY(${clientIds}::uuid[])`;
 
   let created = 0;
   let updated = 0;
@@ -866,7 +971,8 @@ export async function bulkPushClientsLive(
 
     for (const c of clients) {
       const displayIdentity = c.pppoe_username || c.mac_address || c.code;
-      const isDisabled = c.is_blocked || c.is_inactive || c.status === "expired" || c.status === "inactive";
+      const isDisabled = isOffOnRouter(c);
+      const comment = `=comment=${routerComment(c)}`;
       if (c.is_mac_user) {
         if (!c.mac_address) {
           failed++;
@@ -877,10 +983,10 @@ export async function bulkPushClientsLive(
         try {
           const leases = await api.command(["/ip/dhcp-server/lease/print", `?mac-address=${c.mac_address}`]);
           if (leases[0]?.[".id"]) {
-            await api.command(["/ip/dhcp-server/lease/set", `=.id=${leases[0][".id"]}`, `=comment=${c.name} / ${c.code}`, `=disabled=${isDisabled ? "yes" : "no"}`]);
+            await api.command(["/ip/dhcp-server/lease/set", `=.id=${leases[0][".id"]}`, comment, `=disabled=${isDisabled ? "yes" : "no"}`]);
             updated++;
           } else {
-            const cmd = ["/ip/dhcp-server/lease/add", `=mac-address=${c.mac_address}`, `=comment=${c.name} / ${c.code}`, `=disabled=${isDisabled ? "yes" : "no"}`];
+            const cmd = ["/ip/dhcp-server/lease/add", `=mac-address=${c.mac_address}`, comment, `=disabled=${isDisabled ? "yes" : "no"}`];
             if (c.static_ip) cmd.push(`=address=${c.static_ip}`);
             await api.command(cmd);
             created++;
@@ -928,7 +1034,7 @@ export async function bulkPushClientsLive(
             `=.id=${ex[".id"]}`,
             `=password=${plainPw}`,
             `=profile=${c.mikrotik_profile}`,
-            `=comment=${c.name} / ${c.code}`,
+            comment,
             `=disabled=${isDisabled ? "yes" : "no"}`,
           ]);
           updated++;
@@ -939,7 +1045,7 @@ export async function bulkPushClientsLive(
             `=password=${plainPw}`,
             "=service=pppoe",
             `=profile=${c.mikrotik_profile}`,
-            `=comment=${c.name} / ${c.code}`,
+            comment,
             `=disabled=${isDisabled ? "yes" : "no"}`,
           ];
           if (c.static_ip) cmd.push(`=remote-address=${c.static_ip}`);
@@ -1060,10 +1166,12 @@ export async function importSelectedRouterUsersLive(
   input: {
     usernames: string[];
     expiresOn: string;
+    /** Client ID chosen by the operator, by PPPoE username. Users not listed get the next automatic ID. */
+    codes?: Record<string, string>;
   },
 ) {
-  const [router] = await tx<{ id: string; branch_id: string | null; pop_id: string | null }[]>`
-    SELECT id, branch_id, pop_id FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
+  const [router] = await tx<{ id: string; branch_id: string | null; pop_id: string | null; reseller_id: string | null }[]>`
+    SELECT id, branch_id, pop_id, reseller_id FROM routers WHERE id = ${routerId} AND tenant_id = ${tenantId}`;
   if (!router) throw new Error("router not found");
   const resolvedBranchId = router.branch_id ?? await resolveDefaultBranchId(tx, tenantId, { routerId });
 
@@ -1084,34 +1192,73 @@ export async function importSelectedRouterUsersLive(
   const activeNames = new Set(actives.map((a) => (a["name"] ?? "").trim().toLowerCase()).filter(Boolean));
   const wanted = new Set(input.usernames.map((u) => u.trim().toLowerCase()).filter(Boolean));
 
+  const customCode = new Map<string, string>();
+  for (const [name, code] of Object.entries(input.codes ?? {})) {
+    if (wanted.has(name.trim().toLowerCase()) && code.trim()) customCode.set(name.trim().toLowerCase(), code.trim());
+  }
+  const timesAsked = new Map<string, number>();
+  for (const code of customCode.values()) timesAsked.set(code.toLowerCase(), (timesAsked.get(code.toLowerCase()) ?? 0) + 1);
+  const takenCodes = new Set(
+    (await tx<{ code: string }[]>`
+      SELECT lower(code) AS code FROM clients
+      WHERE tenant_id = ${tenantId} AND lower(code) = ANY(${[...timesAsked.keys()]}::text[])`).map((r) => r.code),
+  );
+  // Chosen IDs first, so the automatic series cannot take one of them in the same run.
+  const nameOf = (s: Record<string, string>) => (s["name"] ?? "").trim();
+  const picked = secrets
+    .filter((s) => nameOf(s) && wanted.has(nameOf(s).toLowerCase()))
+    .sort((a, b) => Number(customCode.has(nameOf(b).toLowerCase())) - Number(customCode.has(nameOf(a).toLowerCase())));
+
   const billDay = Math.min(31, Math.max(1, Number(input.expiresOn.slice(8, 10)) || 1));
-  const promiseDays = await resolveOwnerPromiseDays(tx, tenantId, null, null);
+  const promiseDays = await resolveOwnerPromiseDays(tx, tenantId, router.reseller_id, null);
 
   let imported = 0;
   let skipped = 0;
+  let withoutPassword = 0;
   const importedUsernames: string[] = [];
-  const skippedRows: { pppoeUsername: string; reason: string }[] = [];
+  const skippedRows: { pppoeUsername: string; reason: string; reasonKey: string }[] = [];
+  const skip = (pppoeUsername: string, reasonKey: string, reason: string) => {
+    skipped++;
+    skippedRows.push({ pppoeUsername, reason, reasonKey });
+  };
   let slotsLeft = await clientSlotsLeft(tx, tenantId);
 
-  for (const s of secrets) {
-    const uname = (s["name"] ?? "").trim();
-    if (!uname || !wanted.has(uname.toLowerCase())) continue;
-
+  for (const s of picked) {
+    const uname = nameOf(s);
     const prof = (s["profile"] ?? "").trim();
     const pkgId = pkgMap.get(prof);
     if (!pkgId) {
-      skipped++;
-      skippedRows.push({ pppoeUsername: uname, reason: `No package mapped for profile "${prof}"` });
+      skip(uname, "no_package", `No package mapped for profile "${prof}"`);
+      continue;
+    }
+    const chosen = customCode.get(uname.toLowerCase()) ?? null;
+    if (chosen && (timesAsked.get(chosen.toLowerCase()) ?? 0) > 1) {
+      skip(uname, "code_duplicate", `Client ID "${chosen}" is given to more than one user`);
+      continue;
+    }
+    if (chosen && takenCodes.has(chosen.toLowerCase())) {
+      skip(uname, "code_taken", `Client ID "${chosen}" already exists`);
       continue;
     }
     const [known] = await tx`SELECT 1 FROM clients WHERE tenant_id = ${tenantId} AND pppoe_username = ${uname}`;
-    if (!known && slotsLeft-- <= 0) {
-      skipped++;
-      skippedRows.push({ pppoeUsername: uname, reason: "Client limit of the plan reached" });
+    if (!known && slotsLeft <= 0) {
+      skip(uname, "plan_limit", "Client limit of the plan reached");
       continue;
     }
 
-    const code = await allocateClientCode(tx, tenantId, { pppoeUsername: uname });
+    let code: string;
+    try {
+      code = await allocateClientCode(tx, tenantId, { pppoeUsername: uname, explicitCode: chosen, resellerId: router.reseller_id });
+    } catch (e) {
+      if (!(e instanceof Error) || !e.message.endsWith("already exists")) throw e;
+      skip(uname, "code_taken", e.message);
+      continue;
+    }
+    if (!known) slotsLeft--;
+    // A comment we wrote ourselves is "name / client ID"; keep only the name so the ID is not repeated.
+    const comment = (s["comment"] ?? "").trim();
+    const tail = ` / ${code}`;
+    const clientName = (comment.endsWith(tail) ? comment.slice(0, -tail.length).trim() : comment) || uname;
     const disabled = s["disabled"] === "true" || s["disabled"] === "yes";
     const isOnline = !disabled && activeNames.has(uname.toLowerCase());
     const [cl] = await tx<{ id: string }[]>`
@@ -1122,7 +1269,7 @@ export async function importSelectedRouterUsersLive(
       )
       VALUES (
         ${tenantId}, ${resolvedBranchId}, ${router.pop_id}, ${routerId}, ${code},
-        ${s["comment"]?.trim() || uname}, '', ${uname}, ${pkgId}, ${billDay},
+        ${clientName}, '', ${uname}, ${pkgId}, ${billDay},
         ${input.expiresOn}::date, ${promiseDays},
         ${disabled ? "inactive" : "active"}, ${isOnline}, 'approved', false
       )
@@ -1131,16 +1278,19 @@ export async function importSelectedRouterUsersLive(
         is_online = EXCLUDED.is_online
       RETURNING id`;
     if (cl) {
-      const pwEnc = encrypt(s["password"] ?? "changeme", dek);
-      await tx`
-        INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
-        VALUES (${cl.id}, ${tenantId}, ${pwEnc})
-        ON CONFLICT (client_id) DO NOTHING`;
+      // The router hides passwords from users without the "sensitive" policy; never store a made-up one.
+      if (s["password"] !== undefined) {
+        await tx`
+          INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc)
+          VALUES (${cl.id}, ${tenantId}, ${encrypt(s["password"], dek)})
+          ON CONFLICT (client_id) DO NOTHING`;
+      } else {
+        withoutPassword++;
+      }
       imported++;
       importedUsernames.push(uname);
     } else {
-      skipped++;
-      skippedRows.push({ pppoeUsername: uname, reason: "Already exists in clients" });
+      skip(uname, "exists", "Already exists in clients");
     }
   }
 
@@ -1161,13 +1311,14 @@ export async function importSelectedRouterUsersLive(
     action: "router.select_clients_imported",
     entity: "router",
     entityId: routerId,
-    diff: { imported, skipped, expiresOn: input.expiresOn },
+    diff: { imported, skipped, customIds: customCode.size, expiresOn: input.expiresOn },
   });
 
   return {
     imported,
     importedCount: imported,
     importedUsernames,
+    withoutPassword,
     skipped,
     skippedRows,
     expiresOn: input.expiresOn,

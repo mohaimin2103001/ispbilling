@@ -2,8 +2,10 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { CopyIdField } from "../../components/CopyIdBadge";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
@@ -67,7 +69,7 @@ export default function PackagesPage() {
     const qs = rid && rid !== "__unlinked__" ? `?routerId=${encodeURIComponent(rid)}` : "";
     api<{ items: PkgRow[] }>(`/v1/merchant/packages${qs}`)
       .then((r) => setItems(r.items))
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
   }, [routerFilter]);
 
   useEffect(() => {
@@ -117,7 +119,7 @@ export default function PackagesPage() {
       setDelPkg(null);
       load(routerFilter);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
       setDelPkg(null);
     } finally {
       setDeleting(false);
@@ -151,7 +153,7 @@ export default function PackagesPage() {
       setEditPkg(null);
       load(routerFilter);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
+      setErr(errText(lang, ex));
     } finally {
       setSaving(false);
     }
@@ -252,9 +254,10 @@ export default function PackagesPage() {
           />
         </div>
 
-        <Link className="sc-btn primary" style={{ marginLeft: "auto" }} href="/mikrotik/">
-          {t(lang, "syncPackagesBtn")}
-        </Link>
+        <span style={{ marginLeft: "auto", display: "inline-flex", gap: 8 }}>
+          {(me?.role === "merchant" || me?.permissions.includes("packages.manage")) && <SectionTrash section="packages" lang={lang} onRestored={() => load()} />}
+          <Link className="sc-btn primary" href="/mikrotik/">{t(lang, "syncPackagesBtn")}</Link>
+        </span>
       </div>
 
       {/* Compact Summary Strip */}

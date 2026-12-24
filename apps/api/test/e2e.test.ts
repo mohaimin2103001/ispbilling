@@ -67,13 +67,13 @@ describe("full merchant workflow over HTTP", () => {
     expect(pkg.status).toBe(201);
 
     const created = await call("POST", "/v1/merchant/clients", { token: s.token, body: {
-      name: "Rahim Uddin", phone: "01711111111", pppoeUsername: "rahim01", pppoePassword: "S3cretPass!", packageId: pkg.json.id, billDay: 10 } });
+      name: "Rahim Uddin", phone: "01711111111", pppoeUsername: "rahim01", pppoePassword: "S3cretPass!", connectionDate: "2026-11-01", packageId: pkg.json.id, billDay: 10 } });
     expect(created.status).toBe(201);
     expect(created.json.code).toBe("1001");
     const clientId = created.json.id as string;
 
     const dup = await call("POST", "/v1/merchant/clients", { token: s.token, body: {
-      name: "Dup", phone: "01711111112", pppoeUsername: "rahim01", pppoePassword: "S3cretPass!", packageId: pkg.json.id, billDay: 10 } });
+      name: "Dup", phone: "01711111112", pppoeUsername: "rahim01", pppoePassword: "S3cretPass!", connectionDate: "2026-11-01", packageId: pkg.json.id, billDay: 10 } });
     expect(dup.status).toBe(409);
 
     // password is encrypted at rest and never in lists/profile
@@ -113,7 +113,7 @@ describe("full merchant workflow over HTTP", () => {
   it("trash: delete → list → financial history blocks purge → restore", async () => {
     const s = await setup("flow-b", "owner@flow-b.test");
     const pkg = await call("POST", "/v1/merchant/packages", { token: s.token, body: { name: "5", priceTaka: 500, realSpeedMbps: 5, mikrotikProfile: "p5" } });
-    const c = await call("POST", "/v1/merchant/clients", { token: s.token, body: { name: "T", phone: "01722222222", pppoeUsername: "trashme", pppoePassword: "abcdef12", packageId: pkg.json.id, billDay: 5 } });
+    const c = await call("POST", "/v1/merchant/clients", { token: s.token, body: { name: "T", phone: "01722222222", pppoeUsername: "trashme", pppoePassword: "abcdef12", connectionDate: "2026-11-01", packageId: pkg.json.id, billDay: 5 } });
     const id = c.json.id as string;
     await tenantTx(db.sql, { tenantId: s.tenantId }, (tx) => runBilling(tx, s.tenantId, "2026-12-05"));
 
@@ -131,7 +131,7 @@ describe("tenant isolation and permissions over HTTP", () => {
     const a = await setup("iso-a", "owner@iso-a.test");
     const b = await setup("iso-b", "owner@iso-b.test");
     const pkg = await call("POST", "/v1/merchant/packages", { token: a.token, body: { name: "p", priceTaka: 500, realSpeedMbps: 5, mikrotikProfile: "p" } });
-    const c = await call("POST", "/v1/merchant/clients", { token: a.token, body: { name: "Victim", phone: "01733333333", pppoeUsername: "victim", pppoePassword: "abcdef12", packageId: pkg.json.id, billDay: 1 } });
+    const c = await call("POST", "/v1/merchant/clients", { token: a.token, body: { name: "Victim", phone: "01733333333", pppoeUsername: "victim", pppoePassword: "abcdef12", connectionDate: "2026-11-01", packageId: pkg.json.id, billDay: 1 } });
     const id = c.json.id as string;
     expect((await call("GET", `/v1/merchant/clients/${id}`, { token: b.token })).status).toBe(404);
     expect((await call("POST", `/v1/merchant/clients/${id}/password:reveal`, { token: b.token })).status).toBe(404);
@@ -160,7 +160,7 @@ describe("send-money webhook", () => {
   it("verifies HMAC signatures, matches a payment, ignores replays, and lists unmatched", async () => {
     const s = await setup("hook-a", "owner@hook-a.test");
     const pkg = await call("POST", "/v1/merchant/packages", { token: s.token, body: { name: "p", priceTaka: 800, realSpeedMbps: 5, mikrotikProfile: "p" } });
-    const c = await call("POST", "/v1/merchant/clients", { token: s.token, body: { name: "H", phone: "01744444444", pppoeUsername: "hook01", pppoePassword: "abcdef12", packageId: pkg.json.id, billDay: 10 } });
+    const c = await call("POST", "/v1/merchant/clients", { token: s.token, body: { name: "H", phone: "01744444444", pppoeUsername: "hook01", pppoePassword: "abcdef12", connectionDate: "2026-11-01", packageId: pkg.json.id, billDay: 10 } });
     await tenantTx(db.sql, { tenantId: s.tenantId }, (tx) => runBilling(tx, s.tenantId, "2026-12-10"));
 
     const sec = await call("POST", "/v1/merchant/payments/webhook-secret", { token: s.token });
@@ -258,6 +258,7 @@ describe("inventory, accounts and SMS over HTTP", () => {
   it("SMS: wallet-gated sends with exact Bangla segment cost and templates", async () => {
     const s = await setup("ops-c", "owner@ops-c.test");
     expect((await call("POST", "/v1/merchant/sms/send", { token: s.token, body: { to: "01712345678", body: "hello" } })).status).toBe(422); // no credit yet
+    await db.admin`INSERT INTO platform_message_gateways (channel, name, config_enc) VALUES ('sms', 'Test', '\\x00')`;
     await db.admin`INSERT INTO sms_wallets (tenant_id, balance_paisa) VALUES (${s.tenantId}, 500)`;
     const r = await call("POST", "/v1/merchant/sms/send", { token: s.token, body: { to: "+8801712345678", body: "আপনার বিল বাকি" } });
     expect(r.status).toBe(201);
@@ -268,7 +269,7 @@ describe("inventory, accounts and SMS over HTTP", () => {
     expect((await call("PUT", "/v1/merchant/sms/templates/bad key!", { token: s.token, body: { body: "x" } })).status).toBe(400);
     expect((await call("PUT", "/v1/merchant/sms/templates/bill_reminder", { token: s.token, body: { body: "{name}, বিল {due} টাকা" } })).status).toBe(200);
     const pkg = await call("POST", "/v1/merchant/packages", { token: s.token, body: { name: "p", priceTaka: 800, realSpeedMbps: 5, mikrotikProfile: "p" } });
-    const c = await call("POST", "/v1/merchant/clients", { token: s.token, body: { name: "রহিম", phone: "01712345678", pppoeUsername: "sms01", pppoePassword: "abcdef12", packageId: pkg.json.id, billDay: 10 } });
+    const c = await call("POST", "/v1/merchant/clients", { token: s.token, body: { name: "রহিম", phone: "01712345678", pppoeUsername: "sms01", pppoePassword: "abcdef12", connectionDate: "2026-11-01", packageId: pkg.json.id, billDay: 10 } });
     const t = await call("POST", "/v1/merchant/sms/send-template", { token: s.token, body: { key: "bill_reminder", clientId: c.json.id, vars: { due: 800 } } });
     expect(t.status).toBe(201);
     const msgs = await call("GET", "/v1/merchant/sms/messages", { token: s.token });
@@ -280,7 +281,7 @@ describe("tickets over HTTP", () => {
   it("enforces mandatory SLA, close comment, and reports SLA state", async () => {
     const s = await setup("tkt-a", "owner@tkt-a.test");
     const pkg = await call("POST", "/v1/merchant/packages", { token: s.token, body: { name: "p", priceTaka: 800, realSpeedMbps: 5, mikrotikProfile: "p" } });
-    const c = await call("POST", "/v1/merchant/clients", { token: s.token, body: { name: "K", phone: "01755555555", pppoeUsername: "tkt01", pppoePassword: "abcdef12", packageId: pkg.json.id, billDay: 10 } });
+    const c = await call("POST", "/v1/merchant/clients", { token: s.token, body: { name: "K", phone: "01755555555", pppoeUsername: "tkt01", pppoePassword: "abcdef12", connectionDate: "2026-11-01", packageId: pkg.json.id, billDay: 10 } });
 
     expect((await call("POST", "/v1/merchant/tickets/topics", { token: s.token, body: { name: "No SLA" } })).status).toBe(400);
     const topics = await call("GET", "/v1/merchant/tickets/topics", { token: s.token });
@@ -335,7 +336,7 @@ describe("tickets over HTTP", () => {
         packageId: pkg.json.id,
         billingSystem: "fixed_date",
         billDay: 10,
-        expireDate: "2027-02-10",
+        expireDate: "2027-02-10", connectionDate: "2026-11-01",
         fiberMetersUsed: 70,
       },
     });

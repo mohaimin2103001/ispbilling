@@ -3,8 +3,11 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDateTime, formatNum } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
+import { MacAddress } from "../../components/MacAddress";
+import { TableBox, usePageSize, type SortState } from "../../components/TableBox";
 
 interface OnlineRow {
   rowKey: string;
@@ -18,6 +21,8 @@ interface OnlineRow {
   macAddress: string | null;
   routerId: string | null;
   routerName: string | null;
+  oltName: string | null;
+  ponPort: string | null;
   startedAt: string | null;
   lastSeenAt: string | null;
   uploadBytes: string;
@@ -85,6 +90,8 @@ export default function OnlineOfflinePage() {
   const [filter, setFilter] = useState<"all" | "online" | "offline">("all");
   const [q, setQ] = useState("");
   const [page, setPage] = useState(1);
+  const [pageSize] = usePageSize();
+  const [sort, setSort] = useState<SortState | null>(null);
   const [data, setData] = useState<OnlineResponse | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -95,16 +102,17 @@ export default function OnlineOfflinePage() {
       const params = new URLSearchParams({
         filter,
         page: String(page),
-        pageSize: "50",
+        pageSize: String(pageSize),
+        ...(sort ? { sort: sort.key, dir: sort.dir } : {}),
       });
       if (q.trim()) params.set("q", q.trim());
       const res = await api<OnlineResponse>(`/v1/merchant/online?${params}`);
       setData(res);
       setErr(null);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Failed to load online status");
+      setErr(errText(lang, e));
     }
-  }, [filter, q, page]);
+  }, [filter, q, page, pageSize, sort]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -137,7 +145,7 @@ export default function OnlineOfflinePage() {
       setNotice(mode === "disconnect" ? t(lang, "disconnectedMsg") : t(lang, "sessionClearedMsg"));
       await load();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Action failed");
+      setErr(errText(lang, e));
     } finally {
       setBusyKey(null);
     }
@@ -156,15 +164,15 @@ export default function OnlineOfflinePage() {
       <div className="stats" style={{ marginBottom: 16 }}>
         <div className="stat clickable" onClick={() => { setFilter("online"); setPage(1); }}>
           <div className="k">{t(lang, "onlineCountLabel")}</div>
-          <div className="v" style={{ color: "var(--green-600)" }}>{counts.online}</div>
+          <div className="v" style={{ color: "var(--green-600)" }}>{formatNum(counts.online, lang)}</div>
         </div>
         <div className="stat clickable" onClick={() => { setFilter("offline"); setPage(1); }}>
           <div className="k">{t(lang, "offlineCountLabel")}</div>
-          <div className="v" style={{ color: "var(--red)" }}>{counts.offline}</div>
+          <div className="v" style={{ color: "var(--red)" }}>{formatNum(counts.offline, lang)}</div>
         </div>
         <div className="stat clickable" onClick={() => { setFilter("all"); setPage(1); }}>
           <div className="k">{t(lang, "unknownCountLabel")}</div>
-          <div className="v" style={{ color: "var(--muted)" }}>{counts.unknown}</div>
+          <div className="v" style={{ color: "var(--muted)" }}>{formatNum(counts.unknown, lang)}</div>
         </div>
       </div>
 
@@ -182,7 +190,7 @@ export default function OnlineOfflinePage() {
             </button>
           ))}
         </div>
-        <input
+        <input type="search"
           placeholder={t(lang, "onlineSearchPlaceholder")}
           value={q}
           onChange={(e) => { setQ(e.target.value); setPage(1); }}
@@ -192,21 +200,21 @@ export default function OnlineOfflinePage() {
       {notice && <div className="notice" style={{ marginBottom: 12 }}>{notice}</div>}
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
-      <div className="table-wrap">
+      <TableBox pager={{ page, total: data?.total ?? 0, onPage: setPage }} sort={{ value: sort, onSort: (s) => (setSort(s), setPage(1)) }}>
         <table>
           <thead>
             <tr>
-              <th>{t(lang, "clientNameCol")}</th>
-              <th>{t(lang, "pppoeCol")}</th>
-              <th>{t(lang, "packageCol")}</th>
-              <th>{t(lang, "ipCol")}</th>
-              <th>{t(lang, "macCol")}</th>
-              <th>{t(lang, "routerCol")}</th>
-              <th>{filter === "offline" ? t(lang, "lastSeenCol") : `${t(lang, "connectedSinceCol")} / ${t(lang, "lastSeenCol")}`}</th>
+              <th data-key="name">{t(lang, "clientNameCol")}</th>
+              <th data-key="pppoe">{t(lang, "pppoeCol")}</th>
+              <th data-key="package">{t(lang, "packageCol")}</th>
+              <th data-key="ip">{t(lang, "ipCol")}</th>
+              <th data-key="mac">{t(lang, "macCol")}</th>
+              <th data-key="router">{t(lang, "routerCol")}</th>
+              <th data-key="since">{filter === "offline" ? t(lang, "lastSeenCol") : `${t(lang, "connectedSinceCol")} / ${t(lang, "lastSeenCol")}`}</th>
               <th>{filter === "offline" ? t(lang, "logoutReasonCol") : `${t(lang, "uptimeCol")} / ${t(lang, "logoutReasonCol")}`}</th>
-              <th>{t(lang, "uploadCol")}</th>
-              <th>{t(lang, "downloadCol")}</th>
-              <th>{t(lang, "statusCol")}</th>
+              <th data-key="upload">{t(lang, "uploadCol")}</th>
+              <th data-key="download">{t(lang, "downloadCol")}</th>
+              <th data-key="status">{t(lang, "statusCol")}</th>
               <th>{t(lang, "actionsCol")}</th>
             </tr>
           </thead>
@@ -224,8 +232,11 @@ export default function OnlineOfflinePage() {
                 <td>{row.pppoeUsername}</td>
                 <td>{row.packageName}</td>
                 <td>{row.assignedIp ?? "—"}</td>
-                <td>{row.macAddress ?? "—"}</td>
-                <td>{row.routerName ?? "—"}</td>
+                <td><MacAddress mac={row.macAddress} lang={lang} /></td>
+                <td>
+                  {row.routerName ?? "—"}
+                  {row.ponPort && <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{row.oltName} · PON {row.ponPort}</div>}
+                </td>
                 <td>
                   {row.status === "online"
                     ? formatDateTime(row.startedAt, lang)
@@ -250,7 +261,7 @@ export default function OnlineOfflinePage() {
                   </span>
                 </td>
                 <td>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <div className="row-actions">
                     {canSessionClear && row.status === "online" && (
                       <button
                         type="button"
@@ -300,32 +311,7 @@ export default function OnlineOfflinePage() {
             )}
           </tbody>
         </table>
-      </div>
-
-      {/* Backend-driven pagination */}
-      {data && data.totalPages > 1 && (
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 14 }}>
-          <button
-            type="button"
-            className="sc-btn"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-          >
-            {t(lang, "prevPage")}
-          </button>
-          <span style={{ fontSize: 13.5, color: "var(--muted)" }}>
-            {t(lang, "pageOf")} {data.page} / {data.totalPages} ({data.total})
-          </span>
-          <button
-            type="button"
-            className="sc-btn"
-            disabled={page >= data.totalPages}
-            onClick={() => setPage((p) => Math.min(data.totalPages, p + 1))}
-          >
-            {t(lang, "nextPage")}
-          </button>
-        </div>
-      )}
+      </TableBox>
     </Shell>
   );
 }

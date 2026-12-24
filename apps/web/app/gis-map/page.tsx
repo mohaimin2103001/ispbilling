@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDisplayDate, formatLastOnline, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 
@@ -18,7 +19,7 @@ interface GisData {
     isMacUser?: boolean;
     macAddress?: string | null;
     status: string;
-    isOnline: boolean;
+    isOnline: boolean | null;
     lastSeenAt?: string | null;
     lastLogoutAt?: string | null;
     createdAt?: string | null;
@@ -49,7 +50,7 @@ export default function GisMapPage() {
 
   const load = useCallback(() => {
     setErr(null);
-    api<GisData>("/v1/merchant/gis/nodes").then(setData).catch((e: Error) => setErr(e.message));
+    api<GisData>("/v1/merchant/gis/nodes").then(setData).catch((e: unknown) => setErr(errText(lang, e)));
   }, []);
 
   useEffect(() => {
@@ -128,18 +129,18 @@ export default function GisMapPage() {
 
       const filteredClients = data.clients.filter((cl) => {
         if (filterStatus === "online") return cl.isOnline;
-        if (filterStatus === "offline") return !cl.isOnline && cl.status !== "expired";
+        if (filterStatus === "offline") return cl.isOnline === false && cl.status !== "expired";
         if (filterStatus === "expired") return cl.status === "expired";
         return true;
       });
       for (const cl of filteredClients) {
-        const col = cl.status === "expired" || cl.status === "blocked" ? "#dc2626" : cl.isOnline ? "#16a34a" : "#d97706";
+        const col = cl.status === "expired" || cl.status === "blocked" ? "#dc2626" : cl.isOnline ? "#16a34a" : cl.isOnline === null ? "#64748b" : "#d97706";
         const m = L.circleMarker([cl.latitude, cl.longitude], { radius: 6, color: col, fillColor: col, fillOpacity: 0.9 });
         const statusText = cl.status === "expired"
           ? formatStatusLabel("expired", lang)
           : cl.status === "blocked"
             ? formatStatusLabel("blocked", lang)
-            : formatStatusLabel(cl.isOnline ? "online" : "offline", lang);
+            : cl.isOnline === null ? t(lang, "noLiveDataMsg") : formatStatusLabel(cl.isOnline ? "online" : "offline", lang);
         const rxStr = cl.rxPowerDbm != null ? `${formatNum(Number(cl.rxPowerDbm).toFixed(1), lang)} dBm` : "—";
         const dueStr = formatMoney(Number(cl.duePaisa ?? 0), lang);
         const pkgStr = cl.packageName
@@ -150,7 +151,7 @@ export default function GisMapPage() {
           : "—";
         const lo = formatLastOnline(
           {
-            isOnline: Boolean(cl.isOnline),
+            isOnline: cl.isOnline,
             lastSeenAt: cl.lastSeenAt ?? null,
             lastLogoutAt: cl.lastLogoutAt ?? null,
             createdAt: cl.createdAt ?? null,
@@ -229,7 +230,7 @@ export default function GisMapPage() {
         <div className="stats" style={{ marginBottom: 12 }}>
           <div className="stat"><div className="label">POP</div><div className="num">{formatNum(data.pops.length, lang)}</div></div>
           <div className="stat"><div className="label">OLT</div><div className="num">{formatNum(data.olts.length, lang)}</div></div>
-          <div className="stat"><div className="label">Box</div><div className="num">{formatNum(data.boxes.length, lang)}</div></div>
+          <div className="stat"><div className="label">{t(lang, "lg_box")}</div><div className="num">{formatNum(data.boxes.length, lang)}</div></div>
           <div className="stat"><div className="label">{t(lang, "clients")}</div><div className="num">{formatNum(data.clients.length, lang)}</div></div>
           <div className="stat"><div className="label">{t(lang, "unpinnedNoticeLabel")}</div><div className="num">{formatNum(data.unpinnedClientCount, lang)}</div></div>
         </div>
@@ -254,7 +255,7 @@ export default function GisMapPage() {
           >
             <option value="">{t(lang, "mapClickPlaceOpt")}</option>
             {data.allPops.map((p) => <option key={`pop:${p.id}`} value={`pop:${p.id}`}>POP: {p.name}</option>)}
-            {data.allBoxes.map((b) => <option key={`box:${b.id}`} value={`box:${b.id}`}>Box: {b.name}</option>)}
+            {data.allBoxes.map((b) => <option key={`box:${b.id}`} value={`box:${b.id}`}>{t(lang, "lg_box")}: {b.name}</option>)}
           </select>
           {pickTarget && <span className="pill amber">{t(lang, "clickMapSetCoords")}</span>}
           {pickedMsg && <span className="pill green">{pickedMsg}</span>}

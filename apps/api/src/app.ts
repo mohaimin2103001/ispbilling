@@ -2,7 +2,9 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
+import { StockError } from "@isp/db";
 import type { AppEnv, Deps } from "./context.js";
+import { resellerGuard } from "./lib/reseller.js";
 import { csrfOriginCheck, isAllowedWebOrigin, requireAuth } from "./middleware.js";
 import { planLimitError, requirePlanFeature } from "./lib/entitlements.js";
 import { CodedError } from "./lib/errors.js";
@@ -14,6 +16,8 @@ import { clientsV2 } from "./routes/clients-v2.js";
 import { cti } from "./routes/cti.js";
 import { dec14Modules } from "./routes/dec14-modules.js";
 import { hooks } from "./routes/hooks.js";
+import { hotspot } from "./routes/hotspot.js";
+import { messaging } from "./routes/messaging.js";
 import { mikrotik } from "./routes/mikrotik.js";
 import { network } from "./routes/network.js";
 import { online } from "./routes/online.js";
@@ -22,6 +26,7 @@ import { employees } from "./routes/employees.js";
 import { accounts, inventory, sms } from "./routes/ops2.js";
 import { bankAccounts } from "./routes/bank-accounts.js";
 import { alerts } from "./routes/alerts.js";
+import { pbxHook, voiceAudio } from "./routes/outside.js";
 import { packages } from "./routes/packages.js";
 import { payments } from "./routes/payments.js";
 import { platform } from "./routes/platform.js";
@@ -32,6 +37,7 @@ import { publicSaas } from "./routes/public-saas.js";
 import { remoteTunnelMerchant, remoteTunnelPublic } from "./routes/remote-tunnel.js";
 import { reports } from "./routes/reports.js";
 import { resellers } from "./routes/resellers.js";
+import { stock, store } from "./routes/stock.js";
 import { subscription } from "./routes/subscription.js";
 import { tickets } from "./routes/tickets.js";
 
@@ -64,6 +70,7 @@ export function createApp(deps: Deps) {
   const merchant = new Hono<AppEnv>();
   merchant.use("*", requireAuth);
   merchant.use("*", requirePlanFeature);
+  merchant.use("*", resellerGuard);
   merchant.route("/", subscription);
   merchant.route("/clients", clientsV2);
   merchant.route("/clients", clients);
@@ -71,6 +78,7 @@ export function createApp(deps: Deps) {
   merchant.route("/billing", billing);
   merchant.route("/billing", clearedBilling);
   merchant.route("/", mikrotik);
+  merchant.route("/hotspot", hotspot);
   merchant.route("/alerts", alerts);
   merchant.route("/online", online);
   merchant.route("/", network);
@@ -79,9 +87,12 @@ export function createApp(deps: Deps) {
   merchant.route("/trash", trash);
   merchant.route("/activity", activity);
   merchant.route("/employees", employees);
+  merchant.route("/inventory", stock);
   merchant.route("/inventory", inventory);
+  merchant.route("/store", store);
   merchant.route("/accounts", accounts);
   merchant.route("/accounts", bankAccounts);
+  merchant.route("/sms", messaging);
   merchant.route("/sms", sms);
   merchant.route("/", profileSettings);
   merchant.route("/reports", reports);
@@ -93,12 +104,14 @@ export function createApp(deps: Deps) {
   app.route("/v1/merchant", merchant);
   app.route("/v1/public/remote-tunnel", remoteTunnelPublic);
 
+  app.route("/v1/public", voiceAudio);
   app.route("/v1/public", publicPortal);
   app.route("/v1/public", publicSaas);
   app.route("/v1/platform", platform);
 
   // Machine-to-machine, authenticated by HMAC signature instead of a session.
   app.route("/v1/hooks", hooks);
+  app.route("/v1/pbx-hook", pbxHook);
 
   // RFC 9457 problem+json; never leak internals.
   app.onError((err, c) => {
@@ -107,6 +120,9 @@ export function createApp(deps: Deps) {
         { type: "about:blank", title: err.message, status: err.status, ...(err instanceof CodedError ? { code: err.code } : {}) },
         err.status,
       );
+    }
+    if (err instanceof StockError) {
+      return c.json({ type: "about:blank", title: err.message, status: err.status, code: err.code, ...err.info }, err.status);
     }
     const full = planLimitError(err);
     if (full) {

@@ -1,5 +1,6 @@
+import { isResellerRole } from "@isp/authz";
 import { encrypt } from "@isp/crypto";
-import {
+import { keepDeleted,
   appendActivity,
   blacklistRouterUsers,
   bulkPushClientsLive,
@@ -11,6 +12,7 @@ import {
   importSelectedRouterUsersLive,
   listRouterBlacklist,
   normalizeRouterEndpoint,
+  previewBulkPushLive,
   pushClientSecretLive,
   removeClientSecretLive,
   resolveDefaultBranchId,
@@ -29,6 +31,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import { assertClientsInScope } from "../lib/reseller.js";
 import { requirePermission } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
@@ -122,7 +125,7 @@ mikrotik.patch(
         pwEnc = encrypt(b.password, dek);
       }
       let nextBranchId: string | null = null;
-      if (b.branchId) {
+      if (b.branchId && !isResellerRole(user.role)) {
         nextBranchId = await resolveDefaultBranchId(tx, user.tenantId, { explicitBranchId: b.branchId }).catch(() => {
           throw new HTTPException(400, { message: "Invalid branch" });
         });
@@ -202,6 +205,17 @@ mikrotik.delete("/routers/:id", requirePermission("mikrotik.manage"), async (c) 
     }
 
     const pkgIds = linkedPkgs.map((p) => p.package_id);
+    const goingPkgs = mode === "delete_packages" && pkgIds.length
+      ? (await tx<{ id: string }[]>`
+          SELECT p.id FROM packages p WHERE p.id = ANY(${pkgIds}::uuid[])
+            AND NOT EXISTS (SELECT 1 FROM clients cl WHERE cl.package_id = p.id)
+            AND NOT EXISTS (SELECT 1 FROM router_ppp_profiles rp WHERE rp.package_id = p.id AND rp.router_id <> ${routerId})`).map((p) => p.id)
+      : [];
+    await keepDeleted(tx, user.tenantId, user.userId, {
+      section: "mikrotik", table: "routers", id: routerId, name: r.name,
+      also: [{ table: "packages", ids: goingPkgs }],
+      children: [{ table: "router_ppp_profiles", column: "router_id" }, { table: "reseller_packages", column: "router_id" }],
+    });
     await tx`DELETE FROM router_ppp_profiles WHERE router_id = ${routerId}`;
     if (mode === "delete_packages" && pkgIds.length > 0) {
       await tx`
@@ -411,6 +425,7 @@ mikrotik.post(
   zValidator("json", z.object({
     usernames: z.array(z.string().trim().min(1)).min(1).max(2000),
     expiresOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    codes: z.record(z.string(), z.string().trim().max(40)).optional(),
   })),
   async (c) => {
     const user = c.get("user");
@@ -550,17 +565,35 @@ mikrotik.get("/unknown-clients", requirePermission("mikrotik.view"), async (c) =
   return c.json(out);
 });
 
+/** What a bulk push would change on the router. Reads only. */
+mikrotik.post(
+  "/routers/:id/push-preview",
+  requirePermission("mikrotik.sync"),
+  zValidator("json", z.object({ clientIds: z.array(z.string().uuid()).max(10_000).optional() })),
+  async (c) => {
+    const user = c.get("user");
+    const { clientIds } = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientsInScope(tx, user, clientIds);
+      return previewBulkPushLive(tx, user.tenantId, c.req.param("id"), c.get("deps").kek, clientIds);
+    }).catch(mapRouterOsHttpError);
+    return c.json(res);
+  },
+);
+
+// The list is required: a push must never fall back to "everyone".
 mikrotik.post(
   "/routers/:id/bulk-push",
   requirePermission("mikrotik.sync"),
-  zValidator("json", z.object({ clientIds: z.array(z.string().uuid()).optional() }).optional()),
+  zValidator("json", z.object({ clientIds: z.array(z.string().uuid()).min(1).max(10_000) })),
   async (c) => {
     const user = c.get("user");
     const routerId = c.req.param("id");
-    const body = c.req.valid("json");
-    const res = await tenantTx(c.get("deps").sql, user, (tx) =>
-      bulkPushClientsLive(tx, user.tenantId, routerId, user.userId, c.get("deps").kek, body?.clientIds),
-    ).catch(mapRouterOsHttpError);
+    const { clientIds } = c.req.valid("json");
+    const res = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      await assertClientsInScope(tx, user, clientIds);
+      return bulkPushClientsLive(tx, user.tenantId, routerId, user.userId, c.get("deps").kek, clientIds);
+    }).catch(mapRouterOsHttpError);
     return c.json(res);
   },
 );

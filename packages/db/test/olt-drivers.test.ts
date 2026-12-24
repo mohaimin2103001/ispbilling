@@ -40,6 +40,17 @@ describe("OLT drivers over real SNMP packets", () => {
     expect(res.onus[1]!.offlineReason).toBe("unauthorised");
   });
 
+  it("BDCOM: reads the whole MAC table although the OLT lists it out of order", async () => {
+    const rows = bdcom();
+    const fdb = "1.3.6.1.2.1.17.7.1.2.2.1.2.";
+    for (let i = 1; i <= 90; i++) rows[`${fdb}405.8.64.243.34.177.${i}`] = i <= 3 ? 5 : 99; // most are on other ports
+    const o = await start(rows);
+    o.options.unsorted = fdb;
+    const up = (await read(o)).onus[0]!;
+    expect([...up.cpeMacs!].sort()).toEqual(["08:40:F3:22:B1:01", "08:40:F3:22:B1:02", "08:40:F3:22:B1:03", CPE1]);
+    expect(up.cpeVlans).toMatchObject({ [CPE1]: 120, "08:40:F3:22:B1:02": 405 });
+  });
+
   it("a rebadged OLT with a foreign vendor id is found by its tables", async () => {
     const rows = FAKE_OLTS.cdata_epon();
     rows["1.3.6.1.2.1.1.1.0"] = "EPON OLT";

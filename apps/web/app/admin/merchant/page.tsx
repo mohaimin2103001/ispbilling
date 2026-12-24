@@ -7,13 +7,14 @@ import { ClientStatusDot } from "../../../components/ClientStatusDot";
 import { DateInput } from "../../../components/DateInput";
 import { featureName } from "../../../components/Pricing";
 import { useAppShell } from "../../../components/Shell";
-import { CopyBox, Modal, Pager } from "../../../components/ui";
+import { CopyBox, Modal } from "../../../components/ui";
 import { api } from "../../../lib/api";
 import { errText } from "../../../lib/errors";
 import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../../lib/format";
 import { t, tf, type DictKey, type Lang } from "../../../lib/i18n";
 import { SAAS } from "../../../lib/i18n-saas";
 import { useApi } from "../../../lib/useApi";
+import { TableBox, usePageSize, type SortState } from "../../../components/TableBox";
 
 interface Merchant {
   id: string; name: string; slug: string; status: string; createdAt: string; contactName: string | null; phone: string | null; district: string | null; source: string | null; internalNote: string | null;
@@ -275,7 +276,7 @@ function Users({ id, lang }: { id: string; lang: Lang }) {
   return (
     <>
       {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
-      <div className="table-wrap">
+      <TableBox>
         <table>
           <thead><tr><th>{t(lang, "a_colName")}</th><th>{t(lang, "a_colRole")}</th><th className="num">{t(lang, "a_colClients")}</th><th>{t(lang, "a_colLogin")}</th><th>{t(lang, "a_colState")}</th><th /></tr></thead>
           <tbody>
@@ -300,7 +301,7 @@ function Users({ id, lang }: { id: string; lang: Lang }) {
             })}
           </tbody>
         </table>
-      </div>
+      </TableBox>
       {link && <Modal title={t(lang, "a_resetReady")} lang={lang} onClose={() => setLink(null)}><p>{t(lang, "a_linkHelp")}</p><CopyBox text={link} lang={lang} /></Modal>}
     </>
   );
@@ -311,18 +312,20 @@ function Clients({ id, lang }: { id: string; lang: Lang }) {
   const [q, setQ] = useState("");
   const [asked, setAsked] = useState("");
   const [page, setPage] = useState(1);
+  const [pageSize] = usePageSize();
+  const [by, setBy] = useState<SortState | null>(null);
   useEffect(() => {
     const x = setTimeout(() => (setAsked(q.trim()), setPage(1)), 250);
     return () => clearTimeout(x);
   }, [q]);
-  const { data, error } = useApi<{ items: ClientRow[]; total: number; pageSize: number }>(`/v1/platform/merchants/${id}/clients?${new URLSearchParams({ q: asked, page: String(page) })}`);
+  const { data, error } = useApi<{ items: ClientRow[]; total: number; pageSize: number }>(`/v1/platform/merchants/${id}/clients?${new URLSearchParams({ q: asked, page: String(page), pageSize: String(pageSize), ...(by ? { by: by.key, dir: by.dir } : {}) })}`);
   return (
     <>
       <div className="toolbar"><input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t(lang, "clientSearchPlaceholder")} aria-label={t(lang, "clientSearchPlaceholder")} /></div>
       {error && <div className="error">{error}</div>}
-      <div className="table-wrap">
+      <TableBox pager={{ page, total: data?.total ?? 0, onPage: setPage }} sort={{ value: by, onSort: (s) => (setBy(s), setPage(1)) }}>
         <table>
-          <thead><tr><th>{t(lang, "a_colName")}</th><th>PPPoE</th><th>{t(lang, "a_colPackage")}</th><th>{t(lang, "s_resellersRow")}</th><th>{t(lang, "a_colState")}</th><th>{t(lang, "a_colEnds")}</th><th className="num">{t(lang, "a_colDue")}</th></tr></thead>
+          <thead><tr><th data-key="name">{t(lang, "a_colName")}</th><th data-key="pppoe">PPPoE</th><th data-key="package">{t(lang, "a_colPackage")}</th><th data-key="reseller">{t(lang, "s_resellersRow")}</th><th data-key="status">{t(lang, "a_colState")}</th><th data-key="expires">{t(lang, "a_colEnds")}</th><th className="num" data-key="due">{t(lang, "a_colDue")}</th></tr></thead>
           <tbody>
             {data?.items.map((c) => (
               <tr key={c.id}>
@@ -338,8 +341,7 @@ function Clients({ id, lang }: { id: string; lang: Lang }) {
             {data?.items.length === 0 && <tr><td colSpan={7} className="empty">{t(lang, "a_nothing")}</td></tr>}
           </tbody>
         </table>
-      </div>
-      {data && <Pager page={page} total={data.total} pageSize={data.pageSize} onPage={setPage} lang={lang} />}
+      </TableBox>
     </>
   );
 }
@@ -348,7 +350,7 @@ function Logins({ id, lang }: { id: string; lang: Lang }) {
   const { data, error } = useApi<{ items: { id: number; email: string; ip: string | null; ok: boolean; at: string }[] }>(`/v1/platform/merchants/${id}/logins`);
   if (error) return <div className="error">{error}</div>;
   return (
-    <div className="table-wrap">
+    <TableBox>
       <table>
         <thead><tr><th>{t(lang, "a_colTime")}</th><th>{t(lang, "a_colWho")}</th><th>{t(lang, "a_colIp")}</th><th>{t(lang, "a_colState")}</th></tr></thead>
         <tbody>
@@ -356,7 +358,7 @@ function Logins({ id, lang }: { id: string; lang: Lang }) {
           {data?.items.length === 0 && <tr><td colSpan={4} className="empty">{t(lang, "a_nothing")}</td></tr>}
         </tbody>
       </table>
-    </div>
+    </TableBox>
   );
 }
 

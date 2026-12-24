@@ -77,11 +77,19 @@ describe("expenses and accounts", () => {
     expect(await tenantTx(db.sql, ctx(t.tenantId), (tx) => expenseMonth(tx, "2027-01"))).toMatchObject({ totalPaisa: 0 });
 
     await db.admin`INSERT INTO payments (tenant_id, client_id, amount_paisa, method, received_at) VALUES (${t.tenantId}, ${t.clientIds[0]!}, 1000000, 'cash', '2026-12-03T05:00:00Z')`;
-    expect(await tenantTx(db.sql, ctx(t.tenantId), (tx) => monthSummary(tx, "2026-12"))).toEqual({ month: "2026-12", incomePaisa: 1_000_000, expensePaisa: 300_000, netPaisa: 700_000 });
+    expect(await tenantTx(db.sql, ctx(t.tenantId), (tx) => monthSummary(tx, "2026-12"))).toMatchObject({
+      month: "2026-12", incomePaisa: 1_000_000, expensePaisa: 300_000, netPaisa: 700_000,
+      incomeBySource: [{ source: "bills", totalPaisa: 1_000_000 }, { source: "hotspot", totalPaisa: 0 }, { source: "sales", totalPaisa: 0 }, { source: "other", totalPaisa: 0 }],
+    });
   });
 });
 
 describe("sms wallet", () => {
+  // Our own gateway has to be there before anything is sold; nothing is delivered in this file.
+  beforeAll(async () => {
+    await db.admin`INSERT INTO platform_message_gateways (channel, name, config_enc) VALUES ('sms', 'Test', '\\x00')`;
+  });
+
   it("debits exact segments, treats Bangla as UCS-2, refuses when broke, and refunds failures once", async () => {
     const t = await seedTenant(db.admin, "sms-a", 1);
     const c = t.clientIds[0]!;

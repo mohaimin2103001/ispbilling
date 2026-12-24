@@ -1,7 +1,8 @@
-import { matchTransfer, verifyBalanceChain, type DateStr } from "@isp/domain";
+import { matchByReference, verifyBalanceChain, type DateStr } from "@isp/domain";
+import { autoCreditHold } from "./auto-credit.js";
 import { collectPaymentV2, type PaymentMethodV2 } from "./billing-v2.js";
 import { appendActivity, enqueue } from "./ledger.js";
-import { settleClaimForTransfer } from "./portal-claims.js";
+import { normalizeTrxId, settleClaimForTransfer } from "./portal-claims.js";
 import type { Tx } from "./tenant.js";
 
 export interface PaySystemSmsInput {
@@ -16,6 +17,8 @@ export interface PaySystemSmsInput {
   reference?: string | null;
   paymentDate: DateStr;
   rawPayload?: unknown;
+  /** The Pay System server already proved the balance chain, money going out included. Only for its signed hook. */
+  chainVerified?: boolean;
 }
 
 /**
@@ -24,20 +27,22 @@ export interface PaySystemSmsInput {
  * 1. Correct sender ID
  * 2. Balance chain matches (prev_balance + amount == new_balance)
  * 3. TrxID never seen before
- * 4. Confident client match
+ * 4. Reference is exactly one client's PPPoE username / Client ID (phone and amount are never used to guess)
+ * 5. Amount (with the last 24 hours) is within 3x the client's monthly bill
  * Otherwise:
  * - Failed security/balance check -> "suspicious" hold (staff approve/reject in 1 click).
- * - Passed security, no confident match -> "unmatched" list (staff assign in 1 click).
+ * - Passed security but no match, or over the limit -> "unmatched" list (staff assign in 1 click).
  */
-export async function ingestPaySystemSms(tx: Tx, input: PaySystemSmsInput) {
+export async function ingestPaySystemSms(tx: Tx, raw: PaySystemSmsInput) {
+  const input = { ...raw, trxId: normalizeTrxId(raw.trxId) };
   // Check duplicate TrxID across incoming_transfers and payments
   const [dupTrx] = await tx<{ id: string }[]>`
-    SELECT id FROM incoming_transfers WHERE tenant_id = ${input.tenantId} AND provider = ${input.provider} AND trx_id = ${input.trxId}`;
+    SELECT id FROM incoming_transfers WHERE tenant_id = ${input.tenantId} AND provider = ${input.provider} AND upper(trx_id) = ${input.trxId}`;
   if (dupTrx) {
     return { status: "duplicate" as const, transferId: dupTrx.id, reasonKey: "duplicate_trx_id" };
   }
   const [dupPay] = await tx<{ id: string }[]>`
-    SELECT id FROM payments WHERE tenant_id = ${input.tenantId} AND method = ${input.provider} AND trx_id = ${input.trxId}`;
+    SELECT id FROM payments WHERE tenant_id = ${input.tenantId} AND method = ${input.provider} AND upper(trx_id) = ${input.trxId}`;
   if (dupPay) {
     return { status: "duplicate" as const, reasonKey: "duplicate_trx_id" };
   }
@@ -52,7 +57,9 @@ export async function ingestPaySystemSms(tx: Tx, input: PaySystemSmsInput) {
   let holdReasonKey: string | null = null;
   const prevBalance = acct ? Number(acct.last_balance_paisa) : 0;
 
-  if (!acct) {
+  if (input.chainVerified) {
+    securityOk = true;
+  } else if (!acct) {
     holdReasonKey = "unknown_collection_account";
   } else {
     const chain = verifyBalanceChain({
@@ -95,10 +102,12 @@ export async function ingestPaySystemSms(tx: Tx, input: PaySystemSmsInput) {
   }
 
   // Advance balance chain
-  await tx`
-    UPDATE collection_accounts
-    SET last_balance_paisa = ${input.statedNewBalancePaisa!}, updated_at = now()
-    WHERE id = ${acct!.id}`;
+  if (acct) {
+    await tx`
+      UPDATE collection_accounts
+      SET last_balance_paisa = ${input.statedNewBalancePaisa!}, updated_at = now()
+      WHERE id = ${acct.id}`;
+  }
 
   // The subscriber already submitted this TrxID in the portal: strongest possible match.
   if (input.provider === "bkash" || input.provider === "nagad") {
@@ -144,26 +153,16 @@ export async function ingestPaySystemSms(tx: Tx, input: PaySystemSmsInput) {
     }
   }
 
-  // Matching engine: (1) username/ID in reference, (2) sender mobile, (3) exact due amount
-  const candidates = await tx<{ client_id: string; pppoe_username: string; phone: string; due_paisa: string }[]>`
-    SELECT id AS client_id, pppoe_username, phone, due_paisa
+  const candidates = await tx<{ clientId: string; pppoeUsername: string | null; code: string | null; blocked: boolean }[]>`
+    SELECT id AS "clientId", pppoe_username::text AS "pppoeUsername", code, is_blocked AS blocked
     FROM clients WHERE tenant_id = ${input.tenantId} AND deleted_at IS NULL`;
-
-  const match = matchTransfer(
-    {
-      reference: input.reference ?? null,
-      senderMsisdn: input.senderMsisdn ?? null,
-      amountPaisa: input.amountPaisa,
-    },
-    candidates.map((c) => ({
-      clientId: c.client_id,
-      pppoeUsername: c.pppoe_username,
-      phone: c.phone,
-      duePaisa: Number(c.due_paisa),
-    })),
-  );
-
-  if (match.kind === "matched") {
+  const match = matchByReference(input.reference, candidates);
+  let holdKey: string | null = null;
+  if (match.kind === "unmatched") holdKey = match.reason;
+  // Billing refuses a blocked line by throwing, which would lose the record of the money.
+  else if (candidates.find((c) => c.clientId === match.clientId)?.blocked) holdKey = "client_blocked";
+  else holdKey = await autoCreditHold(tx, input.tenantId, match.clientId, input.amountPaisa);
+  if (match.kind === "matched" && !holdKey) {
     const settled = await collectPaymentV2(tx, {
       tenantId: input.tenantId,
       clientId: match.clientId,
@@ -217,9 +216,9 @@ export async function ingestPaySystemSms(tx: Tx, input: PaySystemSmsInput) {
       ${input.tenantId}, ${input.provider}, ${input.trxId}, ${input.amountPaisa},
       ${input.senderMsisdn ?? null}, ${input.reference ?? null}, 'unmatched',
       'pay_system', ${prevBalance}, ${input.statedNewBalancePaisa!}, ${input.senderId},
-      ${match.reason}, ${tx.json((input.rawPayload ?? {}) as never)}
+      ${holdKey}, ${tx.json((input.rawPayload ?? {}) as never)}
     )
     RETURNING id`;
 
-  return { status: "unmatched" as const, transferId: ins!.id, reasonKey: match.reason };
+  return { status: "unmatched" as const, transferId: ins!.id, reasonKey: holdKey };
 }

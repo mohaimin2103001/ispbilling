@@ -3,7 +3,7 @@ import { checkDeviceHost, deviceLookup } from "./device-host.js";
 
 /**
  * Small SNMP v2c client: GET, GETNEXT and GETBULK walks over one UDP socket.
- * Used by the OLT drivers to read whole ONU tables. It only ever reads; there is no SET.
+ * The OLT drivers only read with it. The one write is `setInteger`, used to restart an ONU.
  */
 
 export type SnmpValue =
@@ -19,7 +19,7 @@ export interface VarBind {
   missing: boolean;
 }
 
-export const PDU = { get: 0xa0, next: 0xa1, response: 0xa2, bulk: 0xa5 } as const;
+export const PDU = { get: 0xa0, next: 0xa1, response: 0xa2, set: 0xa3, bulk: 0xa5 } as const;
 
 /* ───────── BER ───────── */
 
@@ -258,7 +258,7 @@ export class SnmpSession {
     this.sock.close();
   }
 
-  private attempt(pdu: number, oids: string[], a: number, b: number, timeoutMs: number): Promise<SnmpMessage> {
+  private attempt(pdu: number, oids: string[], a: number, b: number, timeoutMs: number, value?: Buffer): Promise<SnmpMessage> {
     const requestId = this.nextId;
     this.nextId = this.nextId >= 0x7ffffff0 ? 1 : this.nextId + 1;
     return new Promise((resolve, reject) => {
@@ -274,7 +274,7 @@ export class SnmpSession {
         ok: (m) => { done(); resolve(m); },
         fail: (e) => { done(); reject(e); },
       });
-      const pkt = encodeMessage({ community: this.community, pdu, requestId, a, b, binds: oids.map((oid) => ({ oid })) });
+      const pkt = encodeMessage({ community: this.community, pdu, requestId, a, b, binds: oids.map((oid) => ({ oid, value })) });
       this.sock.send(pkt, this.port, this.host, (err) => {
         if (err) this.waiting.get(requestId)?.fail(err);
       });
@@ -304,6 +304,11 @@ export class SnmpSession {
     if (m.a !== 0) return out;
     for (const v of m.binds) if (!v.missing && v.value.type !== "none") out.set(v.oid, v.value);
     return out;
+  }
+
+  /** Write one number and return the device's error-status (0 = accepted). Sent once only: a repeat could act twice. */
+  async setInteger(oid: string, value: number): Promise<number> {
+    return (await this.attempt(PDU.set, [oid], 0, 0, this.timeoutMs, encodeInteger(value))).a;
   }
 
   private async step(from: string): Promise<VarBind[]> {
@@ -337,15 +342,19 @@ export class SnmpSession {
     let cursor = root;
     for (;;) {
       const binds = await this.step(cursor);
-      if (binds.length === 0) return rows;
+      // BDCOM lists learned MAC addresses in its own hash order, so rows may go backwards.
+      // Only a reply with nothing new in it means the agent is going round in circles.
+      let fresh = false;
       for (const v of binds) {
         if (v.missing || !v.oid.startsWith(prefix)) return rows;
-        // A broken agent that goes backwards would loop for ever.
-        if (compareOid(v.oid, cursor) <= 0) return rows;
         cursor = v.oid;
-        rows.set(v.oid.slice(prefix.length), v.value);
+        const index = v.oid.slice(prefix.length);
+        if (rows.has(index)) continue;
+        fresh = true;
+        rows.set(index, v.value);
         if (rows.size >= maxRows) return rows;
       }
+      if (!fresh) return rows;
     }
   }
 }

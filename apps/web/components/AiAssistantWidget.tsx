@@ -1,6 +1,7 @@
 "use client";
 import { useState, type FormEvent } from "react";
 import { api } from "../lib/api";
+import { errText } from "../lib/errors";
 import { t, type Lang } from "../lib/i18n";
 import { Icon } from "./Icon";
 
@@ -34,7 +35,7 @@ export function AiAssistantWidget({
     } catch (ex) {
       setMessages((prev) => [
         ...prev,
-        { role: "bot", text: ex instanceof Error ? ex.message : t(lang, "failedLabel") },
+        { role: "bot", text: errText(lang, ex) },
       ]);
     } finally {
       setBusy(false);

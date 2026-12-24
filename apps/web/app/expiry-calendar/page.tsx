@@ -6,6 +6,9 @@ import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
+import { ClientBulkBar, PickPage, PickRow, usePicks } from "../../components/ClientBulkBar";
+import { TableBox, useTableRows } from "../../components/TableBox";
+import { downloadCsv } from "../../lib/csv";
 
 interface ExpiryClientRow {
   id: string;
@@ -36,7 +39,7 @@ export default function ExpiryCalendarPage() {
   const [q, setQ] = useState("");
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [dayUsers, setDayUsers] = useState<ExpiryClientRow[]>([]);
-  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const picks = usePicks();
   const [rechargeClient, setRechargeClient] = useState<ExpiryClientRow | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -68,38 +71,39 @@ export default function ExpiryCalendarPage() {
 
   const openDay = (d: string) => {
     setSelectedDay(d);
-    setPicked(new Set());
+    picks.set([]);
     api<{ items: ExpiryClientRow[] }>(`/v1/merchant/billing/expiry-calendar/day/${d}`)
       .then((r) => setDayUsers(r.items))
       .catch(() => {});
   };
 
+  // The dashboard opens a day directly: ?day=2026-12-24
+  useEffect(() => {
+    const day = new URLSearchParams(window.location.search).get("day") ?? "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(day)) openDay(day);
+  }, []);
+
   const todayIso = new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 10);
   const isPastDay = Boolean(selectedDay && selectedDay < todayIso);
 
-  const togglePick = (id: string) => {
-    setPicked((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
   const makeInactive = async () => {
-    if (picked.size === 0) return;
-    if (!window.confirm(`${t(lang, "confirmMakeInactivePrefix")} ${formatNum(picked.size, lang)}?`)) return;
+    if (picks.ids.size === 0) return;
+    if (!window.confirm(`${t(lang, "confirmMakeInactivePrefix")} ${formatNum(picks.ids.size, lang)}?`)) return;
     const res = await api<{ affected: number }>("/v1/merchant/billing/expiry-calendar/bulk-action", {
       method: "POST",
-      json: { action: "make_inactive", clientIds: [...picked] },
+      json: { action: "make_inactive", clientIds: [...picks.ids] },
     });
     setMsg(`${t(lang, "makeInactiveBtn")}: ${formatNum(res.affected, lang)}`);
-    setPicked(new Set());
+    picks.set([]);
     if (selectedDay) openDay(selectedDay);
     loadCalendar();
   };
 
   const shownClients = selectedDay ? dayUsers : monthClients;
+  const table = useTableRows(shownClients, {
+    name: (u) => u.name, login: (u) => u.pppoeUsername, package: (u) => u.packageName, expires: (u) => u.expiresOn,
+    bill: (u) => u.billPaisa, due: (u) => u.duePaisa, status: (u) => (u.paid ? "paid" : u.status),
+  });
 
   return (
     <Shell>
@@ -127,7 +131,7 @@ export default function ExpiryCalendarPage() {
 
       {/* Filter + Full-Month Search */}
       <div className="toolbar">
-        <input
+        <input type="search"
           placeholder={t(lang, "monthSearchClientsPh")}
           value={q}
           onChange={(e) => { setQ(e.target.value); setSelectedDay(null); }}
@@ -170,34 +174,53 @@ export default function ExpiryCalendarPage() {
           <h3>
             {selectedDay ? `${t(lang, "expiringOnLabel")}: ${formatDisplayDate(selectedDay, lang)}` : t(lang, "monthOverdueExpiryTitle")} ({formatNum(shownClients.length, lang)})
           </h3>
-          {picked.size > 0 && (
+          {picks.ids.size > 0 && (
             <button type="button" className="sc-btn danger" onClick={makeInactive}>
-              {t(lang, "makeInactiveBtn")} ({formatNum(picked.size, lang)})
+              {t(lang, "makeInactiveBtn")} ({formatNum(picks.ids.size, lang)})
             </button>
           )}
         </div>
-        <div className="table-wrap">
+        <TableBox
+          pager={table.pager}
+          sort={table.sort}
+          left={
+            <ClientBulkBar
+              picks={picks}
+              allIds={shownClients.map((u) => u.id)}
+              onDone={() => {
+                if (selectedDay) openDay(selectedDay);
+                loadCalendar();
+              }}
+              onExport={() => downloadCsv("expiry", [
+                [t(lang, "nameCol"), "PPPoE", t(lang, "phone"), t(lang, "packageCol"), t(lang, "expireDate"), t(lang, "billCol"), t(lang, "dueAmountCol"), t(lang, "statusCol")],
+                ...shownClients.filter((u) => picks.ids.has(u.id)).map((u) => [
+                  u.name, u.pppoeUsername, u.mobile, u.packageName, u.expiresOn, u.billPaisa / 100, u.duePaisa / 100, u.paid ? t(lang, "paid") : formatStatusLabel(u.status, lang),
+                ]),
+              ])}
+            />
+          }
+        >
           <table>
             <thead>
               <tr>
-                <th />
-                <th>{t(lang, "nameCol")}</th>
-                <th>PPPoE</th>
-                <th>{t(lang, "packageCol")}</th>
-                <th>{t(lang, "expireDate")}</th>
-                <th>{t(lang, "billCol")}</th>
-                <th>{t(lang, "dueAmountCol")}</th>
-                <th>{t(lang, "statusCol")}</th>
+                <th><PickPage picks={picks} ids={table.shown.map((u) => u.id)} /></th>
+                <th data-key="name">{t(lang, "nameCol")}</th>
+                <th data-key="login">PPPoE</th>
+                <th data-key="package">{t(lang, "packageCol")}</th>
+                <th data-key="expires">{t(lang, "expireDate")}</th>
+                <th data-key="bill">{t(lang, "billCol")}</th>
+                <th data-key="due">{t(lang, "dueAmountCol")}</th>
+                <th data-key="status">{t(lang, "statusCol")}</th>
                 <th>{t(lang, "actionsCol")}</th>
               </tr>
             </thead>
             <tbody>
-              {shownClients.map((u) => {
+              {table.shown.map((u) => {
                 const overdue = Boolean(u.isOverdueUnrecharged || (u.expiresOn && u.expiresOn < todayIso && !u.paid));
                 return (
                   <tr key={u.id} style={overdue ? { background: "var(--red-bg)" } : undefined}>
                     <td>
-                      <input type="checkbox" checked={picked.has(u.id)} onChange={() => togglePick(u.id)} />
+                      <PickRow picks={picks} id={u.id} label={u.name} />
                     </td>
                     <td>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -229,7 +252,7 @@ export default function ExpiryCalendarPage() {
               )}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
 
       {rechargeClient && (

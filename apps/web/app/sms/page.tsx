@@ -1,510 +1,340 @@
 "use client";
-import { smsInfo } from "@isp/domain";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import Link from "next/link";
+import { Suspense, useEffect, useState, type FormEvent } from "react";
+import { useSearchParams } from "next/navigation";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
-import { api } from "../../lib/api";
-import { formatDateTime, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
-import { t } from "../../lib/i18n";
+import { BulkSms, Placeholders, SmsLength, smsMoney, SmsRoute, templateName, type SmsCost } from "../../components/SmsCompose";
+import { SmsGateways } from "../../components/SmsGateways";
+import { TableBox } from "../../components/TableBox";
+import { Modal } from "../../components/ui";
+import { api, ApiError } from "../../lib/api";
+import { errText } from "../../lib/errors";
+import { formatDateTime, formatNum } from "../../lib/format";
+import { t, tf, type DictKey, type Lang } from "../../lib/i18n";
+import { SAAS } from "../../lib/i18n-saas";
+import { useApi } from "../../lib/useApi";
 
-interface WalletInfo {
-  balancePaisa: number;
-  ratePaisa: number;
-  voiceRatePaisa: number;
-  voiceEnabled: boolean;
-  textSpentPaisa: number;
-  voiceSpentPaisa: number;
-}
-
-interface Msg {
-  id: string;
-  to: string;
-  body: string;
-  encoding?: string;
-  segments: number;
-  costPaisa: string | number;
-  status: string;
-  createdAt: string;
-}
-
-interface SmsTemplateItem {
-  key: string;
-  body: string;
-  isDefault: boolean;
-}
-
-interface SmsTemplateVar {
-  key: string;
-  sample: string;
-  labelBn: string;
-  labelEn?: string;
-}
-
+interface Way { source: "platform" | "own"; name: string | null; ready: boolean }
+interface Wallet { balancePaisa: number; ratePaisa: number; voiceRatePaisa: number; voicePulseSec: number; textSpentPaisa: number; voiceSpentPaisa: number; sms: Way; voice: Way }
+interface Msg { id: string; to: string; body: string; segments: number; costPaisa: string | number; status: string; createdAt: string; source: "platform" | "own" | null; failReason: string | null; bulk: boolean }
+interface Template { key: string; title: string | null; body: string; own: boolean }
+interface Variable { key: string; sample: string; labelBn: string; labelEn: string }
 interface VoiceConfig {
-  voiceEnabled: boolean;
-  voiceRatePaisa: number;
-  audioMode: "system_default" | "uploaded";
-  audioFilename: string | null;
-  audioMime: string | null;
-  audioDataUrl: string | null;
-  remindBeforeExpiry: boolean;
-  beforeDays: number;
-  remindAfterExpiry: boolean;
-  afterDays: number;
-  dueVoiceEnabled: boolean;
-  resellerVoiceEnabled: boolean;
+  voiceEnabled: boolean; audioMode: "system_default" | "uploaded" | "link"; audioFilename: string | null; audioMime: string | null; audioDataUrl: string | null; audioRef: string | null; audioDurationSec: number | null;
+  remindBeforeExpiry: boolean; beforeDays: number; remindAfterExpiry: boolean; afterDays: number; dueVoiceEnabled: boolean; resellerVoiceEnabled: boolean;
 }
+interface VoiceLog { id: string; toPhone: string; recipientName: string | null; triggerType: string; audioSource: string; durationSec: number; pulses: number; costPaisa: string; status: string; createdAt: string; source: "platform" | "own" | null; failReason: string | null }
+interface Quote { source: "platform" | "own"; durationSec: number; pulses: number; costPaisa: number; problem: string | null }
 
-interface VoiceLog {
-  id: string;
-  toPhone: string;
-  recipientName: string | null;
-  triggerType: string;
-  audioSource: string;
-  durationSec: number;
-  costPaisa: string;
-  status: string;
-  createdAt: string;
-}
+type Tab = "send" | "bulk" | "voice" | "templates" | "gateways";
+const COLOR: Record<string, string> = { sent: "green", answered: "green", failed: "red", no_answer: "gray" };
 
 export default function SmsPage() {
-  const { lang } = useAppShell();
-  const [tab, setTab] = useState<"text" | "voice">("text");
-  const [wallet, setWallet] = useState<WalletInfo | null>(null);
-  const [msgs, setMsgs] = useState<Msg[]>([]);
-  const [templates, setTemplates] = useState<SmsTemplateItem[]>([]);
-  const [vars, setVars] = useState<SmsTemplateVar[]>([]);
-  const [voiceCfg, setVoiceCfg] = useState<VoiceConfig>({
-    voiceEnabled: false,
-    voiceRatePaisa: 60,
-    audioMode: "system_default",
-    audioFilename: null,
-    audioMime: null,
-    audioDataUrl: null,
-    remindBeforeExpiry: true,
-    beforeDays: 3,
-    remindAfterExpiry: false,
-    afterDays: 2,
-    dueVoiceEnabled: false,
-    resellerVoiceEnabled: false,
-  });
-  const [voiceLogs, setVoiceLogs] = useState<VoiceLog[]>([]);
+  return <Suspense><Sms /></Suspense>;
+}
 
-  const [toPhone, setToPhone] = useState("");
-  const [body, setBody] = useState("");
+function Sms() {
+  const { lang, me } = useAppShell();
+  const owner = me?.role === "merchant";
+  const can = (p: string) => owner || Boolean(me?.permissions.includes(p));
+  const wanted = useSearchParams().get("tab") as Tab | null;
+  const [tab, setTab] = useState<Tab>("send");
   const [note, setNote] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const wallet = useApi<Wallet>("/v1/merchant/sms/wallet/summary");
+  const msgs = useApi<{ items: Msg[] }>(tab === "send" || tab === "bulk" ? "/v1/merchant/sms/messages" : null);
+  const templates = useApi<{ items: Template[]; variables: Variable[] }>("/v1/merchant/sms/templates");
+  const tabs: Tab[] = ["send", ...(can("sms.send") ? ["bulk" as const] : []), "voice", ...(can("sms.manage") ? ["templates" as const] : []), ...(owner ? ["gateways" as const] : [])];
+  const known = tabs.join();
+  useEffect(() => { if (wanted && known.split(",").includes(wanted)) setTab(wanted); }, [wanted, known]);
 
-  const [selectedTpl, setSelectedTpl] = useState("bill_reminder");
-  const [tplBody, setTplBody] = useState("");
-  const [tplPreview, setTplPreview] = useState<string | null>(null);
-
-  const [voiceTo, setVoiceTo] = useState("");
-  const [voiceName, setVoiceName] = useState("");
-  const [voiceTrigger, setVoiceTrigger] = useState<"manual" | "before_expiry" | "after_expiry" | "due_voice" | "reseller_voice">("manual");
-
-  const info = useMemo(() => smsInfo(body), [body]);
-  const textRate = wallet?.ratePaisa ?? 40;
-  const cost = info.segments * textRate;
-
-  const loadAll = useCallback(() => {
-    api<WalletInfo>("/v1/merchant/sms/wallet/summary").then(setWallet).catch(() => {});
-    api<{ items: Msg[] }>("/v1/merchant/sms/messages").then((r) => setMsgs(r.items ?? [])).catch(() => {});
-    api<{ items: SmsTemplateItem[]; variables: SmsTemplateVar[] }>("/v1/merchant/sms/templates")
-      .then((r) => {
-        const list = r.items ?? [];
-        setTemplates(list);
-        setVars(r.variables ?? []);
-        const pick = list.find((x) => x.key === selectedTpl) ?? list[0];
-        if (pick) {
-          setSelectedTpl(pick.key);
-          setTplBody(pick.body);
-        }
-      })
-      .catch(() => {});
-    api<VoiceConfig>("/v1/merchant/sms/voice/config").then(setVoiceCfg).catch(() => {});
-    api<{ items: VoiceLog[] }>("/v1/merchant/sms/voice/logs").then((r) => setVoiceLogs(r.items ?? [])).catch(() => {});
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
+  // Messages leave a few seconds after they were written, so the list is looked at again while some wait.
+  const waiting = msgs.data?.items.some((m) => m.source && (m.status === "queued" || m.status === "sending"));
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    if (!waiting) return;
+    const id = setInterval(() => (msgs.reload(), wallet.reload()), 5000);
+    return () => clearInterval(id);
+  }, [waiting, msgs.reload, wallet.reload]);
 
-  const handleSelectTpl = (key: string) => {
-    setSelectedTpl(key);
-    const found = templates.find((x) => x.key === key);
-    if (found) {
-      setTplBody(found.body);
-      setTplPreview(null);
-    }
-  };
-
-  async function sendText(e: FormEvent) {
-    e.preventDefault();
-    setNote(null);
-    setErr(null);
-    try {
-      await api("/v1/merchant/sms/send", { method: "POST", json: { to: toPhone, body } });
-      setBody("");
-      setToPhone("");
-      setNote(t(lang, "queuedForSendMsg"));
-      loadAll();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  }
-
-  async function previewTemplate() {
-    if (!tplBody.trim()) return;
-    setErr(null);
-    try {
-      const r = await api<{ rendered: string }>("/v1/merchant/sms/preview", {
-        method: "POST",
-        json: { body: tplBody },
-      });
-      setTplPreview(r.rendered);
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  }
-
-  async function saveTemplate(e: FormEvent) {
-    e.preventDefault();
-    if (!selectedTpl || !tplBody.trim()) return;
-    setErr(null);
-    setNote(null);
-    try {
-      await api(`/v1/merchant/sms/templates/${selectedTpl}`, {
-        method: "PUT",
-        json: { body: tplBody },
-      });
-      setNote(`${selectedTpl}: ✓`);
-      loadAll();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  }
-
-  async function saveVoiceCfg(e: FormEvent) {
-    e.preventDefault();
-    setErr(null);
-    setNote(null);
-    try {
-      await api("/v1/merchant/sms/voice/config", { method: "PUT", json: voiceCfg });
-      setNote(t(lang, "savedMsg"));
-      loadAll();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  }
-
-  async function sendVoice(e: FormEvent) {
-    e.preventDefault();
-    setErr(null);
-    setNote(null);
-    try {
-      await api("/v1/merchant/sms/voice/send", {
-        method: "POST",
-        json: { to: voiceTo, recipientName: voiceName || undefined, triggerType: voiceTrigger },
-      });
-      setVoiceTo("");
-      setVoiceName("");
-      setNote(t(lang, "queuedForSendMsg"));
-      loadAll();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  }
-
+  const w = wallet.data;
+  const sent = (text: string) => (setNote(text), msgs.reload(), wallet.reload());
+  const cost: SmsCost | null = w && { source: w.sms.source, gatewayName: w.sms.name, ready: w.sms.ready, ratePaisa: w.sms.source === "own" ? 0 : w.ratePaisa, balancePaisa: w.balancePaisa };
+  const usesOurs = w && ((w.sms.source === "platform" && w.sms.ready) || (w.voice.source === "platform" && w.voice.ready));
   return (
     <Shell>
-      <div className="toolbar" style={{ marginBottom: 14, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <h2 style={{ margin: 0 }}>{t(lang, "smsNav")}</h2>
+      <div className="page-head">
+        <h1>{t(lang, "smsNav")}</h1>
         <div style={{ display: "flex", gap: 8 }}>
-          <button type="button" className={`sc-btn ${tab === "text" ? "primary" : ""}`} onClick={() => setTab("text")}>{t(lang, "smsTextTab")}</button>
-          <button type="button" className={`sc-btn ${tab === "voice" ? "primary" : ""}`} onClick={() => setTab("voice")}>{t(lang, "smsVoiceTab")}</button>
+          {can("sms.manage") && <SectionTrash section="sms" lang={lang} onRestored={templates.reload} />}
+          {owner && <Link className="sc-btn primary" href="/plan/">{t(lang, "mg_recharge")}</Link>}
         </div>
       </div>
-
-      <div className="stats" style={{ marginBottom: 14 }}>
-        <div className="stat">
-          <div className="label">{t(lang, "smsBalanceCard")}</div>
-          <div className="num" style={{ color: (wallet?.balancePaisa ?? 0) <= 0 ? "var(--red)" : "var(--green-600)" }}>
-            {wallet ? formatMoney(wallet.balancePaisa, lang, { decimals: true }) : "…"}
-          </div>
-        </div>
-        <div className="stat">
-          <div className="label">{t(lang, "perSmsCard")}</div>
-          <div className="num">{formatMoney(textRate, lang, { decimals: true })}</div>
-        </div>
-        <div className="stat">
-          <div className="label">{t(lang, "voiceRateCard")}</div>
-          <div className="num">{formatMoney(wallet?.voiceRatePaisa ?? voiceCfg.voiceRatePaisa, lang, { decimals: true })}</div>
-        </div>
-        <div className="stat">
-          <div className="label">{t(lang, "textSpentCard")}</div>
-          <div className="num">{formatMoney(wallet?.textSpentPaisa ?? 0, lang, { decimals: true })}</div>
-        </div>
-        <div className="stat">
-          <div className="label">{t(lang, "voiceSpentCard")}</div>
-          <div className="num">{formatMoney(wallet?.voiceSpentPaisa ?? 0, lang, { decimals: true })}</div>
-        </div>
-      </div>
-
-      {wallet && wallet.balancePaisa <= 0 && (
-        <div className="banner danger" style={{ marginBottom: 14 }}>
-          {t(lang, "smsZeroBalanceStopNote")}
+      {wallet.error && <div className="error" style={{ marginBottom: 12 }}>{wallet.error}</div>}
+      {w && (
+        <div className="stats">
+          <div className="stat"><div className="label">{t(lang, "mg_balance")}</div><div className="num" style={usesOurs && w.balancePaisa <= 0 ? { color: "var(--red)" } : undefined}>{smsMoney(w.balancePaisa, lang)}</div></div>
+          <div className="stat"><div className="label">{t(lang, "mg_perPart")}</div><div className="num">{w.sms.source === "own" ? "—" : smsMoney(w.ratePaisa, lang)}</div><div className="hint">{w.sms.source === "own" ? tf(lang, "mg_viaOwn", { n: w.sms.name ?? "" }) : t(lang, "mg_viaOurs")}</div></div>
+          <div className="stat"><div className="label">{tf(lang, "mg_perPulse", { s: formatNum(w.voicePulseSec, lang) })}</div><div className="num">{w.voice.source === "own" ? "—" : smsMoney(w.voiceRatePaisa, lang)}</div><div className="hint">{w.voice.source === "own" ? tf(lang, "mg_viaOwn", { n: w.voice.name ?? "" }) : t(lang, "mg_viaOurs")}</div></div>
+          <div className="stat"><div className="label">{t(lang, "textSpentCard")}</div><div className="num">{smsMoney(w.textSpentPaisa, lang)}</div></div>
+          <div className="stat"><div className="label">{t(lang, "voiceSpentCard")}</div><div className="num">{smsMoney(w.voiceSpentPaisa, lang)}</div></div>
         </div>
       )}
-      {note && <div className="notice" style={{ marginBottom: 12 }}>{note}</div>}
-      {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
+      {usesOurs && w.balancePaisa <= 0 && <div className="banner danger" style={{ marginBottom: 14 }}>{t(lang, "mg_lowBalance")}</div>}
+      <div className="tabs">{tabs.map((k) => <button key={k} type="button" className={tab === k ? "active" : ""} onClick={() => (setTab(k), setNote(null))}>{t(lang, `mg_t_${k}`)}</button>)}</div>
+      {note && <div className="success" role="status" style={{ marginBottom: 12 }}>{note}</div>}
 
-      {tab === "text" && (
-        <>
-          <div className="grid-2" style={{ marginBottom: 16 }}>
-            <form className="card form" onSubmit={sendText} style={{ maxWidth: "100%" }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "sendSmsTitle")}</h3>
-              <label>{t(lang, "phone")}
-                <input value={toPhone} onChange={(e) => setToPhone(e.target.value)} inputMode="tel" placeholder="017XXXXXXXX" required />
-              </label>
-              <label>{t(lang, "messageLabel")}
-                <textarea value={body} onChange={(e) => setBody(e.target.value)} rows={4} required style={{ width: "100%" }} />
-              </label>
-              <div style={{ color: "var(--muted)", fontSize: 13 }}>
-                {info.encoding} · {formatNum(info.chars, lang)} {t(lang, "charsUnit")} · {formatNum(info.segments, lang)} {t(lang, "segmentUnitLabel")} · {t(lang, "costLabel")}: <strong>{formatMoney(cost, lang, { decimals: true })}</strong>
-              </div>
-              {wallet && wallet.balancePaisa <= 0 && (
-                <div style={{ color: "var(--red)", fontSize: 12.5 }}>{t(lang, "smsZeroDisabledHint")}</div>
-              )}
-              <button className="sc-btn primary" type="submit" disabled={(wallet?.balancePaisa ?? 0) <= 0 || !body.trim()}>{t(lang, "sendBtn")}</button>
-            </form>
-
-            <form className="card form" onSubmit={saveTemplate} style={{ maxWidth: "100%" }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "smsTemplatesTitle")}</h3>
-              <label>{t(lang, "templateSelectLabel")}
-                <select value={selectedTpl} onChange={(e) => handleSelectTpl(e.target.value)}>
-                  {templates.map((it) => (
-                    <option key={it.key} value={it.key}>{it.key}{it.isDefault ? "" : " *"}</option>
-                  ))}
-                </select>
-              </label>
-              <label>{t(lang, "messageLabel")}
-                <textarea value={tplBody} onChange={(e) => setTplBody(e.target.value)} rows={4} style={{ width: "100%" }} />
-              </label>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", fontSize: 12 }}>
-                {vars.map((v) => (
-                  <button
-                    key={v.key}
-                    type="button"
-                    className="sc-btn"
-                    style={{ minHeight: 26, padding: "2px 8px", fontSize: 11.5 }}
-                    onClick={() => setTplBody((prev) => `${prev}${prev ? " " : ""}{${v.key}}`)}
-                    title={v.sample}
-                  >
-                    {`{${v.key}}`} — {lang === "bn" ? v.labelBn : (v.labelEn ?? v.labelBn)}
-                  </button>
-                ))}
-              </div>
-              {tplPreview && (
-                <div className="notice" style={{ fontSize: 13 }}>{tplPreview}</div>
-              )}
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button type="button" className="sc-btn" disabled={!tplBody.trim()} onClick={previewTemplate}>{t(lang, "smsPreviewBtn")}</button>
-                <button type="submit" className="sc-btn primary" disabled={!tplBody.trim()}>{t(lang, "smsSaveTemplateBtn")}</button>
-              </div>
-            </form>
-          </div>
-
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>{t(lang, "dateCol")}</th>
-                  <th>{t(lang, "numberCol")}</th>
-                  <th>{t(lang, "messageLabel")}</th>
-                  <th>{t(lang, "segmentCol")}</th>
-                  <th>{t(lang, "costLabel")}</th>
-                  <th>{t(lang, "statusCol")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {msgs.map((m) => (
-                  <tr key={m.id}>
-                    <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>{formatDateTime(m.createdAt, lang)}</td>
-                    <td>{formatNum(m.to, lang)}</td>
-                    <td style={{ maxWidth: 420 }}>{m.body}</td>
-                    <td>{formatNum(m.segments, lang)}</td>
-                    <td>{formatMoney(Number(m.costPaisa), lang, { decimals: true })}</td>
-                    <td><span className={`pill ${m.status === "sent" ? "green" : m.status === "failed" ? "red" : "amber"}`}>{formatStatusLabel(m.status, lang)}</span></td>
-                  </tr>
-                ))}
-                {msgs.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </>
-      )}
-
-      {tab === "voice" && (
-        <>
-          <div className="banner" style={{ marginBottom: 14 }}>{t(lang, "voicePolicyNote")}</div>
-          <div className="grid-2" style={{ marginBottom: 16 }}>
-            <form className="card form" onSubmit={saveVoiceCfg} style={{ maxWidth: "100%" }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "smsVoiceTab")}</h3>
-              <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
-                <input type="checkbox" style={{ width: "auto" }} checked={voiceCfg.voiceEnabled} onChange={(e) => setVoiceCfg({ ...voiceCfg, voiceEnabled: e.target.checked })} />
-                <span>{t(lang, "voiceEnabledToggleLabel")}</span>
-              </label>
-
-              <label>{t(lang, "voiceAudioModeLabel")}
-                <select value={voiceCfg.audioMode} onChange={(e) => setVoiceCfg({ ...voiceCfg, audioMode: e.target.value as "system_default" | "uploaded" })}>
-                  <option value="system_default">{t(lang, "voiceSystemDefaultOpt")}</option>
-                  <option value="uploaded">{t(lang, "voiceUploadedOpt")}{voiceCfg.audioFilename ? ` (${voiceCfg.audioFilename})` : ""}</option>
-                </select>
-              </label>
-
-              <label>{t(lang, "voiceUploadAudioLabel")}
-                <input
-                  type="file"
-                  accept="audio/*"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    const reader = new FileReader();
-                    reader.onload = () => setVoiceCfg((prev) => ({
-                      ...prev,
-                      audioMode: "uploaded",
-                      audioFilename: f.name,
-                      audioMime: f.type || "audio/mpeg",
-                      audioDataUrl: String(reader.result ?? ""),
-                    }));
-                    reader.readAsDataURL(f);
-                  }}
-                />
-              </label>
-
-              {voiceCfg.audioDataUrl && (
-                <audio controls src={voiceCfg.audioDataUrl} style={{ width: "100%" }} />
-              )}
-
-              <div className="wiz-grid">
-                <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
-                  <input type="checkbox" style={{ width: "auto" }} checked={voiceCfg.remindBeforeExpiry} onChange={(e) => setVoiceCfg({ ...voiceCfg, remindBeforeExpiry: e.target.checked })} />
-                  <span>{t(lang, "voiceBeforeExpLabel")}</span>
-                </label>
-                <label>{t(lang, "voiceDaysLabel")}
-                  <select value={voiceCfg.beforeDays} onChange={(e) => setVoiceCfg({ ...voiceCfg, beforeDays: Number(e.target.value) })}>
-                    {[1, 2, 3, 4, 5, 6, 7].map((d) => <option key={d} value={d}>{formatNum(d, lang)}</option>)}
-                  </select>
-                </label>
-              </div>
-
-              <div className="wiz-grid">
-                <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
-                  <input type="checkbox" style={{ width: "auto" }} checked={voiceCfg.remindAfterExpiry} onChange={(e) => setVoiceCfg({ ...voiceCfg, remindAfterExpiry: e.target.checked })} />
-                  <span>{t(lang, "voiceAfterExpLabel")}</span>
-                </label>
-                <label>{t(lang, "voiceDaysLabel")}
-                  <select value={voiceCfg.afterDays} onChange={(e) => setVoiceCfg({ ...voiceCfg, afterDays: Number(e.target.value) })}>
-                    {[1, 2, 3, 4, 5, 6, 7].map((d) => <option key={d} value={d}>{formatNum(d, lang)}</option>)}
-                  </select>
-                </label>
-              </div>
-
-              <div className="wiz-grid">
-                <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
-                  <input type="checkbox" style={{ width: "auto" }} checked={voiceCfg.dueVoiceEnabled} onChange={(e) => setVoiceCfg({ ...voiceCfg, dueVoiceEnabled: e.target.checked })} />
-                  <span>{t(lang, "voiceDueToggleLabel")}</span>
-                </label>
-                <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
-                  <input type="checkbox" style={{ width: "auto" }} checked={voiceCfg.resellerVoiceEnabled} onChange={(e) => setVoiceCfg({ ...voiceCfg, resellerVoiceEnabled: e.target.checked })} />
-                  <span>{t(lang, "voiceResellerToggleLabel")}</span>
-                </label>
-              </div>
-
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
-                <button
-                  type="button"
-                  className="sc-btn"
-                  onClick={async () => {
-                    setErr(null);
-                    setNote(null);
-                    try {
-                      const r = await api<{ sent: number; stoppedReason?: string | null }>("/v1/merchant/sms/voice/run-reminders", { method: "POST" });
-                      setNote(`${t(lang, "voiceRunRemindersBtn")}: ${formatNum(r.sent, lang)}${r.stoppedReason ? ` (${r.stoppedReason})` : ""}`);
-                      loadAll();
-                    } catch (ex) {
-                      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-                    }
-                  }}
-                >
-                  {t(lang, "voiceRunRemindersBtn")}
-                </button>
-              </div>
-            </form>
-
-            <form className="card form" onSubmit={sendVoice} style={{ maxWidth: "100%" }}>
-              <h3 style={{ margin: 0 }}>{t(lang, "voiceSendTestTitle")}</h3>
-              <label>{t(lang, "phone")}
-                <input value={voiceTo} onChange={(e) => setVoiceTo(e.target.value)} placeholder="017XXXXXXXX" required />
-              </label>
-              <label>{t(lang, "nameCol")}
-                <input value={voiceName} onChange={(e) => setVoiceName(e.target.value)} />
-              </label>
-              <label>{t(lang, "voiceTriggerCol")}
-                <select value={voiceTrigger} onChange={(e) => setVoiceTrigger(e.target.value as typeof voiceTrigger)}>
-                  <option value="manual">{t(lang, "voiceSendTestTitle")}</option>
-                  <option value="before_expiry">{t(lang, "voiceBeforeExpLabel")}</option>
-                  <option value="after_expiry">{t(lang, "voiceAfterExpLabel")}</option>
-                  <option value="due_voice">{t(lang, "voiceDueToggleLabel")}</option>
-                  <option value="reseller_voice">{t(lang, "voiceResellerToggleLabel")}</option>
-                </select>
-              </label>
-              <div style={{ color: "var(--muted)", fontSize: 13 }}>
-                {t(lang, "costLabel")}: <strong>{formatMoney(wallet?.voiceRatePaisa ?? voiceCfg.voiceRatePaisa, lang, { decimals: true })}</strong>
-              </div>
-              {(!voiceCfg.voiceEnabled || (wallet?.balancePaisa ?? 0) <= 0) && (
-                <div style={{ color: "var(--red)", fontSize: 12.5 }}>
-                  {(wallet?.balancePaisa ?? 0) <= 0 ? t(lang, "smsZeroDisabledHint") : t(lang, "voicePolicyNote")}
-                </div>
-              )}
-              <button type="submit" className="sc-btn primary" disabled={!voiceCfg.voiceEnabled || (wallet?.balancePaisa ?? 0) <= 0}>{t(lang, "sendBtn")}</button>
-            </form>
-          </div>
-
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>{t(lang, "dateCol")}</th>
-                  <th>{t(lang, "numberCol")}</th>
-                  <th>{t(lang, "nameCol")}</th>
-                  <th>{t(lang, "voiceTriggerCol")}</th>
-                  <th>{t(lang, "voiceAudioCol")}</th>
-                  <th>{t(lang, "voiceDurationCol")}</th>
-                  <th>{t(lang, "costLabel")}</th>
-                  <th>{t(lang, "statusCol")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {voiceLogs.map((vl) => (
-                  <tr key={vl.id}>
-                    <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>{formatDateTime(vl.createdAt, lang)}</td>
-                    <td>{formatNum(vl.toPhone, lang)}</td>
-                    <td>{vl.recipientName ?? "—"}</td>
-                    <td><code>{vl.triggerType}</code></td>
-                    <td>{vl.audioSource}</td>
-                    <td>{formatNum(vl.durationSec, lang)}s</td>
-                    <td>{formatMoney(Number(vl.costPaisa), lang, { decimals: true })}</td>
-                    <td><span className={`pill ${vl.status === "answered" ? "green" : vl.status === "failed" ? "red" : "amber"}`}>{formatStatusLabel(vl.status, lang)}</span></td>
-                  </tr>
-                ))}
-                {voiceLogs.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
-              </tbody>
-            </table>
-          </div>
-        </>
-      )}
+      {tab === "send" && can("sms.send") && <SendOne lang={lang} cost={cost} templates={templates.data?.items ?? []} onSent={() => sent(t(lang, "mg_queued"))} />}
+      {tab === "bulk" && <div className="card" style={{ marginBottom: 16 }}><BulkSms lang={lang} onSent={sent} /></div>}
+      {(tab === "send" || tab === "bulk") && msgs.data && <Messages lang={lang} items={tab === "bulk" ? msgs.data.items.filter((m) => m.bulk) : msgs.data.items} />}
+      {tab === "voice" && <Voice lang={lang} canSend={can("sms.send")} canEdit={can("sms.manage")} own={w?.voice.source === "own"} onSent={sent} />}
+      {tab === "templates" && templates.data && <Templates lang={lang} items={templates.data.items} variables={templates.data.variables} reload={templates.reload} />}
+      {tab === "gateways" && <SmsGateways lang={lang} onChanged={wallet.reload} />}
     </Shell>
+  );
+}
+
+function SendOne({ lang, cost, templates, onSent }: { lang: Lang; cost: SmsCost | null; templates: Template[]; onSent: () => void }) {
+  const [to, setTo] = useState("");
+  const [body, setBody] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  async function send(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErr(null);
+    try {
+      await api("/v1/merchant/sms/send", { method: "POST", json: { to: to.trim(), body: body.trim() } });
+      setBody("");
+      setTo("");
+      onSent();
+    } catch (ex) {
+      setErr(errText(lang, ex));
+    } finally {
+      setBusy(false);
+    }
+  }
+  // A template with blanks for a client belongs in the client's profile; here nobody would fill them in.
+  const plain = templates.filter((x) => !/\{\w+\}/.test(x.body));
+  return (
+    <form className="card form" style={{ maxWidth: "none", marginBottom: 16 }} onSubmit={send}>
+      <div className="row">
+        <label>{t(lang, "phone")}<input type="tel" required value={to} onChange={(e) => setTo(e.target.value)} placeholder="01XXXXXXXXX" /></label>
+        {plain.length > 0 && (
+          <label>{t(lang, "mg_t_templates")}
+            <select value={plain.find((x) => x.body === body)?.key ?? ""} onChange={(e) => setBody(plain.find((x) => x.key === e.target.value)?.body ?? "")}>
+              <option value="">{t(lang, "mg_own")}</option>{plain.map((x) => <option key={x.key} value={x.key}>{templateName(lang, x)}</option>)}
+            </select>
+          </label>
+        )}
+      </div>
+      <label>{t(lang, "mg_text")}<textarea rows={3} required maxLength={1000} value={body} onChange={(e) => setBody(e.target.value)} /></label>
+      <SmsLength lang={lang} body={body} cost={cost} />
+      {cost && <SmsRoute lang={lang} cost={cost} />}
+      {err && <div className="error" role="alert">{err}</div>}
+      <div><button type="submit" className="sc-btn primary" disabled={busy || !cost?.ready || !body.trim()}>{t(lang, busy ? "mg_sending" : "mg_send")}</button></div>
+    </form>
+  );
+}
+
+/** Rows from before gateways existed were never handed to anyone, and are not shown as if they were on their way. */
+function StatusCell({ lang, r }: { lang: Lang; r: { status: string; source: string | null; failReason: string | null } }) {
+  if (!r.source) return <span className="pill gray" title={t(lang, "mg_oldHint")}>{t(lang, "mg_st_old")}</span>;
+  return <><span className={`pill ${COLOR[r.status] ?? "amber"}`}>{`mg_st_${r.status}` in SAAS ? t(lang, `mg_st_${r.status}` as DictKey) : r.status}</span>{r.failReason && <div className="hint" style={{ maxWidth: 240, overflowWrap: "anywhere" }}>{r.failReason}</div>}</>;
+}
+const via = (lang: Lang, s: "platform" | "own" | null) => (s ? t(lang, s === "own" ? "mg_yours" : "mg_ours") : "—");
+
+function Messages({ lang, items }: { lang: Lang; items: Msg[] }) {
+  return (
+    <TableBox>
+      <table>
+        <thead><tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "numberCol")}</th><th>{t(lang, "mg_text")}</th><th className="num">{t(lang, "segmentCol")}</th><th className="num">{t(lang, "costLabel")}</th><th>{t(lang, "mg_gateway")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
+        <tbody>
+          {items.map((m) => (
+            <tr key={m.id}>
+              <td style={{ whiteSpace: "nowrap" }}>{formatDateTime(m.createdAt, lang)}</td><td>{formatNum(m.to, lang)}</td><td style={{ maxWidth: 420 }}>{m.body}</td>
+              <td className="num">{formatNum(m.segments, lang)}</td><td className="num">{smsMoney(Number(m.costPaisa), lang)}</td><td>{via(lang, m.source)}</td><td><StatusCell lang={lang} r={m} /></td>
+            </tr>
+          ))}
+          {!items.length && <tr><td colSpan={7} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+        </tbody>
+      </table>
+    </TableBox>
+  );
+}
+
+function Templates({ lang, items, variables, reload }: { lang: Lang; items: Template[]; variables: Variable[]; reload: () => void }) {
+  const [open, setOpen] = useState<Template | "new" | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <>
+      {err && <div className="error" role="alert" style={{ marginBottom: 12 }}>{err}</div>}
+      <div style={{ marginBottom: 12 }}><button type="button" className="sc-btn primary" onClick={() => setOpen("new")}>{t(lang, "mg_newTpl")}</button></div>
+      <div className="grid-2" style={{ marginTop: 0 }}>
+        {items.map((x) => (
+          <section key={x.key} className="card" style={{ display: "grid", gap: 10, alignContent: "space-between" }}>
+            <div><strong>{templateName(lang, x)}</strong><p style={{ margin: "6px 0 0", whiteSpace: "pre-wrap" }}>{x.body}</p></div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button type="button" className="sc-btn" onClick={() => setOpen(x)}>{t(lang, "editBtn")}</button>
+              {x.own && <button type="button" className="sc-btn danger" onClick={() => window.confirm(tf(lang, "mg_tplDelAsk", { n: templateName(lang, x) })) && void api(`/v1/merchant/sms/templates/${x.key}`, { method: "DELETE" }).then(() => (setErr(null), reload())).catch((e) => setErr(errText(lang, e)))}>{t(lang, "deleteBtn")}</button>}
+            </div>
+          </section>
+        ))}
+      </div>
+      {open && <TemplateForm lang={lang} x={open === "new" ? null : open} variables={variables} onClose={() => setOpen(null)} onSaved={() => (setOpen(null), reload())} />}
+    </>
+  );
+}
+
+function TemplateForm({ lang, x, variables, onClose, onSaved }: { lang: Lang; x: Template | null; variables: Variable[]; onClose: () => void; onSaved: () => void }) {
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState(x?.body ?? "");
+  const [err, setErr] = useState<string | null>(null);
+  const example = body.replace(/\{(\w+)\}/g, (all, k: string) => variables.find((v) => v.key === k)?.sample ?? all);
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    try {
+      await (x ? api(`/v1/merchant/sms/templates/${x.key}`, { method: "PUT", json: { body: body.trim() } }) : api("/v1/merchant/sms/templates", { method: "POST", json: { title: title.trim(), body: body.trim() } }));
+      onSaved();
+    } catch (ex) {
+      setErr(errText(lang, ex));
+    }
+  }
+  return (
+    <Modal title={x ? templateName(lang, x) : t(lang, "mg_newTpl")} lang={lang} wide onClose={onClose}>
+      <form className="form" style={{ maxWidth: "none" }} onSubmit={save}>
+        {!x && <label>{t(lang, "mg_tplTitle")}<input required minLength={2} maxLength={60} value={title} onChange={(e) => setTitle(e.target.value)} /></label>}
+        <label>{t(lang, "mg_text")}<textarea rows={4} required maxLength={1000} value={body} onChange={(e) => setBody(e.target.value)} /></label>
+        <Placeholders lang={lang} items={variables} onPick={(k) => setBody((b) => `${b}${b && !b.endsWith(" ") ? " " : ""}{${k}}`)} />
+        {body.trim() && <div><span className="hint">{t(lang, "mg_example")}</span><div style={{ whiteSpace: "pre-wrap" }}>{example}</div><SmsLength lang={lang} body={example} /></div>}
+        {err && <div className="error" role="alert">{err}</div>}
+        <div className="modal-actions" style={{ marginTop: 0 }}><button type="button" className="sc-btn" onClick={onClose}>{t(lang, "a_cancel")}</button><button type="submit" className="sc-btn primary">{t(lang, "a_save")}</button></div>
+      </form>
+    </Modal>
+  );
+}
+
+function Voice({ lang, canSend, canEdit, own, onSent }: { lang: Lang; canSend: boolean; canEdit: boolean; own: boolean; onSent: (text: string) => void }) {
+  const cfg = useApi<VoiceConfig>("/v1/merchant/sms/voice/config");
+  const quote = useApi<Quote>("/v1/merchant/sms/voice/quote");
+  const logs = useApi<{ items: VoiceLog[] }>("/v1/merchant/sms/voice/logs");
+  const [f, setF] = useState<VoiceConfig | null>(null);
+  const [to, setTo] = useState("");
+  const [name, setName] = useState("");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  // There is no recording of ours to fall back on: without a file or a link nothing can be played.
+  useEffect(() => { if (cfg.data) setF({ ...cfg.data, audioMode: cfg.data.audioMode === "link" ? "link" : "uploaded" }); }, [cfg.data]);
+  const waiting = logs.data?.items.some((m) => m.source && (m.status === "queued" || m.status === "sending"));
+  useEffect(() => {
+    if (!waiting) return;
+    const id = setInterval(logs.reload, 5000);
+    return () => clearInterval(id);
+  }, [waiting, logs.reload]);
+  const run = async (fn: () => Promise<string | null>) => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const text = await fn();
+      if (text) setMsg({ ok: true, text });
+    } catch (e) {
+      setMsg({ ok: false, text: errText(lang, e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!f) return cfg.error ? <div className="error">{cfg.error}</div> : null;
+  const q = quote.data;
+  const price = q ? (q.source === "own" ? t(lang, "mg_free") : smsMoney(q.costPaisa, lang)) : "—";
+  const set = (p: Partial<VoiceConfig>) => setF({ ...f, ...p });
+  const pick = (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 1_000_000) return setMsg({ ok: false, text: t(lang, "vo_big") });
+    const r = new FileReader();
+    r.onload = () => set({ audioMode: "uploaded", audioFilename: file.name, audioMime: file.type || null, audioDataUrl: String(r.result) });
+    r.readAsDataURL(file);
+  };
+  const days = (key: "beforeDays" | "afterDays") => <select aria-label={t(lang, "voiceDaysLabel")} value={f[key]} onChange={(e) => set({ [key]: Number(e.target.value) })} style={{ width: "auto" }}>{[1, 2, 3, 4, 5, 6, 7].map((d) => <option key={d} value={d}>{formatNum(d, lang)}</option>)}</select>;
+  const tick = (key: "voiceEnabled" | "remindBeforeExpiry" | "remindAfterExpiry" | "dueVoiceEnabled" | "resellerVoiceEnabled", label: DictKey) => <label className="check"><input type="checkbox" checked={f[key]} onChange={(e) => set({ [key]: e.target.checked })} />{t(lang, label)}</label>;
+  return (
+    <>
+      <p className="hint" style={{ marginTop: 0 }}>{t(lang, "vo_lead")}</p>
+      {msg && <div className={msg.ok ? "success" : "error"} role={msg.ok ? "status" : "alert"} style={{ marginBottom: 12 }}>{msg.text}</div>}
+      <div className="grid-2" style={{ marginTop: 0, marginBottom: 16 }}>
+        <form className="card form" style={{ maxWidth: "none", alignContent: "start" }} onSubmit={(e) => {
+          e.preventDefault();
+          void run(async () => {
+            const { audioDurationSec: _, ...json } = f;
+            await api("/v1/merchant/sms/voice/config", { method: "PUT", json });
+            cfg.reload();
+            quote.reload();
+            return t(lang, "a_saved");
+          });
+        }}>
+          <fieldset disabled={!canEdit} style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 13, minWidth: 0 }}>
+            {tick("voiceEnabled", "vo_on")}
+            <label>{t(lang, "vo_audio")}<select value={f.audioMode} onChange={(e) => set({ audioMode: e.target.value as VoiceConfig["audioMode"] })}><option value="uploaded">{t(lang, "vo_file")}</option><option value="link">{t(lang, "vo_link")}</option></select></label>
+            {f.audioMode === "link" ? (
+              <label>{t(lang, "vo_link")}<input maxLength={300} value={f.audioRef ?? ""} onChange={(e) => set({ audioRef: e.target.value })} spellCheck={false} />{!own && <span className="hint">{t(lang, "vo_linkOnly")}</span>}</label>
+            ) : (
+              <>
+                <label>{t(lang, "vo_upload")}<input type="file" accept=".wav,.mp3,audio/wav,audio/mpeg" onChange={(e) => pick(e.target.files?.[0])} /></label>
+                {f.audioDataUrl ? <div><span className="hint">{f.audioFilename}{f.audioDataUrl === cfg.data?.audioDataUrl && f.audioDurationSec ? ` · ${tf(lang, "vo_sec", { n: formatNum(f.audioDurationSec, lang) })}` : ""}</span><audio controls src={f.audioDataUrl} style={{ width: "100%" }} /></div> : <span className="hint">{t(lang, "vo_none")}</span>}
+              </>
+            )}
+            <div className="line">{tick("remindBeforeExpiry", "voiceBeforeExpLabel")}{days("beforeDays")}</div>
+            <div className="line">{tick("remindAfterExpiry", "voiceAfterExpLabel")}{days("afterDays")}</div>
+            {tick("dueVoiceEnabled", "voiceDueToggleLabel")}
+            {tick("resellerVoiceEnabled", "voiceResellerToggleLabel")}
+            {canEdit && <div><button type="submit" className="sc-btn primary" disabled={busy}>{t(lang, "a_save")}</button></div>}
+          </fieldset>
+        </form>
+        {canSend && (
+          <form className="card form" style={{ maxWidth: "none", alignContent: "start" }} onSubmit={(e) => {
+            e.preventDefault();
+            if (!window.confirm(tf(lang, "vo_sendAsk", { n: formatNum(to, lang), p: price }))) return;
+            void run(async () => {
+              await api("/v1/merchant/sms/voice/send", { method: "POST", json: { to: to.trim(), ...(name.trim() ? { recipientName: name.trim() } : {}), triggerType: "manual" } });
+              setTo("");
+              setName("");
+              logs.reload();
+              onSent(t(lang, "mg_queued"));
+              return null;
+            });
+          }}>
+            <h3 style={{ margin: 0 }}>{t(lang, "vo_send")}</h3>
+            {q?.problem ? <div className="notice">{t(lang, `e_${q.problem}` as DictKey)}</div> : q && q.durationSec > 0 && <span className="hint">{tf(lang, "vo_cost", { s: formatNum(q.durationSec, lang), p: formatNum(q.pulses, lang), c: price })}</span>}
+            <label>{t(lang, "phone")}<input type="tel" required value={to} onChange={(e) => setTo(e.target.value)} placeholder="01XXXXXXXXX" /></label>
+            <label>{t(lang, "nameCol")}<input maxLength={100} value={name} onChange={(e) => setName(e.target.value)} /></label>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="submit" className="sc-btn primary" disabled={busy || !q || Boolean(q.problem)}>{t(lang, "sendBtn")}</button>
+              <button type="button" className="sc-btn" disabled={busy || !q || Boolean(q.problem)} onClick={() => window.confirm(tf(lang, "vo_runAsk", { p: price })) && void run(async () => {
+                const r = await api<{ sent: number; stoppedReason: string | null; stoppedCode: string | null }>("/v1/merchant/sms/voice/run-reminders", { method: "POST" });
+                logs.reload();
+                onSent(tf(lang, "vo_ran", { n: formatNum(r.sent, lang) }));
+                if (r.stoppedReason) throw new ApiError(422, r.stoppedReason, r.stoppedCode ?? undefined);
+                return null;
+              })}>{t(lang, "voiceRunRemindersBtn")}</button>
+            </div>
+          </form>
+        )}
+      </div>
+      {logs.data && (
+        <TableBox>
+          <table>
+            <thead><tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "numberCol")}</th><th>{t(lang, "nameCol")}</th><th>{t(lang, "voiceTriggerCol")}</th><th>{t(lang, "vo_audio")}</th><th className="num">{t(lang, "vo_length")}</th><th className="num">{t(lang, "costLabel")}</th><th>{t(lang, "mg_gateway")}</th><th>{t(lang, "statusCol")}</th></tr></thead>
+            <tbody>
+              {logs.data.items.map((v) => (
+                <tr key={v.id}>
+                  <td style={{ whiteSpace: "nowrap" }}>{formatDateTime(v.createdAt, lang)}</td><td>{formatNum(v.toPhone, lang)}</td><td>{v.recipientName ?? "—"}</td>
+                  <td>{`vo_t_${v.triggerType}` in SAAS ? t(lang, `vo_t_${v.triggerType}` as DictKey) : v.triggerType}</td><td>{v.audioSource || "—"}</td>
+                  <td className="num">{v.source && v.durationSec ? tf(lang, "vo_sec", { n: formatNum(v.durationSec, lang) }) : "—"}</td><td className="num">{smsMoney(Number(v.costPaisa), lang)}</td><td>{via(lang, v.source)}</td><td><StatusCell lang={lang} r={v} /></td>
+                </tr>
+              ))}
+              {!logs.data.items.length && <tr><td colSpan={9} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
+            </tbody>
+          </table>
+        </TableBox>
+      )}
+    </>
   );
 }

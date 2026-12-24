@@ -1,11 +1,14 @@
 "use client";
 import Link from "next/link";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { PasswordInput } from "../../components/PasswordInput";
+import { PbxPanel } from "../../components/PbxPanel";
+import { SectionTrash } from "../../components/SectionTrash";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDateTime, formatMoney, formatNum } from "../../lib/format";
-import { t } from "../../lib/i18n";
+import { t, tf } from "../../lib/i18n";
+import { errText } from "../../lib/errors";
+import { TableBox } from "../../components/TableBox";
 
 type TabKey = "live" | "missed" | "history" | "extensions" | "pbx";
 
@@ -53,6 +56,7 @@ export default function CallCenterPage() {
   const [tab, setTab] = useState<TabKey>("live");
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [pbxRound, setPbxRound] = useState(0); // a PBX that came back from the trash is read again
 
   // Live Screen Pop + Lookup
   const [activeCall, setActiveCall] = useState<CallRow | null>(null);
@@ -84,16 +88,6 @@ export default function CallCenterPage() {
   const [newExtUser, setNewExtUser] = useState("");
   const [newExtNo, setNewExtNo] = useState("101");
 
-  // PBX Settings
-  const [pbxProvider, setPbxProvider] = useState<"asterisk_ami" | "asterisk_ari" | "freepbx" | "generic">("asterisk_ami");
-  const [pbxHost, setPbxHost] = useState("");
-  const [pbxPort, setPbxPort] = useState("5038");
-  const [pbxUser, setPbxUser] = useState("");
-  const [pbxSecret, setPbxSecret] = useState("");
-  const [pbxTrunk, setPbxTrunk] = useState("SIP/trunk");
-  const [pbxEnabled, setPbxEnabled] = useState(true);
-  const [pbxStatus, setPbxStatus] = useState("disconnected");
-
   const loadAll = useCallback(() => {
     api<{ activeCall: CallRow | null; matches: MatchedClient[]; pendingFollowUps: number }>("/v1/merchant/cti/screen-pop/active")
       .then((r) => {
@@ -111,17 +105,6 @@ export default function CallCenterPage() {
       setStaff(r.items);
       if (!newExtUser && r.items[0]) setNewExtUser(r.items[0].id);
     }).catch(() => {});
-    api<{ provider: typeof pbxProvider; host: string; port: number; username: string; defaultTrunk: string; enabled: boolean; status: string }>("/v1/merchant/cti/settings")
-      .then((s) => {
-        setPbxProvider(s.provider);
-        setPbxHost(s.host);
-        setPbxPort(String(s.port));
-        setPbxUser(s.username);
-        setPbxTrunk(s.defaultTrunk);
-        setPbxEnabled(s.enabled);
-        setPbxStatus(s.status);
-      })
-      .catch(() => {});
   }, [newExtUser]);
 
   useEffect(() => {
@@ -157,7 +140,7 @@ export default function CallCenterPage() {
     if (!activeCall) return;
     await api(`/v1/merchant/cti/calls/${activeCall.id}`, {
       method: "PATCH",
-      json: { status, durationSeconds: status === "completed" ? 45 : 0 },
+      json: { status },
     });
     loadAll();
     if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("cti-updated"));
@@ -174,35 +157,8 @@ export default function CallCenterPage() {
     loadAll();
   };
 
-  const savePbx = async (e: FormEvent) => {
-    e.preventDefault();
-    setErr(null);
-    await api("/v1/merchant/cti/settings", {
-      method: "PUT",
-      json: {
-        provider: pbxProvider,
-        host: pbxHost,
-        port: Number(pbxPort) || 5038,
-        username: pbxUser,
-        ...(pbxSecret ? { secret: pbxSecret } : {}),
-        defaultTrunk: pbxTrunk,
-        enabled: pbxEnabled,
-      },
-    });
-    setPbxSecret("");
-    setMsg(t(lang, "save") + " ✓");
-    loadAll();
-  };
-
-  const testPbx = async () => {
-    setErr(null);
-    const res = await api<{ ok: boolean; message?: string }>("/v1/merchant/cti/settings/test", { method: "POST" });
-    if (res.ok) setMsg(res.message ?? "PBX Connected ✓");
-    else setErr(res.message ?? "PBX unreachable (billing unaffected)");
-    loadAll();
-  };
-
   const matchedCustomer = matches[selectedMatchIdx] ?? null;
+  const canAssign = me?.role === "merchant" || Boolean(me?.permissions.includes("settings.manage"));
 
   return (
     <Shell>
@@ -225,6 +181,7 @@ export default function CallCenterPage() {
             {t(lang, "ctiPbxTab")}
           </button>
         )}
+        {me?.role === "merchant" && <SectionTrash section="callcenter" lang={lang} onRestored={() => { loadAll(); setPbxRound((n) => n + 1); }} />}
       </div>
 
       {msg && <div className="notice" style={{ marginBottom: 12 }}>{msg}</div>}
@@ -318,7 +275,7 @@ export default function CallCenterPage() {
       {tab === "missed" && (
         <div className="card">
           <h3>{t(lang, "ctiMissedTab")}</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
+          <TableBox style={{ marginTop: 10 }}>
             <table>
               <thead>
                 <tr>
@@ -379,7 +336,7 @@ export default function CallCenterPage() {
                 {missed.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
@@ -388,7 +345,7 @@ export default function CallCenterPage() {
           {report && report.byAgent.length > 0 && (
             <div className="card">
               <h3>{t(lang, "ctiAgentReportTitle")}</h3>
-              <div className="table-wrap" style={{ marginTop: 10 }}>
+              <TableBox style={{ marginTop: 10 }}>
                 <table>
                   <thead>
                     <tr>
@@ -411,13 +368,13 @@ export default function CallCenterPage() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
           )}
 
           <div className="card">
             <h3>{t(lang, "ctiHistoryTab")}</h3>
-            <div className="table-wrap" style={{ marginTop: 10 }}>
+            <TableBox style={{ marginTop: 10 }}>
               <table>
                 <thead>
                   <tr>
@@ -447,14 +404,14 @@ export default function CallCenterPage() {
                   {calls.length === 0 && <tr><td colSpan={8} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
           </div>
         </div>
       )}
 
       {tab === "extensions" && (
         <div className="grid-2">
-          <form className="card form" onSubmit={saveExtension}>
+          {canAssign && <form className="card form" onSubmit={saveExtension}>
             <h3>{t(lang, "ctiAssignExtTitle")}</h3>
             <label>{t(lang, "employeeCol")} *
               <select required value={newExtUser} onChange={(e) => setNewExtUser(e.target.value)}>
@@ -465,11 +422,11 @@ export default function CallCenterPage() {
               <input required value={newExtNo} onChange={(e) => setNewExtNo(e.target.value)} />
             </label>
             <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
-          </form>
+          </form>}
 
           <div className="card">
             <h3>{t(lang, "ctiExtensionsTab")}</h3>
-            <div className="table-wrap" style={{ marginTop: 10 }}>
+            <TableBox style={{ marginTop: 10 }}>
               <table>
                 <thead><tr><th>{t(lang, "employeeCol")}</th><th>{t(lang, "ctiExtNumberLabel")}</th><th>{t(lang, "statusCol")}</th><th /></tr></thead>
                 <tbody>
@@ -493,56 +450,34 @@ export default function CallCenterPage() {
                         </button>
                       </td>
                       <td>
-                        <button
+                        {canAssign && <button
                           type="button"
                           className="sc-btn danger"
                           onClick={async () => {
-                            await api(`/v1/merchant/cti/extensions/${ex.id}`, { method: "DELETE" });
+                            if (!window.confirm(tf(lang, "px_extDelAsk", { n: ex.userName }))) return;
+                            try {
+                              await api(`/v1/merchant/cti/extensions/${ex.id}`, { method: "DELETE" });
+                              setErr(null);
+                            } catch (e) {
+                              setErr(errText(lang, e));
+                            }
                             loadAll();
                           }}
                         >
                           {t(lang, "deleteBtn")}
-                        </button>
+                        </button>}
                       </td>
                     </tr>
                   ))}
                   {extensions.length === 0 && <tr><td colSpan={4} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                 </tbody>
               </table>
-            </div>
+            </TableBox>
           </div>
         </div>
       )}
 
-      {tab === "pbx" && me?.role === "merchant" && (
-        <form className="card form" onSubmit={savePbx}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <h3>{t(lang, "ctiPbxTab")}</h3>
-            <span className={`pill ${pbxStatus === "connected" ? "green" : "gray"}`}>{pbxStatus}</span>
-          </div>
-          <label>{t(lang, "providerCol")}
-            <select value={pbxProvider} onChange={(e) => setPbxProvider(e.target.value as any)}>
-              <option value="asterisk_ami">Asterisk AMI</option>
-              <option value="asterisk_ari">Asterisk ARI</option>
-              <option value="freepbx">FreePBX</option>
-              <option value="generic">Generic SIP/CTI</option>
-            </select>
-          </label>
-          <label>Host / IP *<input required value={pbxHost} onChange={(e) => setPbxHost(e.target.value)} placeholder="192.168.10.50" /></label>
-          <label>Port *<input required type="number" value={pbxPort} onChange={(e) => setPbxPort(e.target.value)} /></label>
-          <label>AMI / ARI Username *<input required value={pbxUser} onChange={(e) => setPbxUser(e.target.value)} /></label>
-          <label>Secret / Password<PasswordInput value={pbxSecret} onChange={(e) => setPbxSecret(e.target.value)} placeholder="••••" /></label>
-          <label>Default Trunk<input value={pbxTrunk} onChange={(e) => setPbxTrunk(e.target.value)} /></label>
-          <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={pbxEnabled} onChange={(e) => setPbxEnabled(e.target.checked)} />
-            <span>{t(lang, "activeBadge")}</span>
-          </label>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
-            <button type="button" className="sc-btn" onClick={testPbx}>{t(lang, "testBtn")}</button>
-          </div>
-        </form>
-      )}
+      {tab === "pbx" && me?.role === "merchant" && <PbxPanel key={pbxRound} lang={lang} />}
     </Shell>
   );
 }

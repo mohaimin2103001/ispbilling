@@ -6,7 +6,7 @@ export const API_BASE =
 const BASE = API_BASE;
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public code?: string, public info?: { resource?: string; limit?: number; feature?: string }) {
+  constructor(public status: number, message: string, public code?: string, public info?: { resource?: string; limit?: number; feature?: string; item?: string; unit?: string; have?: number; need?: number }) {
     super(message);
   }
 }
@@ -16,6 +16,10 @@ interface ProblemPayload {
   resource?: string;
   limit?: number;
   feature?: string;
+  item?: string;
+  unit?: string;
+  have?: number;
+  need?: number;
   title?: string;
   message?: string;
   error?: { message?: string; issues?: { path?: (string | number)[]; message?: string }[] };

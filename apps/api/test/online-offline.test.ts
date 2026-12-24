@@ -2,9 +2,11 @@ import net from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { generateKey } from "@isp/crypto";
 import {
+  parseRouterOsTime,
   pollRouterActiveSessions,
   pollTenantRouters,
   seedDemoMerchant,
+  syncOltOnus,
   tenantTx,
   withRouterOs,
 } from "@isp/db";
@@ -25,6 +27,8 @@ function encodeSentence(words: string[]): Buffer {
 function createFakeRouterOs() {
   const actives: Record<string, string>[] = [];
   const logs: Record<string, string>[] = [];
+  const secrets: Record<string, string>[] = [];
+  const secretQueries: string[][] = [];
 
   const server = net.createServer((sock) => {
     let buf = Buffer.alloc(0);
@@ -88,6 +92,17 @@ function createFakeRouterOs() {
           writeDone();
           continue;
         }
+        if (cmd === "/ppp/secret/print") {
+          secretQueries.push(s.slice(1));
+          for (const x of secrets) writeRe(x);
+          writeDone();
+          continue;
+        }
+        if (cmd === "/system/clock/print") {
+          writeRe({ "gmt-offset": "+06:00" });
+          writeDone();
+          continue;
+        }
         if (cmd === "/log/print") {
           for (const l of logs) writeRe(l);
           writeDone();
@@ -102,6 +117,8 @@ function createFakeRouterOs() {
     server,
     actives,
     logs,
+    secrets,
+    secretQueries,
     listen: () =>
       new Promise<number>((resolve) => {
         server.listen(0, "127.0.0.1", () => resolve((server.address() as net.AddressInfo).port));
@@ -129,6 +146,8 @@ beforeAll(async () => {
     password: "Password!2026",
   });
   tenantId = seed.tenantId;
+  // The demo router's address is private: some networks refuse it at once, others keep it hanging.
+  await db.admin`UPDATE routers SET host = '127.0.0.1', api_port = 1`;
   app = createApp({ sql: db.sql, kek, webOrigin: "http://localhost:3000", secureCookies: false });
 
   const login = await app.request("/v1/auth/login", {
@@ -162,6 +181,33 @@ afterAll(async () => {
   await fakeRouter1.close().catch(() => {});
   await fakeRouter2.close().catch(() => {});
   await db.stop();
+});
+
+describe("What the MikroTik remembers about the last login", () => {
+  it("reads both RouterOS date formats, and 1970 as never", () => {
+    expect(parseRouterOsTime("2026-12-23 22:21:16", "+06:00")?.toISOString()).toBe("2026-12-23T16:21:16.000Z");
+    expect(parseRouterOsTime("dec/23/2026 22:21:16", "+06:00")?.toISOString()).toBe("2026-12-23T16:21:16.000Z");
+    expect(parseRouterOsTime("1970-01-01 00:00:00", "+06:00")).toBeNull();
+    expect(parseRouterOsTime("2026-12-23 22:21:16", undefined)).toBeNull();
+  });
+
+  it("saves caller ID, logout time and reason for offline users without asking for passwords", async () => {
+    const [cl] = await db.admin<{ id: string; pppoe_username: string }[]>`
+      SELECT id, pppoe_username FROM clients WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1`;
+    await db.admin`UPDATE clients SET router_id = ${router2Id}, last_logout_at = NULL, is_online = false WHERE id = ${cl!.id}`;
+    fakeRouter2.secrets.push(
+      { name: cl!.pppoe_username, "last-caller-id": "D8:32:14:00:00:A8", "last-logged-out": "2025-12-23 22:21:16", "last-disconnect-reason": "peer-request" },
+      { name: "someone.else", "last-caller-id": "D8:32:14:00:00:A9" },
+    );
+    await tenantTx(db.admin, { tenantId }, (tx) => pollRouterActiveSessions(tx, tenantId, router2Id, kek));
+    const { client } = (await (await app.request(`/v1/merchant/clients/${cl!.id}/profile`, { headers: { cookie } })).json()) as { client: Record<string, unknown> };
+    expect(client).toMatchObject({
+      lastCallerIdMac: "D8:32:14:00:00:A8", lastDisconnectReason: "peer-request", lastLogoutAt: "2025-12-23T16:21:16.000Z",
+      routerMacVendor: expect.stringMatching(/^Tenda Technology/),
+    });
+    expect(fakeRouter2.secretQueries).toEqual([["=.proplist=name,last-caller-id,last-logged-out,last-disconnect-reason"]]);
+    fakeRouter2.secrets.length = 0;
+  });
 });
 
 describe("Online / Offline Live Sessions & Worker", () => {
@@ -292,6 +338,44 @@ describe("Online / Offline Live Sessions & Worker", () => {
     expect(unkRes.items[0]!.status).toBe("unknown");
   });
 
+  it("ends the old session when a user logs in again on the same IP between two polls", async () => {
+    const [cl] = await db.admin<{ id: string; pppoe_username: string }[]>`
+      SELECT id, pppoe_username FROM clients WHERE tenant_id = ${tenantId} AND pppoe_username = 'user_vip'`;
+    await db.admin`UPDATE clients SET router_id = ${router2Id} WHERE id = ${cl!.id}`;
+    const ip = "10.10.21.50";
+    const t0 = Date.now();
+    const poll = (id: string, uptime: string, up: number, down: number, minutes: number) => {
+      fakeRouter2.actives.splice(0, 99, {
+        ".id": id, name: cl!.pppoe_username, address: ip, "caller-id": "D8:32:14:00:00:A8", uptime, "bytes-in": String(up), "bytes-out": String(down),
+      });
+      return tenantTx(db.admin, { tenantId }, (tx) => pollRouterActiveSessions(tx, tenantId, router2Id, kek, new Date(t0 + minutes * 60_000)));
+    };
+    const open = () => db.admin`SELECT started_at, upload_bytes::int up, download_bytes::int down FROM open_sessions WHERE client_id = ${cl!.id}`;
+    const past = () => db.admin`SELECT started_at, ended_at, last_seen_at, upload_bytes::int up, download_bytes::int down FROM ip_sessions WHERE client_id = ${cl!.id} AND assigned_ip = ${ip}::inet ORDER BY started_at`;
+    const day = async () => (await db.admin`SELECT sum(upload_bytes)::int up, sum(download_bytes)::int down, sum(session_count)::int n FROM bandwidth_daily_aggregates WHERE client_id = ${cl!.id}`)[0];
+    const at = (minutes: number) => new Date(t0 + minutes * 60_000);
+
+    await poll("*A", "1h", 1000, 2000, 0);
+    await poll("*A", "1h5m", 1500, 2500, 5);
+    expect(await past()).toHaveLength(0);
+    expect(await open()).toEqual([{ started_at: at(-60), up: 1500, down: 2500 }]);
+
+    await poll("*B", "2m", 100, 200, 10);
+    expect(await open()).toEqual([{ started_at: at(8), up: 100, down: 200 }]);
+    expect(await past()).toEqual([{ started_at: at(-60), ended_at: at(8), last_seen_at: at(5), up: 1500, down: 2500 }]);
+    expect(await day()).toEqual({ up: 1600, down: 2700, n: 2 });
+    const [state] = await db.admin`SELECT is_online FROM clients WHERE id = ${cl!.id}`;
+    expect(state!.is_online).toBe(true);
+
+    // A row saved before this check: login B was added to an older session's times and traffic.
+    await db.admin`UPDATE open_sessions SET started_at = ${at(-30)}, upload_bytes = 700, download_bytes = 900 WHERE client_id = ${cl!.id}`;
+    await poll("*B", "7m", 150, 260, 15);
+    expect(await open()).toEqual([{ started_at: at(8), up: 150, down: 260 }]);
+    expect((await past()).at(-1)).toEqual({ started_at: at(-30), ended_at: at(8), last_seen_at: at(8), up: 600, down: 700 });
+    expect(await day()).toEqual({ up: 1650, down: 2760, n: 2 });
+    fakeRouter2.actives.length = 0;
+  });
+
   it("tries a router that was down again after two minutes, not after its whole interval", async () => {
     const start = new Date();
     const poll = (minutes: number) =>
@@ -307,6 +391,71 @@ describe("Online / Offline Live Sessions & Worker", () => {
     await poll(2);
     expect(await polledAt(routerId)).toBe(start.getTime() + 120_000);
     expect(await polledAt(router2Id)).toBe(start.getTime());
+  });
+
+  it("shows nobody as online while the MikroTik or OLT does not answer, and the truth once it is back", async () => {
+    const h = { cookie };
+    const get = async (path: string) => (await app.request(path, { headers: h })).json() as Promise<Record<string, any>>;
+    const fake = createFakeRouterOs();
+    const port = await fake.listen();
+    const [r3] = await db.admin<{ id: string }[]>`
+      INSERT INTO routers (tenant_id, branch_id, name, host, api_port, username, password_enc)
+      SELECT tenant_id, branch_id, 'Live-R3', '127.0.0.1', ${port}, 'admin', password_enc FROM routers WHERE id = ${router2Id} RETURNING id`;
+    const three = await db.admin<{ id: string; pppoe_username: string }[]>`
+      SELECT id, pppoe_username FROM clients WHERE tenant_id = ${tenantId} AND NOT COALESCE(is_mac_user, false) ORDER BY id LIMIT 3`;
+    await db.admin`DELETE FROM open_sessions WHERE client_id = ANY(${three.map((c) => c.id)}::uuid[])`;
+    await db.admin`UPDATE clients SET router_id = ${r3!.id}, is_online = true WHERE id = ANY(${three.map((c) => c.id)}::uuid[])`;
+    const poll = (id: string) => tenantTx(db.admin, { tenantId }, (tx) => pollRouterActiveSessions(tx, tenantId, id, kek));
+    const flags = async () => {
+      const rows = await db.admin<{ id: string; is_online: boolean | null }[]>`SELECT id, is_online FROM clients WHERE id = ANY(${three.map((c) => c.id)}::uuid[])`;
+      return three.map((c) => rows.find((x) => x.id === c.id)!.is_online);
+    };
+    const login = (n: number) => ({ ".id": `*R3${n}`, name: three[n]!.pppoe_username, address: `10.10.33.${n + 1}`, uptime: "5m" });
+
+    // "Online" that no session backs up, for example from an import, is corrected by the first good read.
+    fake.actives.push(login(0), login(1));
+    expect((await poll(r3!.id)).ok).toBe(true);
+    expect(await flags()).toEqual([true, true, false]);
+
+    // The second client is also logged in on a router that does answer: that one still counts.
+    fakeRouter2.actives.splice(0, 99, { ".id": "*R2", name: three[1]!.pppoe_username, address: "10.10.34.2", uptime: "5m" });
+    await poll(router2Id);
+    const before = (await get("/v1/merchant/billing/dashboard")) as { onlineClients: number; unknownOnlineClients: number };
+    await fake.close();
+    await db.admin`UPDATE routers SET api_port = 1 WHERE id = ${r3!.id}`;
+    expect((await poll(r3!.id)).ok).toBe(false);
+    expect(await flags()).toEqual([null, true, null]);
+
+    const profile = await get(`/v1/merchant/clients/${three[0]!.id}/profile`);
+    expect(profile["client"].isOnline).toBeNull();
+    expect(profile["sessionState"].state).toBe("unknown");
+    const ids = async (online: string) => ((await get(`/v1/merchant/clients?online=${online}&limit=100`))["items"] as { id: string }[]).map((c) => c.id);
+    expect(await ids("online")).not.toContain(three[0]!.id);
+    expect(await ids("offline")).not.toContain(three[0]!.id);
+    expect(await ids("unknown")).toContain(three[0]!.id);
+    const after = (await get("/v1/merchant/billing/dashboard")) as typeof before;
+    expect(after.onlineClients).toBeLessThanOrEqual(before.onlineClients);
+    expect(after.unknownOnlineClients).toBeGreaterThan(0);
+
+    // Back again: the one who is logged in is online, the other one is offline.
+    const again = createFakeRouterOs();
+    await db.admin`UPDATE routers SET api_port = ${await again.listen()} WHERE id = ${r3!.id}`;
+    again.actives.push(login(0));
+    expect((await poll(r3!.id)).ok).toBe(true);
+    expect(await flags()).toEqual([true, true, false]);
+    await again.close();
+    fakeRouter2.actives.length = 0;
+
+    const [olt] = await db.admin<{ id: string }[]>`
+      INSERT INTO olts (tenant_id, branch_id, name, host, brand, pon_type, status) SELECT tenant_id, branch_id, 'Dark-OLT', '127.0.0.1', 'vsol', 'epon', 'online' FROM routers WHERE id = ${router2Id} RETURNING id`;
+    const onu = (status: string) => ({ ponPort: "0/1", onuIndex: 1, macAddress: "4C:D7:C8:FD:C4:C3", status });
+    const status = async () => (await db.admin`SELECT status FROM olt_onus WHERE olt_id = ${olt!.id}`).map((x) => x["status"]);
+    await tenantTx(db.admin, { tenantId }, (tx) => syncOltOnus(tx, tenantId, olt!.id, true, [onu("online")] as never));
+    expect(await status()).toEqual(["online"]);
+    await tenantTx(db.admin, { tenantId }, (tx) => syncOltOnus(tx, tenantId, olt!.id, false, []));
+    expect(await status()).toEqual(["unknown"]);
+    await tenantTx(db.admin, { tenantId }, (tx) => syncOltOnus(tx, tenantId, olt!.id, true, [onu("online")] as never));
+    expect(await status()).toEqual(["online"]);
   });
 
   it("gives up on a router that connects and then goes silent", async () => {

@@ -7,10 +7,22 @@ import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
+import { naturalOrder, orderBy, PAGE_MAX } from "../lib/lists.js";
+import { assertResellerMaySell, clientPlace } from "../lib/reseller.js";
 import type { AppEnv } from "../context.js";
-import { getBranchScope, getResellerScopeIds, assertClientInScope, requirePermission, normalizeSearchQuery } from "../middleware.js";
+import { reachesAllBranches, getBranchScope, getResellerScopeIds, assertClientInScope, requirePermission, normalizeSearchQuery } from "../middleware.js";
 
 export const clients = new Hono<AppEnv>();
+
+const CLIENT_SORT = {
+  code: naturalOrder("c.code"),
+  pppoe: "lower(c.pppoe_username::text)",
+  zone: ["lower(z.name)", "lower(a.name)"],
+  package: ["lower(p.name)"],
+  bill: "c.due_paisa",
+  expires: "c.expires_on",
+  status: "c.status",
+};
 
 // Lists NEVER include secrets. Password is only available through the audited reveal endpoint.
 const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "pppoeUsername",
@@ -28,7 +40,7 @@ const COLUMNS = `c.id, c.code, c.name, c.phone, c.address, c.pppoe_username AS "
   CASE WHEN c.sub_reseller_id IS NOT NULL THEN 'sub_reseller' WHEN c.reseller_id IS NOT NULL THEN 'reseller' ELSE 'merchant' END AS "ownerType",
   c.router_id AS "routerId", r.name AS "routerName",
   c.is_mac_user AS "isMacUser", c.mac_address AS "macAddress",
-  c.last_caller_id_mac AS "lastCallerIdMac", c.router_mac_vendor AS "routerMacVendor",
+  c.last_caller_id_mac AS "lastCallerIdMac", mac_vendor(c.last_caller_id_mac) AS "routerMacVendor",
   c.mac_bound AS "macBound", c.mac_bind_mode AS "macBindMode",
   (COALESCE(c.is_mac_user, false) AND c.router_id IS NULL) AS "isMacNoRouter",
   c.client_type AS "clientType", c.billing_system AS "billingSystem",
@@ -64,16 +76,19 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
   routerId: z.string().uuid().optional(),
   oltId: z.string().uuid().optional(),
   billDay: z.coerce.number().int().min(1).max(31).optional(),
-  online: z.enum(["online", "offline"]).optional(),
+  online: z.enum(["online", "offline", "unknown"]).optional(),
   page: z.coerce.number().int().min(1).default(1),
-  pageSize: z.coerce.number().int().min(1).max(200).optional(),
+  pageSize: z.coerce.number().int().min(1).max(PAGE_MAX).optional(),
+  sort: z.string().max(20).optional(),
+  dir: z.enum(["asc", "desc"]).optional(),
 })), async (c) => {
   const user = c.get("user");
-  const { q, status, due, popId, zoneId, areaId, boxId, packageId, resellerId, routerId, oltId, billDay, online, page, pageSize } = c.req.valid("query");
+  const { q, status, due, popId, zoneId, areaId, boxId, packageId, resellerId, routerId, oltId, billDay, online, page, pageSize, sort, dir } = c.req.valid("query");
   const policy = clientQueryPolicy({ granted: user.permissions, entitlements: new Set() }, q);
   if (!policy.allowed) throw new HTTPException(403, { message: policy.reason });
-  const branchScope = getBranchScope(user);
-  const limit = Math.min(pageSize ?? policy.limit, policy.limit);
+  // A search finds the client in whichever branch it is; the plain list stays with the current branch.
+  const branchScope = q?.trim() && reachesAllBranches(user) ? null : getBranchScope(user);
+  const limit = Math.min(pageSize ?? 100, policy.limit);
   const offset = (page - 1) * limit;
 
   const { rows, total, summary } = await tenantTx(c.get("deps").sql, user, async (tx) => {
@@ -96,8 +111,8 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
          AND ($${pBox}::uuid IS NULL OR c.splitter_box_id = $${pBox})
          AND ($${pRouter}::uuid IS NULL OR c.router_id = $${pRouter})
          AND ($${pBillDay}::int IS NULL OR c.bill_day = $${pBillDay})
-         AND ($${pOnline}::text IS NULL OR ($${pOnline} = 'online' AND c.is_online = true) OR ($${pOnline} = 'offline' AND c.is_online = false))
-         AND ($${pOlt}::uuid IS NULL OR EXISTS (SELECT 1 FROM olt_onus o WHERE o.client_id = c.id AND o.olt_id = $${pOlt}))
+         AND ($${pOnline}::text IS NULL OR ($${pOnline} = 'online' AND c.is_online = true) OR ($${pOnline} = 'offline' AND c.is_online = false) OR ($${pOnline} = 'unknown' AND c.is_online IS NULL))
+         AND ($${pOlt}::uuid IS NULL OR EXISTS (SELECT 1 FROM olt_onus o WHERE o.olt_id = $${pOlt} AND (o.client_id = c.id OR upper(c.last_caller_id_mac) = ANY(o.cpe_macs))))
          AND ($${pOwners}::uuid[] IS NULL OR c.sub_reseller_id = ANY($${pOwners}::uuid[]) OR (NOT $${pSubOnly}::boolean AND c.reseller_id = ANY($${pOwners}::uuid[])) OR ($${pSubOnly}::boolean AND c.reseller_id = ANY($${pOwners}::uuid[]) AND c.sub_reseller_id IS NULL))`;
     const effectiveResellerFilter = isResellerRole(user.role) ? null : (resellerId ?? null);
     const sq = normalizeSearchQuery(q);
@@ -143,7 +158,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
               OR ($8 = 'due' AND c.is_inactive = false AND c.due_paisa > 0 AND c.client_type <> 'free')
               OR ($8 = 'free' AND c.client_type = 'free')
               OR ($8 = 'online' AND COALESCE(c.is_online, false) = true)
-              OR ($8 = 'offline' AND COALESCE(c.is_online, false) = false)
+              OR ($8 = 'offline' AND c.is_online = false)
               OR ($8 = 'others' AND NOT (
                 (c.due_paisa = 0 AND c.client_type <> 'free' AND c.status = 'active')
                 OR (c.due_paisa > 0 AND c.client_type <> 'free' AND c.status NOT IN ('expired', 'blocked', 'inactive'))
@@ -161,7 +176,7 @@ clients.get("/", requirePermission("clients.view"), zValidator("query", z.object
       `SELECT ${COLUMNS}
        ${CLIENT_FROM}
        ${whereSql}
-       ORDER BY c.created_at DESC LIMIT $20 OFFSET $21`,
+       ORDER BY ${orderBy(CLIENT_SORT, sort, dir, "c.created_at DESC, c.id")} LIMIT $20 OFFSET $21`,
       [...params, limit, offset],
     );
     return { rows: items, total: Number(cnt?.total ?? 0), summary: sum ?? {} };
@@ -222,6 +237,7 @@ const CreateClient = z.object({
   zoneId: z.string().uuid().optional(),
   areaId: z.string().uuid().optional(),
   branchId: z.string().uuid().optional(),
+  connectionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), // BTRC asks for it
   customClientId: z.string().trim().max(40).optional(),
   routerId: z.string().uuid().nullable().optional(),
 });
@@ -233,11 +249,8 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
   const branchScope = getBranchScope(user);
 
   const created = await tenantTx(sql, user, async (tx) => {
-    const resolved = await resolveHierarchyPath(tx, user.tenantId, {
-      popId: body.popId ?? null,
-      zoneId: body.zoneId ?? null,
-      areaId: body.areaId ?? null,
-    });
+    await assertResellerMaySell(tx, user, { routerId: body.routerId ?? null, packageId: body.packageId });
+    const resolved = await resolveHierarchyPath(tx, user.tenantId, await clientPlace(tx, user, body));
     const finalBranchId = await resolveDefaultBranchId(tx, user.tenantId, {
       explicitBranchId: body.branchId ?? null,
       popBranchId: resolved.branchId,
@@ -274,12 +287,12 @@ clients.post("/", requirePermission("clients.create"), zValidator("json", Create
     const [row] = await tx<{ id: string }[]>`
       INSERT INTO clients (
         tenant_id, branch_id, reseller_id, sub_reseller_id, router_id,
-        pop_id, zone_id, area_id, code, name, phone, address, pppoe_username, package_id, bill_day, grace_days, approval_status
+        pop_id, zone_id, area_id, code, name, phone, address, pppoe_username, package_id, bill_day, grace_days, approval_status, connection_date
       )
       VALUES (
         ${user.tenantId}, ${finalBranchId}, ${resellerId}, ${subResellerId}, ${body.routerId ?? null},
         ${resolved.popId}, ${resolved.zoneId}, ${resolved.areaId}, ${code}, ${body.name}, ${body.phone},
-        ${body.address ?? null}, ${body.pppoeUsername}, ${body.packageId}, ${body.billDay}, ${promiseDays}, ${approvalStatus}
+        ${body.address ?? null}, ${body.pppoeUsername}, ${body.packageId}, ${body.billDay}, ${promiseDays}, ${approvalStatus}, ${body.connectionDate}::date
       )
       RETURNING id`;
     await tx`INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc) VALUES (${row!.id}, ${user.tenantId}, ${encrypt(body.pppoePassword, dek)})`;

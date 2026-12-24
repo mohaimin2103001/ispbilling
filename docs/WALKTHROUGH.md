@@ -65,7 +65,7 @@ Console roles: *Owner* (everything), *Admin* (everything except the team), *Bill
 
 | Area | What it does |
 |---|---|
-| Dashboard | Today's money, active and expired customers, target against collection, alerts, router status |
+| Dashboard | Today's money, active and expired customers, target against collection, alerts, router status. Click a number to open the report behind it |
 | Clients | Add (short form or 3 steps), CSV import and export, bulk actions, profile with bill, line, documents, live bandwidth and history |
 | Billing | Collect, due, advance, free and VIP lists, VAT report, refunds, reseller due, staff deposits, vouchers and coupons |
 | Payments | Money that matched no customer, and TrxIDs that customers sent in |
@@ -74,8 +74,15 @@ Console roles: *Owner* (everything), *Admin* (everything except the team), *Bill
 | Network | Diagram, map, POP/zone/area, alerts for cut fibre and power, bandwidth, IP log for BTRC |
 | Support | Tickets with deadlines, field schedule, call centre |
 | Resellers | Reseller, sub-reseller, retailer: own customers, own balance, own permissions |
-| Staff | Roles, per-person permissions, branches, payroll |
-| Money | Accounts, expenses, bank and cash, profit; inventory; assets |
+| Staff | Roles, per-person permissions, branches, payroll, ID card number and photo, a profile page for each person |
+| Accounts | Income, expense and net profit by month; your own expense categories; what is in each bank and in hand, from what you write down |
+| Inventory | Categories and sub-categories with a ready ISP list, sales report (who bought what), cable metres and goods per customer |
+| Assets | Category and condition first, then the asset |
+| Store | Products for the customer app and page, and the orders customers place |
+| SMS and voice | One customer, or whole POPs, zones and areas; AutoNovaQ's gateway with a wallet, or your own company's gateway |
+| Documents | Picture and both sides of the NID: see, upload and download on the customer's profile |
+| BTRC report | The 15 columns BTRC asks for, as CSV |
+| Trash | Every section has its own trash; `/trash/` shows all of them |
 | My plan | Usage, change or renew, extra services, payment history |
 | AutoNovaQ support | Write to the AutoNovaQ team |
 
@@ -109,8 +116,9 @@ a full run of sign-up, plan payment, approval, support visit, staff lockout, sus
 Not checked, because it needs things outside this repository:
 
 - real OLTs, and real MikroTik routers in this round;
-- sending email and SMS through a live service;
+- sending email, SMS and voice through a live service, and a real PBX company;
+- bKash, Nagad, SSLCommerz, ShurjoPay and aamarPay as automatic payment pages: their keys can be saved, but no payment page is connected yet;
 - a real server with a domain and HTTPS;
 - how it behaves with many thousands of customers at once.
 
-There is no Hotspot module in this repository.
+The Hotspot module (packages, printed vouchers, monthly clients, active users) talks to the MikroTik over the RouterOS API. It was tested against a simulated router, not a real one. There is no RADIUS.

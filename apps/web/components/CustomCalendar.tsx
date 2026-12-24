@@ -75,19 +75,19 @@ export function CustomCalendarModal({
       <div className="modal-card" style={{ width: "min(340px, 95vw)" }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
           <h4 style={{ margin: 0 }}>{title ?? t(lang, "expireDate")}</h4>
-          <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={onCancel} aria-label="Close">
+          <button type="button" className="sc-btn" style={{ padding: "2px 8px" }} onClick={onCancel} aria-label={t(lang, "closeBtn")}>
             ×
           </button>
         </div>
 
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-          <button type="button" className="sc-btn" onClick={prevMonth} aria-label="Previous month">
+          <button type="button" className="sc-btn" onClick={prevMonth} aria-label={t(lang, "lg_prevMonth")}>
             ‹
           </button>
           <strong>
             {months[viewMonth]} {formatNum(viewYear, lang)}
           </strong>
-          <button type="button" className="sc-btn" onClick={nextMonth} aria-label="Next month">
+          <button type="button" className="sc-btn" onClick={nextMonth} aria-label={t(lang, "lg_nextMonth")}>
             ›
           </button>
         </div>

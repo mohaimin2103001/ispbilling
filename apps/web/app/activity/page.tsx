@@ -1,9 +1,12 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
+import { activityText } from "../../lib/activityText";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDateTime, formatNum } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface Entry {
   seq: number;
@@ -17,39 +20,10 @@ interface Entry {
 }
 type Verify = { ok: true; entries: number } | { ok: false; entries: number; brokenAt: number };
 
-function humanActionDesc(e: Entry, lang: Lang): string {
-  const actMap: Record<string, { en: string; bn: string }> = {
-    "client.created": { en: "Created client", bn: "নতুন ক্লায়েন্ট যোগ" },
-    "client.updated": { en: "Updated client profile", bn: "ক্লায়েন্ট প্রোফাইল আপডেট" },
-    "client.transferred": { en: "Transferred client owner / hierarchy", bn: "ক্লায়েন্ট ট্রান্সফার" },
-    "client.blocked": { en: "Blocked / locked client", bn: "ক্লায়েন্ট ব্লক/লক" },
-    "client.unblocked": { en: "Unblocked client", bn: "ক্লায়েন্ট আনব্লক" },
-    "client.line_enabled": { en: "Enabled client line", bn: "ক্লায়েন্ট লাইন চালু" },
-    "client.line_disabled": { en: "Disabled client line", bn: "ক্লায়েন্ট লাইন বন্ধ" },
-    "payment.collected": { en: "Collected payment / recharge", bn: "পেমেন্ট / রিচার্জ সংগ্রহ" },
-    "payment.refunded": { en: "Refunded payment", bn: "পেমেন্ট রিফান্ড" },
-    "router.created": { en: "Added MikroTik router", bn: "MikroTik রাউটার যোগ" },
-    "router.deleted": { en: "Deleted MikroTik router", bn: "MikroTik রাউটার মোছা" },
-    "router.select_clients_imported": { en: "Imported selected PPPoE clients from MikroTik", bn: "MikroTik থেকে নির্বাচিত ক্লায়েন্ট ইম্পোর্ট" },
-    "ticket.created": { en: "Created support ticket", bn: "সাপোর্ট টিকেট তৈরি" },
-    "ticket.closed": { en: "Closed support ticket", bn: "সাপোর্ট টিকেট বন্ধ" },
-    "ticket.assigned_field": { en: "Assigned ticket to Field team", bn: "টিকেট ফিল্ড টিমে অ্যাসাইন" },
-    "asset.created": { en: "Added asset", bn: "অ্যাসেট যোগ" },
-    "asset.moved": { en: "Moved asset location / custodian", bn: "অ্যাসেট স্থানান্তর" },
-    "asset.deleted": { en: "Deleted asset", bn: "অ্যাসেট মোছা" },
-  };
-  const label = actMap[e.action]?.[lang] ?? e.action.replace(/[._]/g, " ");
-  const d = e.diff && typeof e.diff === "object" ? e.diff : null;
-  const parts: string[] = [];
-  if (d) {
-    if (d.name) parts.push(String(d.name));
-    if (d.pppoeUsername) parts.push(String(d.pppoeUsername));
-    if (d.subject) parts.push(String(d.subject));
-    if (d.title) parts.push(String(d.title));
-    if (d.imported !== undefined) parts.push(`imported=${d.imported}`);
-    if (d.toLocation) parts.push(`-> ${String(d.toLocation)}`);
-  }
-  return parts.length > 0 ? `${label} (${parts.join(", ")})` : label;
+/** The name or number the record is about. */
+function about(e: Entry): string {
+  const d = e.diff && typeof e.diff === "object" ? e.diff : {};
+  return [d.name, d.item, d.customer, d.pppoeUsername, d.subject, d.title, d.imported, d.toLocation].filter((x) => typeof x === "string" || typeof x === "number").join(", ");
 }
 
 export default function ActivityPage() {
@@ -64,7 +38,7 @@ export default function ActivityPage() {
     if (search.trim()) qs.set("q", search.trim());
     api<{ items: Entry[] }>(`/v1/merchant/activity?${qs}`)
       .then((r) => { setItems(r.items); setErr(null); })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
   }, [q]);
 
   useEffect(() => {
@@ -97,7 +71,7 @@ export default function ActivityPage() {
         </div>
       )}
       {err && <div className="error">{err}</div>}
-      <div className="table-wrap">
+      <TableBox>
         <table>
           <thead>
             <tr>
@@ -113,15 +87,15 @@ export default function ActivityPage() {
               <tr key={e.seq}>
                 <td>{formatNum(e.seq, lang)}</td>
                 <td>{formatDateTime(e.createdAt, lang)}</td>
-                <td><code>{e.action}</code></td>
-                <td>{humanActionDesc(e, lang)}</td>
+                <td title={e.action}>{activityText(e.action, lang)}</td>
+                <td>{about(e) || "—"}</td>
                 <td>{e.actorName ?? e.actorId?.slice(0, 8) ?? t(lang, "systemLabel")}</td>
               </tr>
             ))}
             {items.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
           </tbody>
         </table>
-      </div>
+      </TableBox>
     </Shell>
   );
 }

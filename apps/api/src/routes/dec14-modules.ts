@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { encrypt } from "@isp/crypto";
-import {
+import { keepDeleted,
   addExpense,
   appendActivity,
   applyFieldJobFiberStock,
@@ -16,6 +16,7 @@ import {
   redeemOfferVoucher,
   refundPaymentV2,
   tenantTx,
+  type Tx,
 } from "@isp/db";
 import { dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
@@ -23,6 +24,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import { CodedError } from "../lib/errors.js";
 import { getBranchScope, getResellerScopeIds, normalizeSearchQuery, requirePermission } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
@@ -116,7 +118,7 @@ dec14Modules.get("/incidents/area-down", requirePermission("mikrotik.view"), asy
            ack_at AS "ackAt", recovered_at AS "recoveredAt", created_at AS "createdAt", updated_at AS "updatedAt"
     FROM area_down_incidents
     ORDER BY (CASE WHEN state = 'open' THEN 0 WHEN state = 'acknowledged' THEN 1 ELSE 2 END), updated_at DESC
-    LIMIT 100`);
+    LIMIT 5000`);
   return c.json({ items });
 });
 
@@ -164,7 +166,7 @@ dec14Modules.get("/alerts/abnormal-bandwidth", requirePermission("bandwidth.view
     FROM abnormal_bandwidth_alerts a
     JOIN clients c ON c.id = a.client_id
     ORDER BY a.alert_date DESC, a.created_at DESC
-    LIMIT 100`);
+    LIMIT 5000`);
   return c.json({ items });
 });
 
@@ -242,7 +244,8 @@ dec14Modules.get("/gis/nodes", requirePermission("clients.view"), async (c) => {
              pk.name AS "packageName", pk.display_speed_mbps AS "displaySpeedMbps",
              to_char(c.expires_on, 'YYYY-MM-DD') AS "expiresOn",
              c.due_paisa::text AS "duePaisa",
-             (SELECT onu.rx_power_dbm FROM olt_onus onu WHERE onu.client_id = c.id ORDER BY onu.last_synced_at DESC NULLS LAST LIMIT 1) AS "rxPowerDbm",
+             (SELECT onu.rx_power_dbm FROM olt_onus onu WHERE onu.client_id = c.id OR upper(c.last_caller_id_mac) = ANY(onu.cpe_macs)
+              ORDER BY (upper(c.last_caller_id_mac) = ANY(onu.cpe_macs)) DESC NULLS LAST, onu.last_synced_at DESC NULLS LAST LIMIT 1) AS "rxPowerDbm",
              CONCAT_WS(' > ', p.name, z.name, a.name, sb.name) AS "hierarchyPath"
       FROM clients c
       JOIN packages pk ON pk.id = c.package_id
@@ -357,7 +360,7 @@ dec14Modules.get("/billing/refunds", requirePermission("collection.view"), async
            OR LOWER(c.code) = LOWER(${norm})
            OR (${sq.allowPhoneSubstr}::boolean AND c.phone LIKE ${normLike})
            OR (NOT ${sq.allowPhoneSubstr}::boolean AND c.phone = ${norm}))
-    ORDER BY rf.created_at DESC LIMIT 200`);
+    ORDER BY rf.created_at DESC LIMIT 5000`);
   return c.json({ items });
 });
 
@@ -474,7 +477,7 @@ dec14Modules.get("/routers/commands", requirePermission("mikrotik.view"), async 
     SELECT id, topic, payload, status, attempts, max_attempts AS "maxAttempts",
            last_error AS "lastError", created_at AS "createdAt", confirmed_at AS "confirmedAt"
     FROM outbox
-    ORDER BY created_at DESC LIMIT 150`);
+    ORDER BY created_at DESC LIMIT 5000`);
   return c.json({ items });
 });
 
@@ -539,7 +542,7 @@ dec14Modules.get("/schedules", requirePermission("schedule.view"), async (c) => 
     LEFT JOIN clients cl ON cl.id = fs.client_id
     LEFT JOIN areas a ON a.id = fs.area_id
     WHERE (${showAll}::boolean OR fs.scheduled_date BETWEEN ${fromDate}::date AND ${toDate}::date)
-    ORDER BY fs.scheduled_date DESC, fs.created_at DESC LIMIT 200`);
+    ORDER BY fs.scheduled_date DESC, fs.created_at DESC LIMIT 5000`);
   return c.json({ items });
 });
 
@@ -734,21 +737,14 @@ dec14Modules.patch(
       const nextRet = b.fiberMetersReturned !== undefined ? Math.max(0, b.fiberMetersReturned) : prevRet;
       const retDelta = Number((nextRet - prevRet).toFixed(2));
       if (retDelta > 0) {
-        const [fiberItem] = await tx<{ id: string }[]>`
-          SELECT id FROM item_types WHERE tenant_id = ${user.tenantId} AND unit = 'meter'
-          ORDER BY (CASE WHEN lower(name) LIKE '%fiber%' THEN 0 ELSE 1 END), created_at ASC LIMIT 1`;
-        if (fiberItem) {
-          await tx`
-            INSERT INTO stock_ledger (tenant_id, item_type_id, qty, reason, technician_id, client_id, location_label, ticket_id, note, created_by)
-            VALUES (${user.tenantId}, ${fiberItem.id}, ${retDelta}, 'return', ${cur.technician_id}, ${cur.client_id}, ${cur.address}, ${cur.ticket_id}, ${`Field unused fiber returned (${cur.title})`}, ${user.userId})`;
-        }
-        if (cur.client_id) {
-          await tx`
-            UPDATE clients
-            SET fiber_meters_used = GREATEST(0, COALESCE(fiber_meters_used, 0) - ${Math.round(retDelta)}),
-                version = version + 1
-            WHERE id = ${cur.client_id} AND tenant_id = ${user.tenantId}`;
-        }
+        await applyFieldJobFiberStock(tx, user.tenantId, user.userId, {
+          technicianId: cur.technician_id,
+          clientId: cur.client_id,
+          ticketId: cur.ticket_id,
+          address: cur.address,
+          title: cur.title,
+          returnedMeters: retDelta,
+        });
       }
 
       await tx`
@@ -794,6 +790,7 @@ dec14Modules.delete("/schedules/:id", requirePermission("schedule.manage"), asyn
     if (cur.status !== "completed") {
       throw new HTTPException(400, { message: "Field job can only be deleted after status is Complete" });
     }
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "schedule", table: "field_schedules", id, name: cur.title });
     await tx`DELETE FROM field_schedules WHERE id = ${id}`;
     await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "field_schedule.deleted", entity: "field_schedule", entityId: id, diff: { title: cur.title } });
   });
@@ -804,25 +801,32 @@ dec14Modules.delete("/schedules/:id", requirePermission("schedule.manage"), asyn
 
 dec14Modules.get("/assets/categories", requirePermission("assets.view"), async (c) => {
   const user = c.get("user");
-  const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
-    for (const def of [
-      { name: "Router", life: 5 },
-      { name: "Switch", life: 5 },
-      { name: "OLT", life: 7 },
-      { name: "ONU", life: 3 },
-      { name: "PC/Laptop", life: 4 },
-      { name: "Furniture", life: 7 },
-      { name: "Tools", life: 3 },
-      { name: "Vehicle", life: 8 },
-      { name: "Other", life: 5 },
-    ]) {
-      await tx`
-        INSERT INTO asset_categories (tenant_id, name, useful_life_years) VALUES (${user.tenantId}, ${def.name}, ${def.life})
-        ON CONFLICT (tenant_id, name) DO NOTHING`;
-    }
-    return tx`SELECT id, name, useful_life_years::float AS "usefulLifeYears" FROM asset_categories ORDER BY name`;
-  });
+  const items = await tenantTx(c.get("deps").sql, user, (tx) => tx`
+    SELECT c.id, c.name, c.useful_life_years::float AS "usefulLifeYears",
+           (SELECT COUNT(*)::int FROM assets a WHERE a.category_id = c.id) AS "assetCount"
+    FROM asset_categories c ORDER BY c.name`);
   return c.json({ items });
+});
+
+const COMMON_ASSET_CATEGORIES = [
+  ["Router", 5], ["Switch", 5], ["OLT", 7], ["ONU", 3], ["PC/Laptop", 4], ["Furniture", 7], ["Tools", 3], ["Vehicle", 8],
+] as const;
+
+/** Adds the usual ones on request. They used to come back by themselves after every delete. */
+dec14Modules.post("/assets/categories/common", requirePermission("assets.manage"), async (c) => {
+  const user = c.get("user");
+  const added = await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const names: string[] = [];
+    for (const [name, life] of COMMON_ASSET_CATEGORIES) {
+      const r = await tx`
+        INSERT INTO asset_categories (tenant_id, name, useful_life_years) VALUES (${user.tenantId}, ${name}, ${life})
+        ON CONFLICT (tenant_id, name) DO NOTHING`;
+      if (r.count) names.push(name);
+    }
+    if (names.length) await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "asset.categories_added", entity: "asset_category", diff: { names } });
+    return names.length;
+  });
+  return c.json({ added }, 201);
 });
 
 dec14Modules.post(
@@ -832,21 +836,70 @@ dec14Modules.post(
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
-    const [row] = await tenantTx(c.get("deps").sql, user, (tx) => tx`
-      INSERT INTO asset_categories (tenant_id, name, useful_life_years)
-      VALUES (${user.tenantId}, ${b.name}, ${b.usefulLifeYears})
-      ON CONFLICT (tenant_id, name) DO UPDATE SET useful_life_years = EXCLUDED.useful_life_years
-      RETURNING id, name, useful_life_years::float AS "usefulLifeYears"`);
+    const row = await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [r] = await tx<{ id: string }[]>`
+        INSERT INTO asset_categories (tenant_id, name, useful_life_years)
+        VALUES (${user.tenantId}, ${b.name}, ${b.usefulLifeYears})
+        ON CONFLICT (tenant_id, name) DO UPDATE SET useful_life_years = EXCLUDED.useful_life_years
+        RETURNING id, name, useful_life_years::float AS "usefulLifeYears"`;
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "asset.category_added", entity: "asset_category", entityId: r!.id, diff: b });
+      return r!;
+    });
     return c.json(row, 201);
+  },
+);
+
+dec14Modules.patch(
+  "/assets/categories/:id",
+  requirePermission("assets.manage"),
+  zValidator("json", z.object({ name: z.string().trim().min(1).max(60).optional(), usefulLifeYears: z.number().positive().max(50).optional() })),
+  async (c) => {
+    const user = c.get("user");
+    const id = c.req.param("id");
+    const b = c.req.valid("json");
+    await tenantTx(c.get("deps").sql, user, async (tx) => {
+      const [cur] = await tx<{ name: string }[]>`SELECT name FROM asset_categories WHERE id = ${id} FOR UPDATE`;
+      if (!cur) throw new CodedError(404, "asset_category_missing", "category not found");
+      await tx`
+        UPDATE asset_categories SET name = COALESCE(${b.name ?? null}, name), useful_life_years = COALESCE(${b.usefulLifeYears ?? null}, useful_life_years) WHERE id = ${id}`;
+      if (b.name) await tx`UPDATE assets SET category_name = ${b.name} WHERE category_id = ${id}`;
+      await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "asset.category_edited", entity: "asset_category", entityId: id, diff: { before: cur.name, after: b } });
+    }).catch((e: unknown) => {
+      if (e && typeof e === "object" && "code" in e && e.code === "23505") throw new CodedError(409, "asset_category_taken", "A category with this name already exists");
+      throw e;
+    });
+    return c.json({ ok: true });
   },
 );
 
 dec14Modules.delete("/assets/categories/:id", requirePermission("assets.manage"), async (c) => {
   const user = c.get("user");
   const id = c.req.param("id");
-  await tenantTx(c.get("deps").sql, user, (tx) => tx`DELETE FROM asset_categories WHERE id = ${id}`);
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [cur] = await tx<{ name: string; n: number }[]>`
+      SELECT name, (SELECT COUNT(*)::int FROM assets WHERE category_id = c.id) AS n FROM asset_categories c WHERE id = ${id} FOR UPDATE`;
+    if (!cur) throw new CodedError(404, "asset_category_missing", "category not found");
+    if (cur.n > 0) throw new CodedError(409, "asset_category_used", `${cur.n} assets use this category`);
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "assets", table: "asset_categories", id, name: cur.name });
+    await tx`DELETE FROM asset_categories WHERE id = ${id}`;
+    await appendActivity(tx, user.tenantId, { actorId: user.userId, action: "asset.category_deleted", entity: "asset_category", entityId: id, diff: { name: cur.name } });
+  });
   return c.json({ ok: true });
 });
+
+const ASSET_CONDITION = z.enum(["new", "good", "needs_repair", "under_repair", "damaged", "lost"]);
+
+/** The category an asset is saved under always exists in the list, so it can be renamed and filtered there. */
+async function assetCategory(tx: Tx, tenantId: string, name: string, life: number): Promise<string> {
+  const [r] = await tx<{ id: string }[]>`
+    INSERT INTO asset_categories (tenant_id, name, useful_life_years) VALUES (${tenantId}, ${name}, ${life})
+    ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id`;
+  return r!.id;
+}
+const tagTaken = (e: unknown): never => {
+  if (e && typeof e === "object" && "code" in e && e.code === "23505") throw new CodedError(409, "asset_tag_taken", "Another asset has this tag");
+  throw e;
+};
 
 dec14Modules.get("/assets", requirePermission("assets.view"), async (c) => {
   const user = c.get("user");
@@ -854,7 +907,7 @@ dec14Modules.get("/assets", requirePermission("assets.view"), async (c) => {
   const custodianOnly = !canAll ? user.userId : (c.req.query("custodianId") || null);
   const items = await tenantTx(c.get("deps").sql, user, async (tx) => {
     const rows = await tx<Record<string, unknown>[]>`
-      SELECT a.id, a.asset_tag AS "assetTag", a.name, a.category_name AS "categoryName",
+      SELECT a.id, a.asset_tag AS "assetTag", a.name, a.category_id AS "categoryId", a.category_name AS "categoryName",
              a.brand_model AS "brandModel", a.serial_number AS "serialNumber", a.mac_address AS "macAddress",
              to_char(a.purchase_date, 'YYYY-MM-DD') AS "purchaseDate",
              a.purchase_price_paisa::text AS "purchasePricePaisa",
@@ -871,6 +924,8 @@ dec14Modules.get("/assets", requirePermission("assets.view"), async (c) => {
       LEFT JOIN pops pop ON pop.id = a.pop_id
       LEFT JOIN users u ON u.id = a.custodian_user_id
       WHERE (${custodianOnly}::uuid IS NULL OR a.custodian_user_id = ${custodianOnly})
+        AND (${c.req.query("categoryId") || null}::uuid IS NULL OR a.category_id = ${c.req.query("categoryId") || null}::uuid)
+        AND (${c.req.query("condition") || null}::text IS NULL OR a.condition = ${c.req.query("condition") || null})
       ORDER BY a.created_at DESC`;
     const todayStr = dhakaToday();
     const todayUtc = Date.parse(`${todayStr}T00:00:00Z`);
@@ -907,7 +962,7 @@ dec14Modules.post(
     popId: z.string().uuid().nullable().optional(),
     locationLabel: z.string().max(120).optional(),
     custodianUserId: z.string().uuid().nullable().optional(),
-    condition: z.enum(["new", "good", "damaged", "under_repair"]).default("good"),
+    condition: ASSET_CONDITION.default("good"),
     routerId: z.string().uuid().nullable().optional(),
     oltId: z.string().uuid().nullable().optional(),
   })),
@@ -917,12 +972,12 @@ dec14Modules.post(
     const [row] = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const ins = await tx<{ id: string }[]>`
         INSERT INTO assets (
-          tenant_id, asset_tag, name, category_name, brand_model, serial_number, mac_address,
+          tenant_id, asset_tag, name, category_id, category_name, brand_model, serial_number, mac_address,
           purchase_date, purchase_price_paisa, useful_life_years, supplier, warranty_end_date,
           branch_id, pop_id, location_label, custodian_user_id, condition, router_id, olt_id
         )
         VALUES (
-          ${user.tenantId}, ${b.assetTag}, ${b.name}, ${b.categoryName}, ${b.brandModel ?? null},
+          ${user.tenantId}, ${b.assetTag}, ${b.name}, ${await assetCategory(tx, user.tenantId, b.categoryName, b.usefulLifeYears)}, ${b.categoryName}, ${b.brandModel ?? null},
           ${b.serialNumber ?? null}, ${b.macAddress ?? null}, ${b.purchaseDate ?? dhakaToday()}::date,
           ${takaToPaisa(b.purchasePriceTaka)}, ${b.usefulLifeYears}, ${b.supplier ?? null},
           ${b.warrantyEndDate ?? null}::date, ${b.branchId ?? null}, ${b.popId ?? null},
@@ -934,7 +989,7 @@ dec14Modules.post(
         actorId: user.userId, action: "asset.created", entity: "asset", entityId: ins[0]!.id, diff: b,
       });
       return ins;
-    });
+    }).catch(tagTaken);
     return c.json(row, 201);
   },
 );
@@ -968,7 +1023,7 @@ dec14Modules.patch(
     usefulLifeYears: z.number().positive().max(50).optional(),
     locationLabel: z.string().max(120).nullable().optional(),
     custodianUserId: z.string().uuid().nullable().optional(),
-    condition: z.enum(["new", "good", "damaged", "under_repair"]).optional(),
+    condition: ASSET_CONDITION.optional(),
   })),
   async (c) => {
     const user = c.get("user");
@@ -981,6 +1036,7 @@ dec14Modules.patch(
         UPDATE assets
         SET asset_tag = COALESCE(${b.assetTag ?? null}, asset_tag),
             name = COALESCE(${b.name ?? null}, name),
+            category_id = COALESCE(${b.categoryName ? await assetCategory(tx, user.tenantId, b.categoryName, b.usefulLifeYears ?? 5) : null}::uuid, category_id),
             category_name = COALESCE(${b.categoryName ?? null}, category_name),
             brand_model = CASE WHEN ${b.brandModel !== undefined} THEN ${b.brandModel ?? null} ELSE brand_model END,
             serial_number = CASE WHEN ${b.serialNumber !== undefined} THEN ${b.serialNumber ?? null} ELSE serial_number END,
@@ -998,7 +1054,7 @@ dec14Modules.patch(
         entityId: id,
         diff: { name: cur.name, ...b },
       });
-    });
+    }).catch(tagTaken);
     return c.json({ ok: true });
   },
 );
@@ -1010,7 +1066,10 @@ dec14Modules.delete("/assets/:id", requirePermission("assets.manage"), async (c)
     const [cur] = await tx<{ id: string; name: string; asset_tag: string }[]>`
       SELECT id, name, asset_tag FROM assets WHERE id = ${id}`;
     if (!cur) throw new HTTPException(404, { message: "asset not found" });
-    await tx`DELETE FROM asset_movements WHERE asset_id = ${id}`;
+    await keepDeleted(tx, user.tenantId, user.userId, {
+      section: "assets", table: "assets", id, name: `${cur.asset_tag} ${cur.name}`,
+      children: [{ table: "asset_movements", column: "asset_id" }, { table: "asset_maintenance", column: "asset_id" }],
+    });
     await tx`DELETE FROM assets WHERE id = ${id}`;
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
@@ -1134,7 +1193,7 @@ dec14Modules.get("/vouchers/batches", requirePermission("vouchers.manage"), asyn
              v.status, v.sent_at AS "sentAt", v.expires_at AS "expiresAt", v.redeemed_at AS "redeemedAt", v.redeemed_door AS "redeemedDoor"
       FROM offer_vouchers v
       LEFT JOIN clients c ON c.id = v.client_id
-      ORDER BY v.sent_at DESC LIMIT 200`;
+      ORDER BY v.sent_at DESC LIMIT 5000`;
     const locks = await tx`
       SELECT l.client_id AS "clientId", c.code, c.name AS "clientName", c.pppoe_username AS "pppoeUsername",
              l.failed_attempts AS "failedAttempts", l.locked, l.locked_at AS "lockedAt"
@@ -1305,7 +1364,13 @@ dec14Modules.post(
 
 dec14Modules.delete("/ai-assistant/kb/:id", requirePermission("settings.manage"), async (c) => {
   const id = c.req.param("id");
-  await tenantTx(c.get("deps").sql, c.get("user"), (tx) => tx`DELETE FROM ai_kb_entries WHERE id = ${id}`);
+  const user = c.get("user");
+  await tenantTx(c.get("deps").sql, user, async (tx) => {
+    const [kb] = await tx<{ row: Record<string, unknown> }[]>`SELECT to_jsonb(k) AS row FROM ai_kb_entries k WHERE id = ${id}`;
+    if (!kb) return;
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "app", table: "ai_kb_entries", id, name: String(kb.row["question"] ?? kb.row["title"] ?? "FAQ").slice(0, 120) });
+    await tx`DELETE FROM ai_kb_entries WHERE id = ${id}`;
+  });
   return c.json({ ok: true });
 });
 

@@ -43,6 +43,9 @@ export function isValidTimestamp(raw: string | Date | null | undefined): Date | 
   return d;
 }
 
+/** 15:37 → "3:37 PM": the whole app shows a 12-hour clock. */
+const clock = (hours: number, minutes: number) => `${hours % 12 || 12}:${String(minutes).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+
 /** Format ISO timestamp in Asia/Dhaka using consistent language digits & month names. */
 export function formatDateTime(raw: string | Date | null | undefined, lang: Lang = "en"): string {
   const d = isValidTimestamp(raw);
@@ -51,19 +54,18 @@ export function formatDateTime(raw: string | Date | null | undefined, lang: Lang
   const year = dhaka.getUTCFullYear();
   const mon = (lang === "bn" ? MONTHS_BN : MONTHS_EN)[dhaka.getUTCMonth()] ?? "";
   const day = dhaka.getUTCDate();
-  const hh = String(dhaka.getUTCHours()).padStart(2, "0");
-  const mm = String(dhaka.getUTCMinutes()).padStart(2, "0");
-  const out = `${day} ${mon} ${year}, ${hh}:${mm}`;
+  const out = `${day} ${mon} ${year}, ${clock(dhaka.getUTCHours(), dhaka.getUTCMinutes())}`;
   return lang === "bn" ? toBanglaDigits(out) : out;
 }
 
+/** A timestamp, or a plain "15:30" from a schedule. */
 export function formatTime(raw: string | Date | null | undefined, lang: Lang = "en"): string {
+  const slot = typeof raw === "string" && raw.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (slot) return formatNum(clock(Number(slot[1]), Number(slot[2])), lang);
   const d = isValidTimestamp(raw);
   if (!d) return "—";
   const dhaka = new Date(d.getTime() + 6 * 3_600_000);
-  const hh = String(dhaka.getUTCHours()).padStart(2, "0");
-  const mm = String(dhaka.getUTCMinutes()).padStart(2, "0");
-  const out = `${hh}:${mm}`;
+  const out = clock(dhaka.getUTCHours(), dhaka.getUTCMinutes());
   return lang === "bn" ? toBanglaDigits(out) : out;
 }
 
@@ -93,7 +95,7 @@ export function formatDurationSince(from: string | Date | null | undefined, lang
  */
 export function formatLastOnline(
   input: {
-    isOnline?: boolean;
+    isOnline?: boolean | null;
     lastSeenAt?: string | null;
     lastLogoutAt?: string | null;
     createdAt?: string | null;
@@ -104,6 +106,12 @@ export function formatLastOnline(
     return { primary: lang === "bn" ? "অনলাইন (সক্রিয়)" : "Online" };
   }
   const lastValid = isValidTimestamp(input.lastSeenAt) ?? isValidTimestamp(input.lastLogoutAt);
+  if (input.isOnline === null) {
+    const seen = lastValid ? formatDateTime(lastValid, lang) : null;
+    return lang === "bn"
+      ? { primary: "লাইভ তথ্য নেই", ...(seen ? { secondary: `সর্বশেষ দেখা: ${seen}` } : {}) }
+      : { primary: "No live data", ...(seen ? { secondary: `Last seen: ${seen}` } : {}) };
+  }
   if (lastValid) {
     const dt = formatDateTime(lastValid, lang);
     const dur = formatDurationSince(lastValid, lang);
@@ -219,6 +227,13 @@ export function formatStatusLabel(status: string, lang: Lang = "en"): string {
   };
   const map = lang === "bn" ? bn : en;
   return map[status] ?? status;
+}
+
+/** Why a Send Money payment was not credited automatically. */
+export function formatHoldReason(key: string | null | undefined, lang: Lang = "en"): string {
+  const en: Record<string, string> = { amount_over_3x_bill: "More than 3x the bill", no_reference: "No reference", no_candidate: "Wrong reference", ambiguous: "Reference fits several clients", client_blocked: "Client is locked" };
+  const bn: Record<string, string> = { amount_over_3x_bill: "বিলের ৩ গুণের বেশি", no_reference: "রেফারেন্স নেই", no_candidate: "রেফারেন্স ভুল", ambiguous: "একাধিক ক্লায়েন্টের সাথে মেলে", client_blocked: "ক্লায়েন্ট লকড" };
+  return key ? (lang === "bn" ? bn : en)[key] ?? "" : "";
 }
 
 export function formatPriorityLabel(priority: string, lang: Lang = "en"): string {

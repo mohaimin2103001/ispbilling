@@ -38,18 +38,6 @@ export function Modal({ title, onClose, children, wide, lang }: { title: string;
   );
 }
 
-export function Pager({ page, total, pageSize, onPage, lang }: { page: number; total: number; pageSize: number; onPage: (p: number) => void; lang: Lang }) {
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  if (pages === 1) return null;
-  return (
-    <div className="pager">
-      <button type="button" className="sc-btn" disabled={page <= 1} onClick={() => onPage(page - 1)}>{t(lang, "a_prev")}</button>
-      <span>{tf(lang, "a_page", { a: formatNum(page, lang), b: formatNum(pages, lang) })}</span>
-      <button type="button" className="sc-btn" disabled={page >= pages} onClick={() => onPage(page + 1)}>{t(lang, "a_next")}</button>
-    </div>
-  );
-}
-
 export function CopyBox({ text, lang }: { text: string; lang: Lang }) {
   const [done, setDone] = useState(false);
   return (

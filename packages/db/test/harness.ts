@@ -40,11 +40,11 @@ const server = (databaseDir: string, port: number) =>
     onLog: () => {}, onError: () => {},
   });
 
-/** Changes whenever a migration changes, so a stale copy can never be used. */
+/** Changes whenever a migration or the vendor list changes, so a stale copy can never be used. */
 function templatePath() {
   const h = createHash("sha256");
   for (const f of readdirSync(migrationsDir).filter((x) => x.endsWith(".sql")).sort()) h.update(f).update(readFileSync(join(migrationsDir, f)));
-  h.update(readFileSync(join(migrationsDir, "..", "src", "migrate.ts")));
+  for (const f of ["src/migrate.ts", "data/mac-vendors.tsv"]) h.update(readFileSync(join(migrationsDir, "..", f)));
   return join(tmpdir(), `isp-pg-template-${h.digest("hex").slice(0, 16)}`);
 }
 

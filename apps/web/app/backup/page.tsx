@@ -4,6 +4,7 @@ import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { formatDateTime, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 export default function BackupPage() {
   const { lang } = useAppShell();
@@ -21,7 +22,7 @@ export default function BackupPage() {
           {t(lang, "manualBackupBtn")}
         </button>
       </div>
-      <div className="table-wrap">
+      <TableBox>
         <table>
           <thead><tr><th>{t(lang, "dateCol")}</th><th>{t(lang, "backupKindCol")}</th><th>{t(lang, "statusCol")}</th><th>{t(lang, "backupOffsiteCol")}</th><th>{t(lang, "actionCol")}</th></tr></thead>
           <tbody>
@@ -43,7 +44,7 @@ export default function BackupPage() {
             {items.length === 0 && <tr><td colSpan={5} style={{ color: "var(--muted)" }}>{t(lang, "noBackupsYet")}</td></tr>}
           </tbody>
         </table>
-      </div>
+      </TableBox>
     </Shell>
   );
 }

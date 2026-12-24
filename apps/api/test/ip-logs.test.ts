@@ -188,6 +188,7 @@ describe("IP Log Server (BTRC) — Live Full Path, Direct/NAT Public IP, History
 
     // 3. Disconnect user_active from router -> poll again -> moves to history; change router NAT IP -> history stays unchanged!
     actives.splice(0, 1);
+    actives[0]!.uptime = "32m"; // the other login simply went on
     const pollTime2 = new Date("2026-12-07T10:30:00Z");
     await tenantTx(db.sql, { tenantId: seed.tenantId }, (tx) =>
       pollRouterActiveSessions(tx, seed.tenantId, routerId, kek, pollTime2),

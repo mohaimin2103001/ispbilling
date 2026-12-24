@@ -76,7 +76,7 @@ describe("Cleared Modules v1 — End-to-End API & Rules", () => {
         name: "Less Info User",
         phone: "+8801711999888",
         packageId: seed.packageIds[0],
-        expireDate: "2026-12-10",
+        expireDate: "2026-12-10", connectionDate: "2026-11-01",
       },
     });
     expect(less.status).toBe(201);

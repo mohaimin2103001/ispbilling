@@ -50,7 +50,7 @@ describe("Client Section Backend — Parts 1 to 4 Self-Checks", () => {
         name: "Part1 Less",
         phone: "+8801711000111",
         packageId,
-        expireDate: "2026-12-31",
+        expireDate: "2026-12-31", connectionDate: "2026-11-01",
         routerId,
       }),
     });
@@ -69,7 +69,7 @@ describe("Client Section Backend — Parts 1 to 4 Self-Checks", () => {
         name: "Dup Client",
         phone: "+8801711000112",
         packageId,
-        expireDate: "2026-12-31",
+        expireDate: "2026-12-31", connectionDate: "2026-11-01",
       }),
     });
     expect(dup.status).toBe(409);
@@ -101,7 +101,7 @@ describe("Client Section Backend — Parts 1 to 4 Self-Checks", () => {
         name: "No Perm",
         phone: "+8801711000113",
         packageId,
-        expireDate: "2026-12-31",
+        expireDate: "2026-12-31", connectionDate: "2026-11-01",
       }),
     });
     expect(colCreate.status).toBe(403);
@@ -136,7 +136,7 @@ describe("Client Section Backend — Parts 1 to 4 Self-Checks", () => {
           name: `Bulk User ${i}`,
           phone: `+880171100020${i}`,
           packageId,
-          expireDate: "2026-12-31",
+          expireDate: "2026-12-31", connectionDate: "2026-11-01",
           resellerId,
         }),
       });
@@ -231,5 +231,45 @@ describe("Client Section Backend — Parts 1 to 4 Self-Checks", () => {
     expect(prof.usage).toBeDefined();
     expect(prof.money).toBeDefined();
     expect(prof.payments[0]!.receivedBy?.role).toBe("merchant");
+  });
+
+  it("Bulk options need the same permission as the single action, ask for the new value, and tell the MikroTik", async () => {
+    const post = async (cookie: string, path: string, body: unknown) => {
+      const r = await app.request(`/v1/merchant${path}`, { method: "POST", headers: { "content-type": "application/json", cookie }, body: JSON.stringify(body) });
+      return { status: r.status, json: (await r.json().catch(() => ({}))) as Record<string, any> };
+    };
+    const made = await post(merchantCookie, "/resellers", { name: "Reseller Two", email: "res2@cb.test", password: "Password!2026", role: "reseller" });
+    expect(made.status).toBe(201);
+    const [mine] = await db.admin<{ id: string }[]>`UPDATE clients SET reseller_id = ${made.json.id} WHERE tenant_id = ${tenantId} AND pppoe_username = 'user_active' RETURNING id`;
+    const login = await app.request("/v1/auth/login", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "res2@cb.test", password: "Password!2026" }),
+    });
+    const reseller = login.headers.get("set-cookie")!.split(";")[0]!;
+
+    const [other] = await db.admin<{ id: string }[]>`SELECT id FROM clients WHERE tenant_id = ${tenantId} AND reseller_id IS NULL AND sub_reseller_id IS NULL AND deleted_at IS NULL LIMIT 1`;
+    expect((await post(reseller, "/clients/bulk/run", { action: "trash", clientIds: [other!.id] })).json).toMatchObject({ succeededCount: 0 });
+    for (const action of ["sms", "mikrotik_resync", "reseller_assign"]) {
+      expect((await post(reseller, "/clients/bulk/preview", { action, clientIds: [mine!.id] })).status).toBe(403);
+      expect((await post(reseller, "/clients/bulk/run", { action, clientIds: [mine!.id] })).status).toBe(403);
+    }
+    expect((await post(reseller, "/clients/bulk/run", { action: "bill_date_change", billDay: 7, clientIds: [mine!.id] })).json).toMatchObject({ succeededCount: 1 });
+    expect((await post(merchantCookie, "/clients/bulk/run", { action: "package_change", clientIds: [mine!.id] })).status).toBe(400);
+
+    const jobs = async (id: string) => (await db.admin<{ reason: string }[]>`
+      SELECT payload->>'reason' AS reason FROM outbox WHERE topic = 'net.disable' AND payload->>'clientId' = ${id} ORDER BY created_at`).map((x) => x.reason);
+    const [free] = await db.admin<{ id: string }[]>`SELECT id FROM clients WHERE tenant_id = ${tenantId} AND pppoe_username = 'user_free'`;
+    const [blocked] = await db.admin<{ id: string; code: string }[]>`SELECT id, code FROM clients WHERE tenant_id = ${tenantId} AND pppoe_username = 'user_blocked'`;
+    await post(merchantCookie, "/clients/bulk/run", { action: "make_inactive", clientIds: [free!.id, blocked!.id] });
+    await post(merchantCookie, "/clients/bulk/run", { action: "trash", clientIds: [free!.id] });
+    expect(await jobs(free!.id)).toEqual(["inactive", "trashed"]);
+    expect((await db.admin`SELECT status FROM clients WHERE id = ${blocked!.id}`)[0]!.status).toBe("blocked");
+    expect((await post(merchantCookie, "/clients/bulk/run", { action: "line_enable", clientIds: [blocked!.id] })).json).toMatchObject({
+      succeededCount: 0, failures: [{ clientId: blocked!.id, code: blocked!.code, name: "Blocked User", reason: "locked_client_skipped" }],
+    });
+
+    // Far more ids than fit in an address
+    const many = [mine!.id, ...Array.from({ length: 2500 }, () => crypto.randomUUID())];
+    expect((await post(merchantCookie, "/packages/for-clients", { clientIds: many })).status).toBe(200);
+    expect((await post(merchantCookie, "/clients/bulk/preview", { action: "package_change", clientIds: many })).json.totalSelected).toBe(1);
   });
 });

@@ -80,6 +80,11 @@ export function getBranchScope(user: AuthUser): string | null {
   return user.branchId;
 }
 
+/** The merchant opens a client of any branch from any branch. An employee needs the permission for it. */
+export function reachesAllBranches(user: AuthUser): boolean {
+  return user.role === "merchant" || (!isResellerRole(user.role) && user.permissions.has("branches.all"));
+}
+
 export function sanitizeForReseller<T extends Record<string, unknown>>(user: AuthUser, row: T): T {
   if (!isResellerRole(user.role)) return row;
   const copy = { ...row };
@@ -141,7 +146,7 @@ export async function assertClientInScope(tx: Tx, user: AuthUser, clientId: stri
   if (!cl) throw new HTTPException(404, { message: "client not found" });
 
   const branchScope = getBranchScope(user);
-  if (branchScope && cl.branch_id !== branchScope) {
+  if (branchScope && cl.branch_id !== branchScope && !reachesAllBranches(user)) {
     throw new HTTPException(403, { message: "Forbidden: client belongs to another branch" });
   }
 

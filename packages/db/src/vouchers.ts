@@ -56,7 +56,7 @@ export async function listWinBackClients(tx: Tx, tenantId: string) {
       AND (c.status = 'expired' OR c.status = 'inactive' OR (c.is_online = false AND COALESCE(c.expires_on, (c.last_seen_at AT TIME ZONE 'Asia/Dhaka')::date) IS NOT NULL))
       AND COALESCE(c.expires_on, (c.last_seen_at AT TIME ZONE 'Asia/Dhaka')::date) BETWEEN (${today}::date - interval '92 days')::date AND (${today}::date - interval '60 days')::date
     ORDER BY c.expires_on DESC NULLS LAST, c.last_seen_at DESC NULLS LAST
-    LIMIT 200`;
+    LIMIT 5000`;
 }
 
 export function hashVoucherCode(rawCode: string): string {

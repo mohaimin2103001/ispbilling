@@ -50,7 +50,7 @@ describe("Part 1 & Part 2 Self-Checks", () => {
         name: "Expired Due Client",
         phone: "+8801711112222",
         packageId,
-        expireDate: "2026-11-01",
+        expireDate: "2026-11-01", connectionDate: "2026-11-01",
       }),
     });
     expect(cr.status).toBe(201);
@@ -113,7 +113,7 @@ describe("Part 1 & Part 2 Self-Checks", () => {
         name: "Part2 Client 1",
         phone: "+8801711113331",
         packageId,
-        expireDate: "2026-12-01",
+        expireDate: "2026-12-01", connectionDate: "2026-11-01",
       }),
     });
     const c1 = ((await c1Res.json()) as { id: string }).id;
@@ -127,7 +127,7 @@ describe("Part 1 & Part 2 Self-Checks", () => {
         name: "Part2 Client 2",
         phone: "+8801711113332",
         packageId,
-        expireDate: "2026-12-01",
+        expireDate: "2026-12-01", connectionDate: "2026-11-01",
       }),
     });
     const c2 = ((await c2Res.json()) as { id: string }).id;

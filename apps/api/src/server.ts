@@ -20,6 +20,7 @@ const app = createApp({
   secureCookies: production,
   trustProxy: env.TRUST_PROXY,
   tunnelOrigin: env.TUNNEL_ORIGIN,
+  paySystemSecret: env.PAY_SYSTEM_SECRET,
   adminIpAllow: env.ADMIN_IP_ALLOW?.split(",").map((s) => s.trim()).filter(Boolean),
   mailer:
     env.MAIL_API_URL && env.MAIL_API_KEY && env.MAIL_FROM

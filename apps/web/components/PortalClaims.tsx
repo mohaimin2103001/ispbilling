@@ -8,6 +8,7 @@ import { t, type Lang } from "../lib/i18n";
 import { useApi } from "../lib/useApi";
 import { methodLabel } from "./AdminShell";
 import { Modal } from "./ui";
+import { TableBox } from "./TableBox";
 
 interface Claim { id: string; provider: string; trxId: string; senderNumber: string; claimedAmountPaisa: number | string; status: string; reviewNote: string | null; createdAt: string; reviewedBy: string | null; clientId: string; clientCode: string; clientName: string; duePaisa: number | string }
 
@@ -30,7 +31,7 @@ export function PortalClaims({ lang }: { lang: Lang }) {
       {error && <div className="error">{error}</div>}
       {data?.items.length === 0 && <div className="card empty">{t(lang, "q_none")}</div>}
       {data && data.items.length > 0 && (
-        <div className="table-wrap"><table>
+        <TableBox><table>
           <thead><tr><th>{t(lang, "q_client")}</th><th>{t(lang, "trxIdLabel")}</th><th className="num">{t(lang, "q_claimed")}</th><th className="num">{t(lang, "a_colDue")}</th><th>{t(lang, "a_colTime")}</th><th /></tr></thead>
           <tbody>{data.items.map((c) => (
             <tr key={c.id}>
@@ -46,7 +47,7 @@ export function PortalClaims({ lang }: { lang: Lang }) {
                 </div>) : <><span className={`pill ${c.status === "rejected" ? "red" : "green"}`}>{formatStatusLabel(c.status, lang)}</span><div className="hint">{[c.reviewedBy, c.reviewNote].filter(Boolean).join(": ")}</div></>}</td>
             </tr>
           ))}</tbody>
-        </table></div>
+        </table></TableBox>
       )}
       {open && (
         <Modal title={t(lang, open.approve ? "q_approve" : "q_reject")} lang={lang} onClose={() => (setOpen(null), setErr(null))}>

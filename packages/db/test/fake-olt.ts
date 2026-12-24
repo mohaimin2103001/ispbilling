@@ -6,8 +6,10 @@ export type FakeValue = number | string | Buffer | { oid: string };
 export interface FakeOlt {
   port: number;
   table: Map<string, FakeValue>;
-  options: { noBulk: boolean; silent: boolean; dropEvery: number; maxBulk: number };
+  options: { noBulk: boolean; silent: boolean; dropEvery: number; maxBulk: number; write: "yes" | "refuse" | "ignore"; /** rows under this OID are listed backwards, as BDCOM does with its MAC table */ unsorted: string };
   requests: number;
+  /** every write that arrived, accepted or not */
+  writes: { oid: string; value: number | null }[];
   stop: () => Promise<void>;
 }
 
@@ -23,8 +25,9 @@ export async function startFakeOlt(rows: Record<string, FakeValue>, community = 
   const olt: FakeOlt = {
     port: 0,
     table: new Map(Object.entries(rows)),
-    options: { noBulk: false, silent: false, dropEvery: 0, maxBulk: 100 },
+    options: { noBulk: false, silent: false, dropEvery: 0, maxBulk: 100, write: "ignore", unsorted: "" },
     requests: 0,
+    writes: [],
     stop: () => new Promise((r) => sock.close(() => r())),
   };
   const END = Buffer.from([0x82, 0x00]);
@@ -36,12 +39,26 @@ export async function startFakeOlt(rows: Record<string, FakeValue>, community = 
     if (olt.options.dropEvery && olt.requests % olt.options.dropEvery === 0) return;
     if (m.pdu === PDU.bulk && olt.options.noBulk) return;
     const ask = m.binds[0]!.oid;
+    if (m.pdu === PDU.set) {
+      const value = m.binds[0]!.value.type === "int" ? m.binds[0]!.value.num : null;
+      olt.writes.push({ oid: ask, value });
+      if (olt.options.write === "ignore") return;
+      const refused = olt.options.write === "refuse";
+      if (!refused && value !== null) olt.table.set(ask, value);
+      sock.send(encodeMessage({ community, pdu: PDU.response, requestId: m.requestId, a: refused ? 6 : 0, b: refused ? 1 : 0, binds: [{ oid: ask, value: encodeInteger(value ?? 0) }] }), from.port, from.address);
+      return;
+    }
     let binds: { oid: string; value: Buffer }[];
     if (m.pdu === PDU.get) {
       binds = m.binds.map((b) => ({ oid: b.oid, value: olt.table.has(b.oid) ? encode(olt.table.get(b.oid)!) : MISSING }));
     } else {
       const sorted = [...olt.table.keys()].sort(compareOid);
-      const start = sorted.findIndex((o) => compareOid(o, ask) > 0);
+      if (olt.options.unsorted) {
+        const inside = sorted.filter((o) => o.startsWith(olt.options.unsorted));
+        sorted.splice(sorted.indexOf(inside[0]!), inside.length, ...inside.reverse());
+      }
+      const here = sorted.indexOf(ask);
+      const start = here < 0 ? sorted.findIndex((o) => compareOid(o, ask) > 0) : here + 1 < sorted.length ? here + 1 : -1;
       const count = m.pdu === PDU.bulk ? Math.min(m.b, olt.options.maxBulk) : 1;
       const hits = start < 0 ? [] : sorted.slice(start, start + count);
       binds = hits.map((oid) => ({ oid, value: encode(olt.table.get(oid)!) }));
@@ -107,6 +124,7 @@ export const bdcom = (): Record<string, FakeValue> => {
   for (const [i, name, oper] of ifs) {
     out[`1.3.6.1.2.1.2.2.1.2.${i}`] = name;
     out[`1.3.6.1.2.1.2.2.1.8.${i}`] = oper;
+    if (i > 20) out[`${B}.10.1.1.29.${i}`] = 1;
   }
   out["1.3.6.1.2.1.17.1.4.1.2.5"] = 21;
   out[`1.3.6.1.2.1.17.7.1.2.2.1.2.120.${macArcs(CPE1)}`] = 5;

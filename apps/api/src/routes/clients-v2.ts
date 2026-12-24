@@ -1,25 +1,29 @@
-import { isResellerRole } from "@isp/authz";
+import { isResellerRole, type Permission } from "@isp/authz";
 import { decrypt, encrypt } from "@isp/crypto";
 import {
   allocateClientCode,
   appendActivity,
   collectPaymentV2,
   createProRataFirstInvoice,
+  messageRoute,
+  sendTemplated,
   enqueue,
   getEligiblePackagesForClient,
+  moveClientItem,
   pushClientSecretLive,
   resolveDefaultBranchId,
   resolveHierarchyPath,
   resolveOwnerPromiseDays,
   syncClientFiberInventory,
   tenantTx,
+  type Tx,
 } from "@isp/db";
-import { computeFixedDateRenewal, dhakaToday, lookupBangladeshMacVendor, normalizeBdPhone, normalizeMac, takaToPaisa } from "@isp/domain";
+import { computeFixedDateRenewal, dhakaToday, normalizeBdPhone, normalizeMac, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import type { AppEnv } from "../context.js";
+import type { AppEnv, AuthUser } from "../context.js";
 import {
   BULK_CSV_HEADERS,
   BULK_CSV_REJECTED_HEADERS,
@@ -29,6 +33,7 @@ import {
   parseCsvMatrix,
   serializeCsvDocument,
 } from "../lib/csv.js";
+import { assertResellerMaySell, clientPlace } from "../lib/reseller.js";
 import { assertClientInScope, getBranchScope, getResellerScopeIds, requirePermission, sanitizeForReseller } from "../middleware.js";
 import { tenantDek } from "../secrets.js";
 
@@ -124,7 +129,7 @@ clientsV2.post(
     billDay: z.number().int().min(1).max(31).optional(),
     billingSystem: z.enum(["fixed_date", "date_to_date"]).default("fixed_date"),
     permanentDiscountTaka: z.number().nonnegative().default(0),
-    connectionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+    connectionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), // must be given: BTRC asks for it
     connectionFeeTaka: z.number().nonnegative().default(0),
     clientType: z.enum(["regular", "vip", "free"]).default("regular"),
     resellerId: z.string().uuid().nullable().optional(),
@@ -134,6 +139,8 @@ clientsV2.post(
     homeRouterVendor: z.string().max(80).nullable().optional(),
     homeRouterRemoteIp: z.string().max(64).nullable().optional(),
     fiberMetersUsed: z.number().int().nonnegative().nullable().optional(),
+    fiberItemTypeId: z.string().uuid().nullable().optional(),
+    stockItems: z.array(z.object({ itemTypeId: z.string().uuid(), qty: z.number().positive().max(1e6) })).max(10).optional(),
     notes: z.string().max(500).nullable().optional(),
   })),
   async (c) => {
@@ -209,6 +216,7 @@ clientsV2.post(
       const [pkg] = await tx<{ id: string; mikrotik_profile: string }[]>`
         SELECT id, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
       if (!pkg) throw new HTTPException(400, { message: "package not found" });
+      await assertResellerMaySell(tx, user, { routerId: b.routerId ?? null, packageId: b.packageId });
 
       const code = await allocateClientCode(tx, user.tenantId, {
         pppoeUsername: cleanPppoeUser ?? normMac ?? "MAC",
@@ -225,11 +233,7 @@ clientsV2.post(
       const nidLast4 = b.nidNumber ? b.nidNumber.slice(-4) : null;
       const nidDocEnc = b.nidDocBase64 ? encrypt(b.nidDocBase64, dek) : null;
 
-      const resolved = await resolveHierarchyPath(tx, user.tenantId, {
-        popId: b.popId ?? null,
-        zoneId: b.zoneId ?? null,
-        areaId: b.areaId ?? null,
-      }).catch((e: Error) => {
+      const resolved = await resolveHierarchyPath(tx, user.tenantId, await clientPlace(tx, user, b)).catch((e: Error) => {
         throw new HTTPException(400, { message: e.message });
       });
       const finalBranchId = await resolveDefaultBranchId(tx, user.tenantId, {
@@ -265,7 +269,7 @@ clientsV2.post(
           ${cleanPppoeUser}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
           ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'full',
           ${isMac}, ${normMac}, ${takaToPaisa(b.permanentDiscountTaka)},
-          ${b.connectionDate ?? null}::date, ${takaToPaisa(b.connectionFeeTaka)},
+          ${b.connectionDate}::date, ${takaToPaisa(b.connectionFeeTaka)},
           ${lat}, ${lng}, ${b.googleMapsLink ?? null},
           ${nidEnc}, ${nidLast4}, ${b.photoDataUrl ?? null}, ${nidDocEnc},
           ${b.onuVendor ?? null}, ${b.onuMac ?? null},
@@ -284,8 +288,15 @@ clientsV2.post(
         await tx`UPDATE clients SET static_ip = ${b.staticIp}::inet WHERE id = ${cl!.id}`;
       }
 
-      if (b.fiberMetersUsed && b.fiberMetersUsed > 0) {
-        await syncClientFiberInventory(tx, user.tenantId, user.userId, cl!.id, 0, b.fiberMetersUsed);
+      // A reseller works with its own cable, so only the merchant's side takes from the merchant's stock.
+      if (b.fiberMetersUsed && b.fiberMetersUsed > 0 && !isResellerRole(user.role)) {
+        await syncClientFiberInventory(tx, user.tenantId, user.userId, cl!.id, 0, b.fiberMetersUsed, b.fiberItemTypeId);
+      }
+      if (b.stockItems?.length) {
+        if (!user.permissions.has("inventory.manage")) throw new HTTPException(403, { message: "missing permission inventory.manage" });
+        for (const s of b.stockItems) {
+          await moveClientItem(tx, user.tenantId, user.userId, { clientId: cl!.id, itemTypeId: s.itemTypeId, qty: s.qty, reason: "issue", note: "New connection" });
+        }
       }
 
       if (b.routerId) {
@@ -341,6 +352,7 @@ clientsV2.post(
     phone: z.string().trim().min(10).max(20),
     packageId: z.string().uuid(),
     expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    connectionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), // BTRC asks for it, so nobody is added without it
     connectionType: z.enum(["pppoe", "mac"]).default("pppoe"),
     macAddress: z.string().trim().max(32).nullable().optional(),
     routerId: z.string().uuid().nullable().optional(),
@@ -390,6 +402,8 @@ clientsV2.post(
       const [pkg] = await tx<{ id: string; price_paisa: string; mikrotik_profile: string }[]>`
         SELECT id, price_paisa, mikrotik_profile FROM packages WHERE id = ${b.packageId}`;
       if (!pkg) throw new HTTPException(400, { message: "package not found" });
+      await assertResellerMaySell(tx, user, { routerId: b.routerId ?? null, packageId: b.packageId });
+      const place = await resolveHierarchyPath(tx, user.tenantId, await clientPlace(tx, user, {}));
       if (cleanPppoeUser) {
         const [dupPppoe] = await tx<{ id: string; name: string; code: string }[]>`
           SELECT id, name, code FROM clients WHERE lower(pppoe_username::text) = lower(${cleanPppoeUser}) AND deleted_at IS NULL LIMIT 1`;
@@ -420,6 +434,7 @@ clientsV2.post(
 
       const finalBranchId = await resolveDefaultBranchId(tx, user.tenantId, {
         explicitBranchId: b.branchId ?? null,
+        popBranchId: place.branchId,
         routerId: b.routerId ?? null,
         userBranchId: branchId,
       }).catch(() => {
@@ -435,12 +450,12 @@ clientsV2.post(
       const [cl] = await tx<{ id: string }[]>`
         INSERT INTO clients (
           tenant_id, branch_id, reseller_id, sub_reseller_id, router_id, static_ip, code, name, phone, pppoe_username,
-          is_mac_user, mac_address, package_id, bill_day, expires_on, grace_days, status, client_type, billing_system, creation_mode, approval_status
+          is_mac_user, mac_address, package_id, bill_day, expires_on, grace_days, status, client_type, billing_system, creation_mode, approval_status, connection_date
         )
         VALUES (
           ${user.tenantId}, ${finalBranchId}, ${resellerId}, ${subResellerId}, ${b.routerId ?? null}, ${b.staticIp ?? null}::inet,
           ${code}, ${b.name}, ${normPhone}, ${cleanPppoeUser}, ${isMac}, ${normMac}, ${b.packageId}, ${billDay}, ${b.clientType === "vip" || b.clientType === "free" ? null : b.expireDate}, ${promiseDays},
-          ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'less_info', ${approvalStatus}
+          ${initialStatus}, ${b.clientType}, ${b.billingSystem}, 'less_info', ${approvalStatus}, ${b.connectionDate}::date
         )
         RETURNING id`;
 
@@ -533,7 +548,8 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
              c.discount_paisa AS "discountPaisa", c.grace_days AS "graceDays", c.no_expire AS "noExpire",
              c.is_blocked AS "isBlocked", c.is_inactive AS "isInactive",
              c.is_mac_user AS "isMacUser", c.mac_address AS "macAddress",
-             c.last_caller_id_mac AS "lastCallerIdMac", c.router_mac_vendor AS "routerMacVendor",
+             c.last_caller_id_mac AS "lastCallerIdMac", mac_vendor(c.last_caller_id_mac) AS "routerMacVendor",
+             c.last_disconnect_reason AS "lastDisconnectReason",
              c.mac_bound AS "macBound", c.mac_bind_mode AS "macBindMode",
              (COALESCE(c.is_mac_user, false) AND c.router_id IS NULL) AS "isMacNoRouter",
              c.is_online AS "isOnline", c.last_seen_at AS "lastSeenAt", c.last_logout_at AS "lastLogoutAt",
@@ -544,6 +560,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
              c.nid_doc_enc AS "_nidDocEnc",
              c.nid_last4 AS "nidLast4",
              c.trade_license_doc_base64 AS "tradeLicenseDocBase64",
+             (c.trade_license_doc_base64 IS NOT NULL) AS "hasNidBack",
              c.router_id AS "routerId",
              r.name AS "routerName",
              c.onu_vendor AS "onuVendor", c.onu_mac AS "onuMac",
@@ -580,7 +597,9 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     if (user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
       nidDocDataUrl = null;
       cl["nidLast4"] = null;
+      cl["tradeLicenseDocBase64"] = null;
     }
+    cl["mayOpenNid"] = user.role === "merchant" || user.permissions.has("clients.edit.nid");
     delete cl["_nidDocEnc"];
     cl["nidDocDataUrl"] = nidDocDataUrl;
 
@@ -610,12 +629,17 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     }[]>`
       SELECT o.id, o.olt_id AS "oltId", olt.name AS "oltName", o.pon_port AS "ponPort", o.onu_index AS "onuIndex",
              o.mac_address AS "macAddress", o.serial_number AS "serialNumber",
+             COALESCE(NULLIF(o.vendor, 'Unknown'), mac_vendor(o.mac_address)) AS vendor,
              o.status, COALESCE(o.disabled_on_olt, false) AS "disabledOnOlt",
              o.rx_power_dbm AS "rxPowerDbm", o.tx_power_dbm AS "txPowerDbm",
              o.weak_signal AS "weakSignal"
       FROM olt_onus o
       LEFT JOIN olts olt ON olt.id = o.olt_id
-      WHERE o.client_id = ${id} LIMIT 1`;
+      JOIN clients c ON c.id = ${id}
+      -- Behind a switch the ONU is linked to one client, but each router seen there has its own.
+      WHERE o.client_id = c.id OR upper(c.last_caller_id_mac) = ANY(o.cpe_macs)
+      ORDER BY (upper(c.last_caller_id_mac) = ANY(o.cpe_macs)) DESC NULLS LAST, (o.status = 'online') DESC
+      LIMIT 1`;
 
     const rechargedMonthRows = await tx<{ billing_month: string }[]>`
       SELECT DISTINCT billing_month
@@ -680,8 +704,9 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
       FROM bandwidth_daily_aggregates
       WHERE client_id = ${id}`;
 
-    const [liveSess] = await tx<{ rxBps: string | null; txBps: string | null; assignedIp: string | null }[]>`
-      SELECT rx_bps::text AS "rxBps", tx_bps::text AS "txBps", host(assigned_ip) AS "assignedIp"
+    const [liveSess] = await tx<{ rxBps: string | null; txBps: string | null; assignedIp: string | null; startedAt: string; uploadBytes: string; downloadBytes: string }[]>`
+      SELECT rx_bps::text AS "rxBps", tx_bps::text AS "txBps", host(assigned_ip) AS "assignedIp",
+             started_at AS "startedAt", upload_bytes::text AS "uploadBytes", download_bytes::text AS "downloadBytes"
       FROM open_sessions WHERE client_id = ${id} ORDER BY last_seen_at DESC LIMIT 1`;
 
     const dailyUsage = (await tx<{ day: string; uploadBytes: string; downloadBytes: string }[]>`
@@ -808,6 +833,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
         })),
       },
       assignedIp: liveSess?.assignedIp ?? null,
+      session: liveSess ? { startedAt: liveSess.startedAt, uploadBytes: Number(liveSess.uploadBytes), downloadBytes: Number(liveSess.downloadBytes) } : null,
       ledger: ledger.map((l) => ({ ...l, amountPaisa: Number(l.amountPaisa || 0) })),
       clientNotes,
       billPaisa: String(cl["clientType"]) === "free"
@@ -833,12 +859,12 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
     (data.cl["googleMapsLink"] as string | null) ??
     (lat != null && lng != null ? `https://www.google.com/maps?q=${lat},${lng}` : null);
 
-  const isOnline = Boolean(data.cl["isOnline"]);
+  const isOnline = data.cl["isOnline"] === true;
   const terminateCause = (data.cl["lastTerminateCause"] as string | null) ?? null;
   const sessionState = isOnline
-    ? { state: "online" as const, assignedIp: data.assignedIp }
+    ? { state: "online" as const, assignedIp: data.assignedIp, ...data.session, lastLogoutAt: data.cl["lastLogoutAt"] }
     : {
-        state: "offline" as const,
+        state: data.cl["isOnline"] === null ? ("unknown" as const) : ("offline" as const),
         assignedIp: data.assignedIp,
         lastLogoutAt: data.cl["lastLogoutAt"],
         terminateCause,
@@ -849,7 +875,7 @@ clientsV2.get("/:id/profile", requirePermission("clients.view"), async (c) => {
   const documents = {
     photo: Boolean(data.cl["photoDataUrl"]),
     nid: Boolean(data.cl["hasNidDoc"]),
-    tradeLicense: Boolean(data.cl["tradeLicenseDocBase64"]),
+    tradeLicense: Boolean(data.cl["hasNidBack"]),
   };
   const connectionPath = {
     routerName: (data.cl["routerName"] as string | null) ?? null,
@@ -1030,13 +1056,11 @@ clientsV2.post(
         throw new HTTPException(400, { message: "No caller-id / router MAC captured yet for this client" });
       }
       const nextMode = b.mode ?? (cl.mac_bind_mode === "block" ? "block" : "warn");
-      const vendor = targetMac ? lookupBangladeshMacVendor(targetMac) : null;
       await tx`
         UPDATE clients
         SET mac_bound = ${b.bind},
             mac_bind_mode = ${nextMode},
             mac_address = COALESCE(${targetMac}, mac_address),
-            router_mac_vendor = COALESCE(${vendor}, router_mac_vendor),
             version = version + 1
         WHERE id = ${id}`;
       let pushStatus: "pushed" | "queued_unreachable" | "no_router" = "no_router";
@@ -1184,7 +1208,9 @@ clientsV2.post(
     const resellerId = isResellerRole(user.role) ? user.userId : null;
 
     const result = await tenantTx(c.get("deps").sql, user, async (tx) => {
-      const resolvedBranchId = await resolveDefaultBranchId(tx, user.tenantId, { userBranchId: branchId });
+      for (const packageId of new Set(items.map((i) => i.packageId))) await assertResellerMaySell(tx, user, { routerId: null, packageId });
+      const place = await resolveHierarchyPath(tx, user.tenantId, await clientPlace(tx, user, {}));
+      const resolvedBranchId = await resolveDefaultBranchId(tx, user.tenantId, { popBranchId: place.branchId, userBranchId: branchId });
       const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
       let imported = 0;
       let skipped = 0;
@@ -1389,6 +1415,7 @@ clientsV2.post(
  * Part 3 — Bulk Actions: preview -> confirm -> run -> summary report + Activity Log.
  */
 const BulkActionEnum = z.enum([
+  "connection_date",
   "expire_update",
   "bill_date_change",
   "bulk_recharge",
@@ -1406,17 +1433,40 @@ const BulkActionEnum = z.enum([
   "export_csv",
   "trash",
 ]);
+type BulkAction = z.infer<typeof BulkActionEnum>;
+
+/** What the same action needs on one client: doing it to many must not need less. */
+const BULK_NEEDS: Partial<Record<BulkAction, Permission>> = {
+  bulk_recharge: "billing.collect",
+  package_change: "clients.edit.package_fee",
+  zone_transfer: "clients.edit.zone",
+  pop_transfer: "clients.edit.zone",
+  area_transfer: "clients.edit.zone",
+  box_assign: "clients.edit.zone",
+  reseller_assign: "resellers.manage",
+  mikrotik_resync: "mikrotik.sync",
+  sms: "sms.send",
+  trash: "clients.delete",
+};
+function assertBulkAllowed(user: { role: string; permissions: ReadonlySet<string> }, action: BulkAction) {
+  const need = BULK_NEEDS[action];
+  if (need && user.role !== "merchant" && !user.permissions.has(need)) {
+    throw new HTTPException(403, { message: `missing permission ${need}` });
+  }
+}
+const BULK_MAX = 10_000; // the most rows a list shows at once
 
 clientsV2.post(
   "/bulk/preview",
   requirePermission("clients.edit"),
   zValidator("json", z.object({
     action: BulkActionEnum,
-    clientIds: z.array(z.string().uuid()).min(1).max(2000),
+    clientIds: z.array(z.string().uuid()).min(1).max(BULK_MAX),
   })),
   async (c) => {
     const user = c.get("user");
     const { action, clientIds } = c.req.valid("json");
+    assertBulkAllowed(user, action);
     const preview = await tenantTx(c.get("deps").sql, user, async (tx) => {
       const branchScope = getBranchScope(user);
       const { ownerIds, subOnly } = await getResellerScopeIds(tx, user);
@@ -1433,7 +1483,7 @@ clientsV2.post(
           : 0;
       const [wallet] = await tx<{ balance_paisa: string }[]>`
         SELECT balance_paisa FROM sms_wallets WHERE tenant_id = ${user.tenantId}`;
-      const smsUnitPaisa = 35; // ৳0.35 per SMS
+      const { ratePaisa: smsUnitPaisa } = await messageRoute(tx, user.tenantId, "sms");
       return {
         action,
         totalSelected: cls.length,
@@ -1451,8 +1501,9 @@ clientsV2.post(
   requirePermission("clients.edit"),
   zValidator("json", z.object({
     action: BulkActionEnum,
-    clientIds: z.array(z.string().uuid()).min(1).max(2000),
+    clientIds: z.array(z.string().uuid()).min(1).max(BULK_MAX),
     expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    connectionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     billDay: z.number().int().min(1).max(31).optional(),
     packageId: z.string().uuid().optional(),
     zoneId: z.string().uuid().optional(),
@@ -1465,6 +1516,12 @@ clientsV2.post(
   async (c) => {
     const user = c.get("user");
     const b = c.req.valid("json");
+    assertBulkAllowed(user, b.action);
+    const newValue: Partial<Record<BulkAction, unknown>> = {
+      connection_date: b.connectionDate, expire_update: b.expireDate, bill_date_change: b.billDay, package_change: b.packageId,
+      zone_transfer: b.zoneId, pop_transfer: b.popId, area_transfer: b.areaId, box_assign: b.boxId,
+    };
+    if (b.action in newValue && newValue[b.action] === undefined) throw new HTTPException(400, { message: "Choose the new value first" });
     const today = dhakaToday();
 
     const summary = await tenantTx(c.get("deps").sql, user, async (tx) => {
@@ -1497,7 +1554,9 @@ clientsV2.post(
             continue;
           }
 
-          if (b.action === "expire_update" && b.expireDate) {
+          if (b.action === "connection_date" && b.connectionDate) {
+            await tx`UPDATE clients SET connection_date = ${b.connectionDate}::date, version = version + 1 WHERE id = ${cid}`;
+          } else if (b.action === "expire_update" && b.expireDate) {
             await tx`UPDATE clients SET expires_on = ${b.expireDate}::date, version = version + 1 WHERE id = ${cid}`;
           } else if (b.action === "bill_date_change" && b.billDay) {
             await tx`UPDATE clients SET bill_day = ${b.billDay}, version = version + 1 WHERE id = ${cid}`;
@@ -1554,13 +1613,18 @@ clientsV2.post(
             await tx`UPDATE clients SET status = 'active', version = version + 1 WHERE id = ${cid}`;
             await enqueue(tx, user.tenantId, "net.enable", { clientId: cid, reason: "bulk_enable" });
           } else if (b.action === "make_inactive") {
-            await tx`UPDATE clients SET is_inactive = true, status = 'inactive', version = version + 1 WHERE id = ${cid}`;
+            await tx`
+              UPDATE clients SET is_inactive = true, inactive_at = now(),
+                status = CASE WHEN is_blocked THEN 'blocked' ELSE 'inactive' END, version = version + 1
+              WHERE id = ${cid}`;
+            await enqueue(tx, user.tenantId, "net.disable", { clientId: cid, reason: "inactive" });
           } else if (b.action === "mikrotik_resync") {
             await pushClientSecretLive(tx, user.tenantId, cid, c.get("deps").kek);
           } else if (b.action === "sms") {
-            await enqueue(tx, user.tenantId, "notify.sms", { clientId: cid, template: b.templateCode ?? "bulk_notice" });
+            await sendTemplated(tx, user.tenantId, b.templateCode ?? "bill_reminder", cid, {}, user.userId);
           } else if (b.action === "trash") {
             await tx`UPDATE clients SET deleted_at = now(), version = version + 1 WHERE id = ${cid}`;
+            await enqueue(tx, user.tenantId, "net.disable", { clientId: cid, reason: "trashed" });
           }
           succeededCount++;
         } catch (e) {
@@ -1584,6 +1648,8 @@ clientsV2.post(
         entity: "client",
         diff: { jobId: job!.id, total: b.clientIds.length, succeededCount, failedCount: failures.length },
       });
+      const who = new Map((await tx<{ id: string; code: string; name: string }[]>`
+        SELECT id, code, name FROM clients WHERE id = ANY(${failures.map((f) => f.clientId)}::uuid[])`).map((x) => [x.id, x]));
 
       return {
         jobId: job!.id,
@@ -1591,7 +1657,7 @@ clientsV2.post(
         totalCount: b.clientIds.length,
         succeededCount,
         failedCount: failures.length,
-        failures,
+        failures: failures.map((f) => ({ ...f, code: who.get(f.clientId)?.code, name: who.get(f.clientId)?.name })),
       };
     });
 
@@ -1648,6 +1714,16 @@ clientsV2.post(
       if (!prev) throw new HTTPException(404, { message: "client not found" });
       if (prev.is_blocked || prev.is_inactive) {
         throw new HTTPException(409, { message: "Cannot transfer a blocked or inactive client" });
+      }
+
+      if (isResellerRole(user.role) && (b.resellerId !== undefined || b.subResellerId !== undefined)) {
+        const [mine] = await tx<{ may: boolean; own_sub: boolean }[]>`
+          SELECT COALESCE((SELECT perm_client_transfer FROM reseller_profiles WHERE user_id = ${user.userId}), false) AS may,
+                 (${b.subResellerId ?? null}::uuid IS NULL
+                  OR EXISTS (SELECT 1 FROM users WHERE id = ${b.subResellerId ?? null} AND parent_user_id = ${user.userId})) AS own_sub`;
+        if (!mine!.may || !mine!.own_sub || (b.resellerId !== undefined && b.resellerId !== prev.reseller_id)) {
+          throw new HTTPException(403, { message: "Forbidden: this client cannot be moved there" });
+        }
       }
 
       let nextReseller = b.resellerId !== undefined ? b.resellerId : prev.reseller_id;
@@ -1825,6 +1901,8 @@ clientsV2.patch(
     homeRouterVendor: z.string().max(80).nullable().optional(),
     homeRouterRemoteIp: z.string().max(64).nullable().optional(),
     fiberMetersUsed: z.number().min(0).max(100000).nullable().optional(),
+    fiberItemTypeId: z.string().uuid().nullable().optional(),
+    connectionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     nidNumber: z.string().max(40).nullable().optional(),
     photoDataUrl: z.string().max(2_000_000).nullable().optional(),
     nidDocBase64: z.string().max(3_000_000).nullable().optional(),
@@ -1843,6 +1921,7 @@ clientsV2.patch(
     if (b.nidNumber !== undefined && user.role !== "merchant" && !user.permissions.has("clients.edit.nid")) {
       throw new HTTPException(403, { message: "Missing NID edit permission (clients.edit.nid)" });
     }
+    let fiberStock: "moved" | "not_tracked" | null = null;
     await tenantTx(c.get("deps").sql, user, async (tx) => {
       await assertClientInScope(tx, user, id);
       const [prev] = await tx<{
@@ -1860,6 +1939,10 @@ clientsV2.patch(
       if (!prev) throw new HTTPException(404, { message: "client not found" });
 
       const effectivePkgId = b.packageId ?? prev.package_id;
+      const nextRouterId = b.routerId !== undefined ? b.routerId : prev.router_id;
+      if (effectivePkgId !== prev.package_id || nextRouterId !== prev.router_id) {
+        await assertResellerMaySell(tx, user, { routerId: nextRouterId, packageId: effectivePkgId });
+      }
       if (b.permanentDiscountTaka !== undefined) {
         const [pkgRow] = await tx<{ price_paisa: string }[]>`SELECT price_paisa::text AS price_paisa FROM packages WHERE id = ${effectivePkgId}`;
         const discPaisa = takaToPaisa(b.permanentDiscountTaka);
@@ -1870,11 +1953,7 @@ clientsV2.patch(
 
       let resolved: { branchId: string | null; popId: string | null; zoneId: string | null; areaId: string | null } | null = null;
       if (hierarchyTouched) {
-        resolved = await resolveHierarchyPath(tx, user.tenantId, {
-          popId: b.popId ?? null,
-          zoneId: b.zoneId ?? null,
-          areaId: b.areaId ?? null,
-        }).catch((e: Error) => {
+        resolved = await resolveHierarchyPath(tx, user.tenantId, await clientPlace(tx, user, b)).catch((e: Error) => {
           throw new HTTPException(400, { message: e.message });
         });
       }
@@ -1923,6 +2002,7 @@ clientsV2.patch(
             home_router_vendor = CASE WHEN ${b.homeRouterVendor !== undefined} THEN ${b.homeRouterVendor ?? null} ELSE home_router_vendor END,
             home_router_remote_ip = CASE WHEN ${b.homeRouterRemoteIp !== undefined} THEN ${b.homeRouterRemoteIp ?? null} ELSE home_router_remote_ip END,
             fiber_meters_used = CASE WHEN ${b.fiberMetersUsed !== undefined} THEN ${b.fiberMetersUsed != null ? Math.round(b.fiberMetersUsed) : null} ELSE fiber_meters_used END,
+            connection_date = COALESCE(${b.connectionDate ?? null}::date, connection_date),
             nid_enc = CASE WHEN ${b.nidNumber !== undefined} THEN ${nidEnc} ELSE nid_enc END,
             nid_last4 = CASE WHEN ${b.nidNumber !== undefined} THEN ${nidLast4} ELSE nid_last4 END,
             photo_data_url = CASE WHEN ${b.photoDataUrl !== undefined} THEN ${b.photoDataUrl ?? null} ELSE photo_data_url END,
@@ -1944,15 +2024,11 @@ clientsV2.patch(
       }
 
       // Part 8.3 & 14: Setting profile fiber meter drives Inventory deduction & 0 restores full meters
-      if (b.fiberMetersUsed !== undefined) {
-        await syncClientFiberInventory(
-          tx,
-          user.tenantId,
-          user.userId,
-          id,
-          Number(prev.fiber_meters_used ?? 0),
-          Number(b.fiberMetersUsed ?? 0),
-        );
+      if (b.fiberMetersUsed !== undefined && !isResellerRole(user.role)) {
+        const was = Number(prev.fiber_meters_used ?? 0);
+        const now = Math.round(b.fiberMetersUsed ?? 0);
+        const r = await syncClientFiberInventory(tx, user.tenantId, user.userId, id, was, now, b.fiberItemTypeId);
+        if (was !== now) fiberStock = r.tracked ? "moved" : "not_tracked";
       }
 
       const safeDiff: Record<string, unknown> = { ...b };
@@ -1990,7 +2066,7 @@ clientsV2.patch(
       }
       throw e;
     });
-    return c.json({ ok: true });
+    return c.json({ ok: true, fiberStock });
   },
 );
 
@@ -2292,6 +2368,7 @@ clientsV2.post(
           if (!pppoePass) { failRow("PPPoE Password* is mandatory"); continue; }
           if (!pkgIdCell) { failRow("Package ID* is mandatory"); continue; }
           if (!parsedExpire) { failRow("Expire Date* is mandatory"); continue; }
+          if (!parsedConnDate) { failRow("Connection Date* is mandatory"); continue; }
           if (!parsedBillDay) { failRow("Billing Cycle Date* is mandatory"); continue; }
           if (!popIdCell) { failRow("POP ID* is mandatory"); continue; }
           if ((user.role === "reseller" || user.role === "sub_reseller") && !resellerIdCell) {
@@ -2505,41 +2582,64 @@ clientsV2.post(
   },
 );
 
-clientsV2.get("/btrc-export", requirePermission("clients.view"), async (c) => {
-  const user = c.get("user");
-  if (user.role !== "merchant") {
-    throw new HTTPException(403, { message: "Only Merchant can download/export reports" });
-  }
+/** The 15 columns BTRC asks for, in its order and spelling. */
+const BTRC_COLUMNS = [
+  "client_type", "connection_type", "client_username", "bandwidth_distribution_point", "connectivity_type",
+  "activation_date", "bandwidth_allocation", "allocated_ip", "division", "district", "thana", "address",
+  "client_mobile", "client_email", "selling_price_bdt_excluding_vat",
+] as const;
+type BtrcRow = Record<(typeof BTRC_COLUMNS)[number], string | null>;
+
+const btrcQuery = z.object({
+  status: z.enum(["active", "all"]).default("active"),
+  clientType: z.enum(["Home", "Corporate", "none"]).default("Home"),
+  // Last day of the reported month or quarter: later clients are left out.
+  to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+/**
+ * The merchant fixed three columns for everyone: connection_type Wired, bandwidth_distribution_point NOC and
+ * connectivity_type Shared. client_type is chosen on the page. What the software does not know stays empty.
+ */
+async function btrcRows(tx: Tx, user: AuthUser, q: z.infer<typeof btrcQuery>): Promise<BtrcRow[]> {
   const branchScope = getBranchScope(user);
-  const rows = await tenantTx(c.get("deps").sql, user, (tx) => tx<{
-    name: string;
-    phone: string;
-    address: string | null;
-    packageName: string;
-    speedMbps: number;
-    monthlyBill: number;
-    connectionDate: string | null;
-    status: string;
-    division: string | null;
-    district: string | null;
-    thana: string | null;
-  }[]>`
-    SELECT c.name, c.phone, c.address, p.name AS "packageName", p.display_speed_mbps AS "speedMbps",
-           ROUND(GREATEST(0, p.price_paisa - c.discount_paisa) / 100.0)::int AS "monthlyBill",
-           to_char(c.connection_date, 'YYYY-MM-DD') AS "connectionDate", c.status,
-           c.division, c.district, c.thana
+  return tx<BtrcRow[]>`
+    SELECT ${q.clientType === "none" ? null : q.clientType}::text AS client_type,
+           'Wired' AS connection_type,
+           COALESCE(c.pppoe_username::text, c.mac_address) AS client_username,
+           'NOC' AS bandwidth_distribution_point,
+           'Shared' AS connectivity_type,
+           to_char(c.connection_date, 'YYYY-MM-DD') AS activation_date,
+           p.real_speed_mbps::text AS bandwidth_allocation,
+           COALESCE(host(c.static_ip), (SELECT host(os.assigned_ip) FROM open_sessions os WHERE os.client_id = c.id LIMIT 1)) AS allocated_ip,
+           NULLIF(c.division, '') AS division, NULLIF(c.district, '') AS district, NULLIF(c.thana, '') AS thana,
+           NULLIF(c.address, '') AS address, NULLIF(c.phone, '') AS client_mobile, NULLIF(c.email, '') AS client_email,
+           trim_scale(GREATEST(0, p.price_paisa - c.discount_paisa) / 100.0)::text AS selling_price_bdt_excluding_vat
     FROM clients c
     JOIN packages p ON p.id = c.package_id
     WHERE c.deleted_at IS NULL AND c.approval_status = 'approved'
       AND (${branchScope}::uuid IS NULL OR c.branch_id = ${branchScope})
-    ORDER BY c.code ASC`);
-  const csv = serializeCsvDocument(
-    ["Client Name", "Phone", "Address", "Division", "District", "Thana", "Package", "Bandwidth (Mbps)", "Monthly Bill (BDT)", "Connection Date", "Status"],
-    rows.map((r) => [
-      r.name, r.phone, r.address ?? "", r.division ?? "", r.district ?? "", r.thana ?? "",
-      r.packageName, r.speedMbps, r.monthlyBill, r.connectionDate ?? "", r.status,
-    ]),
-  );
+      AND (${q.status} = 'all' OR (c.status IN ('active', 'due') AND NOT c.is_blocked AND NOT c.is_inactive))
+      AND (${q.to ?? null}::date IS NULL OR COALESCE(c.connection_date, (c.created_at AT TIME ZONE 'Asia/Dhaka')::date) <= ${q.to ?? null}::date)
+    ORDER BY c.code ASC`;
+}
+
+function assertMerchantReport(user: AuthUser) {
+  if (user.role !== "merchant") throw new HTTPException(403, { message: "Only Merchant can download/export reports" });
+}
+
+clientsV2.get("/btrc-report", requirePermission("clients.view"), zValidator("query", btrcQuery), async (c) => {
+  const user = c.get("user");
+  assertMerchantReport(user);
+  const items = await tenantTx(c.get("deps").sql, user, (tx) => btrcRows(tx, user, c.req.valid("query")));
+  return c.json({ columns: BTRC_COLUMNS, items });
+});
+
+clientsV2.get("/btrc-export", requirePermission("clients.view"), zValidator("query", btrcQuery), async (c) => {
+  const user = c.get("user");
+  assertMerchantReport(user);
+  const rows = await tenantTx(c.get("deps").sql, user, (tx) => btrcRows(tx, user, c.req.valid("query")));
+  const csv = serializeCsvDocument([...BTRC_COLUMNS], rows.map((r) => BTRC_COLUMNS.map((k) => r[k] ?? "")));
   c.header("Content-Type", "text/csv; charset=utf-8");
   c.header("Content-Disposition", 'attachment; filename="btrc_subscribers.csv"');
   return c.body(csv);

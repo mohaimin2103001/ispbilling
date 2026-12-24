@@ -14,6 +14,8 @@ export interface Deps {
   /** Connection of the restricted `isp_platform` role. Sign-up and the super admin console need it. */
   platformSql?: Sql | undefined;
   mailer?: Mailer | undefined;
+  /** Signs payments from the Pay System server. */
+  paySystemSecret?: string | undefined;
   /** When set, only these addresses can open the super admin console. */
   adminIpAllow?: string[] | undefined;
 }

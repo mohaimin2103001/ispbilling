@@ -2,12 +2,14 @@
 import { Icon } from "../../components/Icon";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
+import { PaymentMethods } from "../../components/PaymentMethods";
 import { ProfilePanel } from "../../components/ProfilePanel";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
 import { errText } from "../../lib/errors";
 import { formatDisplayDate, formatMoney, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type DictKey } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 type SettingsTab = "profile" | "package" | "user_limit" | "invoice" | "payment" | "currency" | "language_country" | "telegram" | "white_label" | "asset_categories" | "extra";
 
@@ -24,24 +26,6 @@ interface AccountPlanPayload {
   totalBranches: number;
   branchBreakdown: { branchId: string; branchName: string; clientCount: number }[];
   invoices: { id: string; invoiceNumber: string; description: string; amountPaisa: number; status: string; paidAt: string }[];
-}
-
-interface GatewayRow {
-  id: string;
-  provider: string;
-  enabled: boolean;
-  sandbox: boolean;
-  hasCredentials: boolean;
-  maskedMerchantId: string | null;
-  maskedSecret: string | null;
-}
-
-interface SendMoneyRow {
-  id: string;
-  provider: "bkash" | "nagad" | "rocket";
-  phoneNumber: string;
-  label: string;
-  active: boolean;
 }
 
 function SettingsInner() {
@@ -88,21 +72,7 @@ function SettingsInner() {
   const [wlCustomDomain, setWlCustomDomain] = useState("");
   const [wlSubdomainSlug, setWlSubdomainSlug] = useState("");
 
-  // Payment Gateways + Send Money
-  const [gatewayAccess, setGatewayAccess] = useState(true);
-  const [gateways, setGateways] = useState<GatewayRow[]>([]);
-  const [gwProvider, setGwProvider] = useState<"bkash" | "sslcommerz" | "shurjopay">("bkash");
-  const [gwMerchantId, setGwMerchantId] = useState("");
-  const [gwSecret, setGwSecret] = useState("");
-  const [showGwSecret, setShowGwSecret] = useState(false);
   const [showTgToken, setShowTgToken] = useState(false);
-  const [gwEnabled, setGwEnabled] = useState(true);
-
-  const [sendNumbers, setSendNumbers] = useState<SendMoneyRow[]>([]);
-  const [smProvider, setSmProvider] = useState<"bkash" | "nagad" | "rocket">("bkash");
-  const [smPhone, setSmPhone] = useState("");
-  const [smLabel, setSmLabel] = useState("");
-  const [editingSm, setEditingSm] = useState<SendMoneyRow | null>(null);
 
   // Currency, Language, Client ID Series & Promise Days (Parts 2 & 3)
   const [currency, setCurrency] = useState("BDT");
@@ -111,7 +81,6 @@ function SettingsInner() {
   const [defaultLang, setDefaultLang] = useState<"bn" | "en">("bn");
   const [country, setCountry] = useState("Bangladesh");
   const [timezone, setTimezone] = useState("Asia/Dhaka");
-  const [gwFeePercent, setGwFeePercent] = useState("0");
   const [clientIdStart, setClientIdStart] = useState("100");
   const [clientIdMode, setClientIdMode] = useState<"series" | "pppoe">("series");
   const [clientIdPppoeAllowed, setClientIdPppoeAllowed] = useState(false);
@@ -161,9 +130,6 @@ function SettingsInner() {
         }).catch(() => {});
       api<{ items: typeof assetCats }>("/v1/merchant/assets/categories").then((r) => setAssetCats(r.items ?? [])).catch(() => {});
     }
-    api<{ gatewayAccessEnabled: boolean; gateways: GatewayRow[]; sendMoneyNumbers: SendMoneyRow[] }>("/v1/merchant/settings/payment")
-      .then((r) => { setGatewayAccess(r.gatewayAccessEnabled); setGateways(r.gateways); setSendNumbers(r.sendMoneyNumbers); })
-      .catch(() => {});
     api<{ currency: string; symbolPosition: "before" | "after"; decimalPlaces: 0 | 2; defaultLang: "bn" | "en"; country: string; timezone: string }>("/v1/merchant/settings/locale")
       .then((r) => {
         if (r.currency) setCurrency(r.currency);
@@ -231,53 +197,6 @@ function SettingsInner() {
   ];
   const visibleSections = sections.filter((s) => !s.merchantOnly || isMerchant);
 
-  const saveGateway = async (e: FormEvent) => {
-    e.preventDefault();
-    setErr(null);
-    try {
-      await api(`/v1/merchant/settings/payment/gateway/${gwProvider}`, {
-        method: "PUT",
-        json: {
-          enabled: gwEnabled,
-          sandbox: true,
-          feePercent: Number(gwFeePercent) || 0,
-          credentials: { merchantId: gwMerchantId, apiKey: gwSecret },
-        },
-      });
-      setGwMerchantId("");
-      setGwSecret("");
-      setMsg(`${gwProvider} ✓`);
-      loadAll();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  };
-
-  const saveSendMoney = async (e: FormEvent) => {
-    e.preventDefault();
-    setErr(null);
-    try {
-      if (editingSm) {
-        await api(`/v1/merchant/settings/payment/send-money/${editingSm.id}`, {
-          method: "PATCH",
-          json: { provider: smProvider, phoneNumber: smPhone, label: smLabel },
-        });
-        setEditingSm(null);
-      } else {
-        await api("/v1/merchant/settings/payment/send-money", {
-          method: "POST",
-          json: { provider: smProvider, phoneNumber: smPhone, label: smLabel },
-        });
-      }
-      setSmPhone("");
-      setSmLabel("");
-      setMsg(t(lang, "sendMoneySavedMsg"));
-      loadAll();
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : t(lang, "failedLabel"));
-    }
-  };
-
   const saveLocale = async (e: FormEvent) => {
     e.preventDefault();
     setErr(null);
@@ -298,7 +217,7 @@ function SettingsInner() {
   return (
     <Shell>
       <div className="settings-layout">
-        <aside className="settings-tabs" aria-label="Settings Sections">
+        <aside className="settings-tabs" aria-label={t(lang, "settingsTitle")}>
           {visibleSections.map((s) => (
             <button
               key={s.key}
@@ -349,7 +268,7 @@ function SettingsInner() {
                 {t(lang, "branchNameLabel")}: {formatNum(plan.totalBranches, lang)} / {plan.maxBranches != null ? formatNum(plan.maxBranches, lang) : "∞"}
               </p>
               <h4>{t(lang, "branchBreakdownTitle")}</h4>
-              <div className="table-wrap" style={{ marginTop: 8 }}>
+              <TableBox style={{ marginTop: 8 }}>
                 <table>
                   <thead><tr><th>{t(lang, "branchNameLabel")}</th><th>{t(lang, "clientsCountCol")}</th></tr></thead>
                   <tbody>
@@ -358,7 +277,7 @@ function SettingsInner() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
           )}
 
@@ -368,7 +287,7 @@ function SettingsInner() {
               {plan && (
                 <div className="card">
                   <h3>{t(lang, "vendorInvoicesTitle")}</h3>
-                  <div className="table-wrap" style={{ marginTop: 10 }}>
+                  <TableBox style={{ marginTop: 10 }}>
                     <table>
                       <thead><tr><th>#</th><th>{t(lang, "dateCol")}</th><th>{t(lang, "descriptionLabel")}</th><th>{t(lang, "amountTakaLabel")}</th><th>{t(lang, "statusCol")}</th><th /></tr></thead>
                       <tbody>
@@ -385,7 +304,7 @@ function SettingsInner() {
                         {plan.invoices.length === 0 && <tr><td colSpan={6} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                       </tbody>
                     </table>
-                  </div>
+                  </TableBox>
                 </div>
               )}
 
@@ -411,95 +330,8 @@ function SettingsInner() {
             </div>
           )}
 
-          {/* 5. Payment (Card A Online Gateway + Card B Send Money Numbers) */}
-          {tab === "payment" && (
-            <div className="grid-2">
-              <div className="card">
-                <h3>{t(lang, "onlineGatewaysTitle")}</h3>
-                {!gatewayAccess ? (
-                  <div className="notice" style={{ marginTop: 10 }}>{t(lang, "gatewayDisabledMsg")}</div>
-                ) : (
-                  <>
-                    <form className="form" style={{ marginTop: 10, marginBottom: 14 }} onSubmit={saveGateway}>
-                      <label>{t(lang, "gatewaySectionLabel")}
-                        <select value={gwProvider} onChange={(e) => setGwProvider(e.target.value as any)}>
-                          <option value="bkash">{t(lang, "bkashDirectOpt")}</option>
-                          <option value="sslcommerz">SSLCommerz</option>
-                          <option value="shurjopay">ShurjoPay</option>
-                        </select>
-                      </label>
-                      <label>{t(lang, "gatewayMerchantIdLabel")}<input required value={gwMerchantId} onChange={(e) => setGwMerchantId(e.target.value)} /></label>
-                      <label>{t(lang, "gatewaySecretLabel")}
-                        <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
-                          <input required type={showGwSecret ? "text" : "password"} autoComplete="new-password" value={gwSecret} onChange={(e) => setGwSecret(e.target.value)} style={{ width: "100%", paddingRight: 36 }} />
-                          <button type="button" aria-label={showGwSecret ? "Hide" : "Show"} onClick={() => setShowGwSecret((v) => !v)} style={{ position: "absolute", right: 8, background: "transparent", border: 0, cursor: "pointer", padding: 2, fontSize: 15, color: "var(--muted)" }}><Icon name={showGwSecret ? "eyeOff" : "eye"} size={16} /></button>
-                        </div>
-                      </label>
-                      <label>{t(lang, "gatewayFeePercentLabel")}<input type="number" min={0} max={25} step="0.1" value={gwFeePercent} onChange={(e) => setGwFeePercent(e.target.value)} /></label>
-                      <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                        <input type="checkbox" style={{ width: 16, minHeight: 16 }} checked={gwEnabled} onChange={(e) => setGwEnabled(e.target.checked)} />
-                        <span>{t(lang, "activeBadge")}</span>
-                      </label>
-                      <button type="submit" className="sc-btn primary">{t(lang, "save")}</button>
-                    </form>
-
-                    {gateways.map((g) => (
-                      <div key={g.provider} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 0", borderTop: "1px solid var(--line)", gap: 8, flexWrap: "wrap" }}>
-                        <div>
-                          <strong style={{ textTransform: "uppercase" }}>{g.provider}</strong>
-                          <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                            {t(lang, "idShortLabel")}: <code>{g.maskedMerchantId ?? "—"}</code> · {t(lang, "keyShortLabel")}: <code>{g.maskedSecret ?? "—"}</code>
-                          </div>
-                        </div>
-                        <div style={{ display: "flex", gap: 6 }}>
-                          <button type="button" className={`sc-btn ${g.enabled ? "primary" : ""}`} onClick={async () => {
-                            await api(`/v1/merchant/settings/payment/gateway/${g.provider}`, { method: "PUT", json: { enabled: !g.enabled, sandbox: g.sandbox } });
-                            loadAll();
-                          }}>
-                            {g.enabled ? formatStatusLabel("active", lang) : formatStatusLabel("disabled", lang)}
-                          </button>
-                          <button type="button" className="sc-btn danger" onClick={async () => {
-                            if (!window.confirm(`${t(lang, "deleteConfirmPrefix")} ${g.provider}?`)) return;
-                            await api(`/v1/merchant/settings/payment/gateway/${g.provider}`, { method: "DELETE" });
-                            loadAll();
-                          }}>{t(lang, "deleteBtn")}</button>
-                        </div>
-                      </div>
-                    ))}
-                  </>
-                )}
-              </div>
-
-              <div className="card">
-                <h3>{t(lang, "sendMoneyNumbersTitle")}</h3>
-                <form onSubmit={saveSendMoney} style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10, marginBottom: 12 }}>
-                  <select value={smProvider} onChange={(e) => setSmProvider(e.target.value as any)}>
-                    <option value="bkash">bKash</option>
-                    <option value="nagad">Nagad</option>
-                    <option value="rocket">Rocket</option>
-                  </select>
-                  <input required placeholder={t(lang, "phoneNumberPlaceholder")} value={smPhone} onChange={(e) => setSmPhone(e.target.value)} />
-                  <input placeholder={t(lang, "labelPlaceholder")} value={smLabel} onChange={(e) => setSmLabel(e.target.value)} />
-                  <button type="submit" className="sc-btn primary">{editingSm ? t(lang, "save") : t(lang, "addBtn")}</button>
-                  {editingSm && <button type="button" className="sc-btn" onClick={() => { setEditingSm(null); setSmPhone(""); setSmLabel(""); }}>{t(lang, "cancel")}</button>}
-                </form>
-                {sendNumbers.map((s) => (
-                  <div key={s.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderTop: "1px solid var(--line)", gap: 8 }}>
-                    <span><strong>{s.provider}</strong> · {formatNum(s.phoneNumber, lang)} {s.label ? `(${s.label})` : ""} <span className={`pill ${s.active ? "green" : "gray"}`}>{formatStatusLabel(s.active ? "active" : "inactive", lang)}</span></span>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button type="button" className="sc-btn" onClick={() => { setEditingSm(s); setSmProvider(s.provider); setSmPhone(s.phoneNumber); setSmLabel(s.label); }}>{t(lang, "editBtn")}</button>
-                      <button type="button" className="sc-btn danger" onClick={async () => {
-                        if (!window.confirm(`${t(lang, "deleteConfirmPrefix")} ${s.phoneNumber}?`)) return;
-                        await api(`/v1/merchant/settings/payment/send-money/${s.id}`, { method: "DELETE" });
-                        loadAll();
-                      }}>{t(lang, "deleteBtn")}</button>
-                    </div>
-                  </div>
-                ))}
-                <p style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 12 }}>{t(lang, "sendMoneyAutoNote")}</p>
-              </div>
-            </div>
-          )}
+          {/* 5. Payment methods */}
+          {tab === "payment" && <PaymentMethods lang={lang} canEdit={isMerchant} />}
 
           {/* 6. Currency */}
           {tab === "currency" && (
@@ -798,7 +630,7 @@ function SettingsInner() {
                 <input type="number" min={0.5} max={50} step={0.5} value={newAssetCatLife} onChange={(e) => setNewAssetCatLife(e.target.value)} style={{ maxWidth: 110 }} />
                 <button type="submit" className="sc-btn primary">{t(lang, "addBtn")}</button>
               </form>
-              <div className="table-wrap">
+              <TableBox>
                 <table>
                   <thead><tr><th>{t(lang, "nameCol")}</th><th>{t(lang, "usefulLifeYearsLabel")}</th><th /></tr></thead>
                   <tbody>
@@ -824,7 +656,7 @@ function SettingsInner() {
                     {assetCats.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
           )}
 

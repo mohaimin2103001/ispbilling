@@ -2,9 +2,12 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { Shell, useAppShell } from "../../components/Shell";
+import { localizedReason, localizedType } from "../../lib/alertText";
 import { api } from "../../lib/api";
+import { errText } from "../../lib/errors";
 import { formatDateTime, formatNum, formatStatusLabel } from "../../lib/format";
 import { t, type Lang } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface AlertSummary {
   activeAlerts: number;
@@ -87,23 +90,6 @@ function formatDuration(sec: number, lang: Lang): string {
     : `${formatNum(hr, lang)} ${t(lang, "alertDurHr")}`;
 }
 
-function localizedType(alertType: string, lang: Lang): string {
-  const key = `alertType_${alertType}` as Parameters<typeof t>[1];
-  const val = t(lang, key);
-  return val === key ? alertType : val;
-}
-
-function localizedReason(a: { reasonKey: string; reasonText: string; details?: Record<string, unknown> }, lang: Lang): string {
-  if (a.reasonKey === "auto_heal_restore" && a.details?.pppoeUsername) {
-    const base = t(lang, "alertReason_auto_heal_restore");
-    return `${base} (${String(a.details.pppoeUsername)})`;
-  }
-  const key = `alertReason_${a.reasonKey}` as Parameters<typeof t>[1];
-  const mapped = t(lang, key);
-  if (mapped !== key) return mapped;
-  return lang === "bn" ? formatNum(a.reasonText, lang) : a.reasonText;
-}
-
 function formatOltValue(a: OpenAlertRow, lang: Lang): string {
   const d = a.details ?? {};
   if ((a.alertType === "weak_signal" || a.alertType === "below_minus_25") && d.rxPowerDbm != null) {
@@ -178,7 +164,7 @@ export default function AlertsPage() {
         setResolvedAlerts(res.resolved);
         setErr(null);
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
     api<{ items: typeof incidents }>("/v1/merchant/incidents/area-down").then((r) => setIncidents(r.items ?? [])).catch(() => {});
     api<{ items: typeof abnormalBw }>("/v1/merchant/alerts/abnormal-bandwidth").then((r) => setAbnormalBw(r.items ?? [])).catch(() => {});
     api<{ configured?: boolean }>("/v1/merchant/settings/telegram").then((r) => setTgConfigured(Boolean(r.configured))).catch(() => {});
@@ -198,7 +184,7 @@ export default function AlertsPage() {
         window.dispatchEvent(new CustomEvent("alerts-updated"));
       }
     } catch (e) {
-      setErr((e as Error).message);
+      setErr(errText(lang, e));
     } finally {
       setAckingId(null);
     }
@@ -313,12 +299,12 @@ export default function AlertsPage() {
       {incidents.length > 0 && (
         <div className="card" style={{ marginBottom: 16 }}>
           <h3>{t(lang, "areaDownIncidentsTitle")} ({formatNum(incidents.length, lang)})</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
+          <TableBox style={{ marginTop: 10 }}>
             <table>
               <thead>
                 <tr>
                   <th>{t(lang, "areaLabel")}</th>
-                  <th>Down / Total</th>
+                  <th>{t(lang, "lg_downTotal")}</th>
                   <th>{t(lang, "probableCauseCol")}</th>
                   <th>{t(lang, "cutLocationCol")}</th>
                   <th>{t(lang, "statusCol")}</th>
@@ -366,14 +352,14 @@ export default function AlertsPage() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
       {abnormalBw.length > 0 && (
         <div className="card" style={{ marginBottom: 16 }}>
           <h3>{t(lang, "abnormalBwTitle")} ({formatNum(abnormalBw.length, lang)})</h3>
-          <div className="table-wrap" style={{ marginTop: 10 }}>
+          <TableBox style={{ marginTop: 10 }}>
             <table>
               <thead>
                 <tr>
@@ -411,14 +397,14 @@ export default function AlertsPage() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableBox>
         </div>
       )}
 
       {/* Part 2: MikroTik Router Alerts */}
       <div className="card" style={{ marginBottom: 16 }}>
         <h3>{t(lang, "routerStatusAlertsTitle")} ({formatNum(mikrotikRows.length, lang)})</h3>
-        <div className="table-wrap" style={{ marginTop: 10 }}>
+        <TableBox style={{ marginTop: 10 }}>
           <table>
             <thead>
               <tr>
@@ -487,13 +473,13 @@ export default function AlertsPage() {
               )}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
 
       {/* Part 3: OLT / ONU Alerts */}
       <div className="card" style={{ marginBottom: 16 }}>
         <h3>{t(lang, "oltSignalAlertsTitle")} ({formatNum(oltRows.length, lang)})</h3>
-        <div className="table-wrap" style={{ marginTop: 10 }}>
+        <TableBox style={{ marginTop: 10 }}>
           <table>
             <thead>
               <tr>
@@ -578,13 +564,13 @@ export default function AlertsPage() {
               )}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
 
       {/* Part 4: Resolved History */}
       <div className="card">
         <h3>{t(lang, "alertResolvedTitle")} ({formatNum(resolvedAlerts.length, lang)})</h3>
-        <div className="table-wrap" style={{ marginTop: 10 }}>
+        <TableBox style={{ marginTop: 10 }}>
           <table>
             <thead>
               <tr>
@@ -616,7 +602,7 @@ export default function AlertsPage() {
               )}
             </tbody>
           </table>
-        </div>
+        </TableBox>
       </div>
     </Shell>
   );

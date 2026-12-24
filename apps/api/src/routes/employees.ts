@@ -8,7 +8,7 @@ import {
   type Role,
 } from "@isp/authz";
 import { hashPassword } from "@isp/crypto";
-import { addExpense, appendActivity, getCashBalancePaisa, tenantTx, type Tx } from "@isp/db";
+import { addExpense, appendActivity, getCashBalancePaisa, keepDeleted, tenantTx, type Tx } from "@isp/db";
 import { dhakaToday, takaToPaisa } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
@@ -26,6 +26,9 @@ const DEFAULT_ROLE_META: { slug: Role; name: string; description: string; isSyst
   { slug: "technician", name: "Technician", description: "Network troubleshooting, tickets and line checks", isSystem: false },
   { slug: "support", name: "Support", description: "Client support tickets and SMS view", isSystem: false },
 ];
+
+/** A picture the browser already made small. */
+const Photo = z.string().max(400_000).regex(/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/, "not a picture");
 
 const RESERVED_SLUGS = new Set(["merchant", "reseller", "sub_reseller", "retailer"]);
 const VALID_PERMS = new Set<string>(PERMISSIONS);
@@ -224,6 +227,7 @@ employees.delete("/roles/:id", requirePermission("employees.manage"), async (c) 
         message: `Cannot delete role "${cur.name}": ${cnt!.c} employee(s) use this role`,
       });
     }
+    await keepDeleted(tx, actor.tenantId, actor.userId, { section: "employees", table: "employee_roles", id, name: cur.name });
     await tx`DELETE FROM employee_roles WHERE id = ${id}`;
     await appendActivity(tx, actor.tenantId, {
       actorId: actor.userId,
@@ -250,6 +254,7 @@ employees.get("/", requirePermission("employees.view"), async (c) => {
       phone: string | null;
       presentAddress: string | null;
       nidNumber: string | null;
+      idCardNumber: string | null;
       photoDataUrl: string | null;
       joiningDate: string | null;
       salaryPaisa: string;
@@ -269,7 +274,7 @@ employees.get("/", requirePermission("employees.view"), async (c) => {
     }[]>`
       SELECT u.id, u.employee_code AS "employeeCode", u.username::text AS username, u.email::text AS email,
              u.name, u.phone, u.present_address AS "presentAddress", u.nid_number AS "nidNumber",
-             u.photo_data_url AS "photoDataUrl",
+             u.id_card_number AS "idCardNumber", u.photo_data_url AS "photoDataUrl",
              to_char(u.joining_date, 'YYYY-MM-DD') AS "joiningDate",
              u.salary_paisa AS "salaryPaisa",
              u.role, u.role_id AS "roleId",
@@ -285,7 +290,7 @@ employees.get("/", requirePermission("employees.view"), async (c) => {
       LEFT JOIN employee_roles er ON er.id = u.role_id OR (u.role_id IS NULL AND er.tenant_id = u.tenant_id AND er.slug = u.role)
       LEFT JOIN branches hb ON hb.id = u.home_branch_id
       LEFT JOIN branches mb ON mb.id = u.managed_branch_id
-      WHERE u.role NOT IN ('reseller', 'sub_reseller', 'retailer')
+      WHERE u.role NOT IN ('reseller', 'sub_reseller', 'retailer') AND u.deleted_at IS NULL
       ORDER BY (u.role = 'merchant') DESC, u.created_at ASC`;
 
     const brRows = await tx<{ user_id: string; branch_id: string }[]>`SELECT user_id, branch_id FROM employee_branches`;
@@ -334,13 +339,14 @@ employees.post(
     phone: z.string().trim().max(30).nullable().optional(),
     presentAddress: z.string().trim().max(300).nullable().optional(),
     nidNumber: z.string().trim().max(40).nullable().optional(),
-    photoDataUrl: z.string().max(400_000).nullable().optional(),
+    idCardNumber: z.string().trim().max(40).nullable().optional(),
+    photoDataUrl: Photo.nullable().optional(),
     joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
     salaryTaka: z.number().nonnegative().max(10_000_000).default(0),
     role: z.string().trim().min(1).max(60).optional(),
     roleId: z.string().uuid().optional(),
     permissions: z.array(z.enum(PERMISSIONS)).default([]),
-    password: z.string().min(8).max(200),
+    password: z.string().min(6).max(200),
     homeBranchId: z.string().uuid().nullable().optional(),
     managedBranchId: z.string().uuid().nullable().optional(),
     branchIds: z.array(z.string().uuid()).optional(),
@@ -389,12 +395,12 @@ employees.post(
       const [r] = await tx<{ id: string }[]>`
         INSERT INTO users (
           tenant_id, branch_id, home_branch_id, managed_branch_id, specific_clients_only,
-          employee_code, username, email, name, phone, present_address, nid_number, photo_data_url, joining_date, salary_paisa,
+          employee_code, username, email, name, phone, present_address, nid_number, id_card_number, photo_data_url, joining_date, salary_paisa,
           role, role_id, permissions, revoked_permissions, password_hash
         )
         VALUES (
           ${actor.tenantId}, ${initialSessionBranch}, ${homeBranch}, ${b.managedBranchId ?? null}, ${b.specificClientsOnly},
-          ${employeeCode}, ${username}, ${b.email}, ${b.name}, ${b.phone ?? null}, ${b.presentAddress ?? null}, ${b.nidNumber ?? null}, ${b.photoDataUrl ?? null}, ${b.joiningDate ?? null}::date, ${salaryPaisa},
+          ${employeeCode}, ${username}, ${b.email}, ${b.name}, ${b.phone ?? null}, ${b.presentAddress ?? null}, ${b.nidNumber ?? null}, ${b.idCardNumber || null}, ${b.photoDataUrl ?? null}, ${b.joiningDate ?? null}::date, ${salaryPaisa},
           ${resolvedRole.slug}, ${resolvedRole.id}, ${extraPerms}, '{}', ${hash}
         )
         RETURNING id`;
@@ -445,11 +451,12 @@ employees.patch(
     name: z.string().trim().min(1).max(120).optional(),
     email: z.string().email().optional(),
     username: z.string().trim().min(2).max(64).regex(/^[A-Za-z0-9._@-]+$/).optional(),
-    password: z.string().min(8).max(200).optional(),
+    password: z.string().min(6).max(200).optional(),
     phone: z.string().trim().max(30).nullable().optional(),
     presentAddress: z.string().trim().max(300).nullable().optional(),
     nidNumber: z.string().trim().max(40).nullable().optional(),
-    photoDataUrl: z.string().max(400_000).nullable().optional(),
+    idCardNumber: z.string().trim().max(40).nullable().optional(),
+    photoDataUrl: Photo.nullable().optional(),
     joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
     salaryTaka: z.number().nonnegative().max(10_000_000).optional(),
     role: z.string().trim().min(1).max(60).optional(),
@@ -504,6 +511,7 @@ employees.patch(
             phone = CASE WHEN ${b.phone !== undefined} THEN ${b.phone ?? null} ELSE phone END,
             present_address = CASE WHEN ${b.presentAddress !== undefined} THEN ${b.presentAddress ?? null} ELSE present_address END,
             nid_number = CASE WHEN ${b.nidNumber !== undefined} THEN ${b.nidNumber ?? null} ELSE nid_number END,
+            id_card_number = CASE WHEN ${b.idCardNumber !== undefined} THEN ${b.idCardNumber || null} ELSE id_card_number END,
             photo_data_url = CASE WHEN ${b.photoDataUrl !== undefined} THEN ${b.photoDataUrl ?? null} ELSE photo_data_url END,
             joining_date = CASE WHEN ${b.joiningDate !== undefined} THEN ${b.joiningDate ?? null}::date ELSE joining_date END,
             salary_paisa = COALESCE(${salaryPaisa}, salary_paisa),
@@ -548,6 +556,63 @@ employees.patch(
     return c.json({ ok: true });
   },
 );
+
+/** Everything about one employee on one page. */
+employees.get("/:id/profile", requirePermission("employees.view"), async (c) => {
+  const actor = c.get("user");
+  const id = c.req.param("id");
+  const month = dhakaToday().slice(0, 7);
+  const data = await tenantTx(c.get("deps").sql, actor, async (tx) => {
+    const [e] = await tx<Record<string, unknown>[]>`
+      SELECT u.id, u.employee_code AS "employeeCode", u.name, u.username::text AS username, u.email::text AS email, u.phone,
+             u.present_address AS "presentAddress", u.nid_number AS "nidNumber", u.id_card_number AS "idCardNumber",
+             u.photo_data_url AS "photoDataUrl", to_char(u.joining_date, 'YYYY-MM-DD') AS "joiningDate", u.salary_paisa::float8 AS "salaryPaisa",
+             COALESCE(er.name, INITCAP(u.role)) AS "roleName", u.active, u.created_at AS "createdAt",
+             hb.name AS "homeBranchName", mb.name AS "managedBranchName", u.specific_clients_only AS "specificClientsOnly",
+             (SELECT array_agg(b.name ORDER BY b.name) FROM employee_branches eb JOIN branches b ON b.id = eb.branch_id WHERE eb.user_id = u.id) AS branches,
+             (SELECT COUNT(*)::int FROM employee_clients ec WHERE ec.user_id = u.id) AS "clientCount",
+             (SELECT MAX(s.created_at) FROM sessions s WHERE s.user_id = u.id) AS "lastLoginAt"
+      FROM users u
+      LEFT JOIN employee_roles er ON er.id = u.role_id OR (u.role_id IS NULL AND er.tenant_id = u.tenant_id AND er.slug = u.role)
+      LEFT JOIN branches hb ON hb.id = u.home_branch_id
+      LEFT JOIN branches mb ON mb.id = u.managed_branch_id
+      WHERE u.id = ${id} AND u.deleted_at IS NULL AND u.role NOT IN ('merchant', 'reseller', 'sub_reseller', 'retailer')`;
+    if (!e) throw new HTTPException(404, { message: "employee not found" });
+    const [work] = await tx`
+      SELECT (SELECT COALESCE(SUM(amount_paisa), 0)::float8 FROM payments p WHERE p.collector_id = ${id} AND NOT p.is_reversed AND NOT COALESCE(p.is_test, false)
+                AND to_char(p.received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = ${month}) AS "collectedMonthPaisa",
+             (SELECT COUNT(*)::int FROM payments p WHERE p.collector_id = ${id} AND NOT p.is_reversed AND NOT COALESCE(p.is_test, false)
+                AND to_char(p.received_at AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM') = ${month}) AS "collectionsMonth",
+             (SELECT COUNT(*)::int FROM tickets k WHERE k.assignee_id = ${id} AND k.deleted_at IS NULL AND k.status IN ('open', 'in_progress')) AS "openTickets",
+             (SELECT COUNT(*)::int FROM field_schedules f WHERE f.technician_id = ${id} AND f.status = 'completed'
+                AND to_char(f.scheduled_date, 'YYYY-MM') = ${month}) AS "jobsDoneMonth"`;
+    const payroll = await tx`
+      SELECT month, salary_paisa::float8 AS "salaryPaisa", advance_paisa::float8 AS "advancePaisa", paid_paisa::float8 AS "paidPaisa", status, paid_at AS "paidAt"
+      FROM employee_payroll WHERE user_id = ${id} ORDER BY month DESC LIMIT 12`;
+    const activity = actor.permissions.has("activity.view")
+      ? await tx`SELECT seq::text AS seq, action, entity, created_at AS "createdAt" FROM activity_log WHERE actor_id = ${id} ORDER BY seq DESC LIMIT 20`
+      : [];
+    return { employee: { ...e, branches: e["branches"] ?? [] }, work, payroll, activity };
+  });
+  return c.json(data);
+});
+
+/** To the trash: the login stops at once, every record this person made stays. */
+employees.delete("/:id", requirePermission("employees.manage"), async (c) => {
+  const actor = c.get("user");
+  const id = c.req.param("id");
+  if (id === actor.userId) throw new HTTPException(422, { message: "you cannot delete yourself" });
+  await tenantTx(c.get("deps").sql, actor, async (tx) => {
+    const [e] = await tx<{ name: string }[]>`
+      UPDATE users SET active = false, deleted_at = now(), managed_branch_id = NULL
+      WHERE id = ${id} AND deleted_at IS NULL AND role NOT IN ('merchant', 'reseller', 'sub_reseller', 'retailer') RETURNING name`;
+    if (!e) throw new HTTPException(404, { message: "employee not found" });
+    await tx`DELETE FROM sessions WHERE user_id = ${id}`;
+    await keepDeleted(tx, actor.tenantId, actor.userId, { section: "employees", table: "users", id, name: e.name, reset: { deleted_at: null } });
+    await appendActivity(tx, actor.tenantId, { actorId: actor.userId, action: "employee.deleted", entity: "user", entityId: id, diff: { name: e.name } });
+  });
+  return c.json({ ok: true });
+});
 
 /* ───────── Part 3: Per-Employee Permissions Override Matrix ───────── */
 employees.put(
@@ -650,7 +715,7 @@ employees.post("/:id/reactivate", requirePermission("employees.manage"), async (
   const actor = c.get("user");
   const id = c.req.param("id");
   const n = await tenantTx(c.get("deps").sql, actor, async (tx) => {
-    const r = await tx`UPDATE users SET active = true WHERE id = ${id} AND role <> 'merchant'`;
+    const r = await tx`UPDATE users SET active = true WHERE id = ${id} AND role <> 'merchant' AND deleted_at IS NULL`;
     if (r.count) {
       await appendActivity(tx, actor.tenantId, { actorId: actor.userId, action: "employee.reactivated", entity: "user", entityId: id });
     }
@@ -858,7 +923,7 @@ employees.get("/payroll", requirePermission("employees.view"), async (c) => {
       LEFT JOIN employee_payroll ep ON ep.user_id = u.id AND ep.month = ${month}
       LEFT JOIN users pb ON pb.id = ep.paid_by
       WHERE u.role NOT IN ('merchant', 'reseller', 'sub_reseller', 'retailer')
-        AND (u.active = true OR ep.id IS NOT NULL)
+        AND (u.active = true OR ep.id IS NOT NULL) AND (u.deleted_at IS NULL OR ep.paid_paisa > 0)
       ORDER BY u.created_at ASC, u.name ASC`;
 
     const items = rows.map((r) => {

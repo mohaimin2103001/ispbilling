@@ -1,5 +1,5 @@
 import { buildResellerBaseSeries, clampPromiseDays, formatClientIdFromBase, generateResellerPrefix } from "@isp/domain";
-import { moveStock, stockBalance } from "./inventory.js";
+import { moveStock, stockBalance, StockError } from "./inventory.js";
 import type { Tx } from "./tenant.js";
 
 /**
@@ -148,25 +148,53 @@ export async function isClientMacNoMikrotik(
   return Boolean(rp?.is_mac_partner && !rp?.has_own_mikrotik);
 }
 
-async function ensureFiberMeterItem(tx: Tx, tenantId: string): Promise<{ id: string } | null> {
-  let [item] = await tx<{ id: string }[]>`
-    SELECT id FROM item_types
-    WHERE tenant_id = ${tenantId} AND unit = 'meter'
-    ORDER BY (CASE WHEN lower(name) LIKE '%fiber%' THEN 0 ELSE 1 END), created_at ASC
-    LIMIT 1`;
-  if (!item) {
-    [item] = await tx<{ id: string }[]>`
-      INSERT INTO item_types (tenant_id, name, unit, low_stock_at)
-      VALUES (${tenantId}, 'Optical Drop Fiber', 'meter', 50)
-      ON CONFLICT (tenant_id, parent_id, name) DO UPDATE SET unit = 'meter'
-      RETURNING id`;
+/** Metre items that are fiber. UTP and other cables are also counted in metres and must not be taken for it. */
+const isFiber = (tx: Tx) => tx`
+  t.unit = 'meter' AND (t.category_kind = 'fiber' OR COALESCE(p.category_kind, '') = 'fiber'
+    OR lower(COALESCE(p.name, '') || ' ' || t.name) ~ '(fiber|fibre|ফাইবার)')`;
+
+/**
+ * The fiber a client's metres come from: the one asked for, else the client's own, else the first one in stock.
+ * null = the merchant keeps no fiber in Inventory yet, so there is nothing to take from.
+ */
+export async function fiberItemFor(tx: Tx, clientId: string | null, askedId?: string | null): Promise<string | null> {
+  if (askedId) {
+    const [asked] = await tx<{ id: string }[]>`
+      SELECT t.id FROM item_types t LEFT JOIN item_types p ON p.id = t.parent_id WHERE t.id = ${askedId} AND ${isFiber(tx)}`;
+    if (!asked) throw new StockError("fiber_item_invalid", "Choose a fiber item from Inventory", 404);
+    return asked.id;
   }
-  return item ?? null;
+  const [item] = await tx<{ id: string }[]>`
+    SELECT t.id
+    FROM item_types t
+    LEFT JOIN item_types p ON p.id = t.parent_id
+    LEFT JOIN clients c ON c.id = ${clientId}::uuid
+    LEFT JOIN LATERAL (SELECT COUNT(*) AS n, COALESCE(SUM(l.qty), 0) AS bal FROM stock_ledger l WHERE l.item_type_id = t.id) s ON true
+    WHERE t.archived_at IS NULL AND ${isFiber(tx)} AND (s.n > 0 OR t.id = c.fiber_item_type_id)
+    ORDER BY (t.id IS NOT DISTINCT FROM c.fiber_item_type_id) DESC, (s.bal > 0) DESC, t.created_at
+    LIMIT 1`;
+  return item?.id ?? null;
+}
+
+/** Puts fiber the client still holds back in stock, newest first, at most `meters`. */
+async function returnClientFiber(tx: Tx, tenantId: string, actorId: string | null, clientId: string, meters: number, note: string) {
+  const held = await tx<{ id: string; held: string }[]>`
+    SELECT t.id, (-SUM(l.qty))::text AS held
+    FROM stock_ledger l JOIN item_types t ON t.id = l.item_type_id LEFT JOIN item_types p ON p.id = t.parent_id
+    WHERE l.client_id = ${clientId} AND l.reason IN ('issue', 'return') AND l.sale_id IS NULL AND ${isFiber(tx)}
+    GROUP BY t.id HAVING -SUM(l.qty) > 0 ORDER BY MAX(l.created_at) DESC`;
+  let left = meters;
+  for (const h of held) {
+    const qty = Number(Math.min(left, Number(h.held)).toFixed(3));
+    if (qty <= 0) break;
+    await moveStock(tx, tenantId, actorId, { itemTypeId: h.id, qty, reason: "return", clientId, note });
+    left = Number((left - qty).toFixed(3));
+  }
 }
 
 /**
- * Part 8.3 & Part 14: Keeps existing Inventory Drop Fiber meter ledger in sync with client.fiber_meters_used.
- * Adding meters deducts from inventory ('issue'); lowering or resetting to 0 returns unused meters ('return').
+ * Keeps stock in step with the metres written on a client: only the difference is taken or returned.
+ * Too little fiber in stock refuses the change. Choosing another fiber gives the old one back first.
  */
 export async function syncClientFiberInventory(
   tx: Tx,
@@ -175,50 +203,81 @@ export async function syncClientFiberInventory(
   clientId: string,
   oldMetersRaw: number,
   newMetersRaw: number,
-): Promise<{ deltaMeters: number; itemTypeId: string | null }> {
+  askedItemId?: string | null,
+): Promise<{ deltaMeters: number; itemTypeId: string | null; tracked: boolean }> {
   const oldM = Math.max(0, Number(oldMetersRaw || 0));
   const newM = Math.max(0, Number(newMetersRaw || 0));
   const diff = Number((newM - oldM).toFixed(3));
-  if (diff === 0) return { deltaMeters: 0, itemTypeId: null };
+  const itemTypeId = await fiberItemFor(tx, clientId, askedItemId);
+  const [cl] = await tx<{ fiber: string | null }[]>`SELECT fiber_item_type_id AS fiber FROM clients WHERE id = ${clientId}`;
+  const swapped = Boolean(askedItemId && cl?.fiber && cl.fiber !== askedItemId);
+  if (diff === 0 && !swapped) return { deltaMeters: 0, itemTypeId, tracked: itemTypeId !== null };
 
-  const item = await ensureFiberMeterItem(tx, tenantId);
-  if (!item) return { deltaMeters: 0, itemTypeId: null };
-
-  if (diff > 0) {
-    const bal = await stockBalance(tx, item.id);
-    const toIssue = Number(Math.min(diff, Math.max(0, bal)).toFixed(3));
-    if (toIssue > 0) {
-      await moveStock(tx, tenantId, actorId, {
-        itemTypeId: item.id,
-        qty: toIssue,
-        reason: "issue",
-        clientId,
-        note: `Fiber used (+${toIssue}m)`,
-      });
-    }
-  } else {
-    const [issuedRow] = await tx<{ issued: string }[]>`
-      SELECT COALESCE(-SUM(qty), 0)::text AS issued
-      FROM stock_ledger
-      WHERE tenant_id = ${tenantId} AND item_type_id = ${item.id} AND client_id = ${clientId} AND reason IN ('issue', 'return')`;
-    const netIssued = Math.max(0, Number(issuedRow?.issued ?? 0));
-    const toReturn = Number(Math.min(Math.abs(diff), netIssued).toFixed(3));
-    if (toReturn > 0) {
-      await moveStock(tx, tenantId, actorId, {
-        itemTypeId: item.id,
-        qty: toReturn,
-        reason: "return",
-        clientId,
-        note: newM === 0 ? `Fiber reset to 0 (returned ${toReturn}m)` : `Fiber adjusted (-${toReturn}m returned)`,
-      });
-    }
+  if (swapped) {
+    await returnClientFiber(tx, tenantId, actorId, clientId, oldM, "Fiber type changed on the client profile");
+    if (newM > 0) await moveStock(tx, tenantId, actorId, { itemTypeId: itemTypeId!, qty: newM, reason: "issue", clientId, note: `Fiber used (${newM} m)` });
+  } else if (diff < 0) {
+    await returnClientFiber(tx, tenantId, actorId, clientId, -diff, `Fiber used changed from ${oldM} to ${newM} m`);
+  } else if (itemTypeId) {
+    await moveStock(tx, tenantId, actorId, { itemTypeId, qty: diff, reason: "issue", clientId, note: `Fiber used changed from ${oldM} to ${newM} m` });
   }
-  return { deltaMeters: diff, itemTypeId: item.id };
+  if (itemTypeId && newM > 0) await tx`UPDATE clients SET fiber_item_type_id = ${itemTypeId} WHERE id = ${clientId}`;
+  return { deltaMeters: diff, itemTypeId, tracked: itemTypeId !== null };
+}
+
+/**
+ * Gives an item to a client or takes it back. Fiber also changes the metres on the profile, so the two never disagree.
+ */
+export async function moveClientItem(
+  tx: Tx,
+  tenantId: string,
+  actorId: string | null,
+  m: { clientId: string; itemTypeId: string; qty: number; reason: "issue" | "return"; note?: string | null; technicianId?: string | null; locationLabel?: string | null },
+) {
+  await tx`SELECT 1 FROM clients WHERE id = ${m.clientId} FOR UPDATE`; // two returns at once cannot give back the same thing
+  const [it] = await tx<{ name: string; unit: string; fiber: boolean; held: string }[]>`
+    SELECT t.name, t.unit, ${isFiber(tx)} AS fiber,
+           COALESCE((SELECT -SUM(l.qty) FROM stock_ledger l
+                     WHERE l.item_type_id = t.id AND l.client_id = ${m.clientId} AND l.reason IN ('issue', 'return') AND l.sale_id IS NULL), 0)::text AS held
+    FROM item_types t LEFT JOIN item_types p ON p.id = t.parent_id WHERE t.id = ${m.itemTypeId}`;
+  if (!it) throw new StockError("item_missing", "item type not found", 404);
+  if (it.fiber && !Number.isInteger(m.qty)) throw new StockError("whole_meters", "Fiber on a client is written in whole metres", 422);
+  if (m.reason === "return" && m.qty > Number(it.held)) {
+    throw new StockError("return_too_much", `Only ${Number(it.held)} ${it.unit} of ${it.name} is with this client`, 422, { item: it.name, unit: it.unit, have: Number(it.held) });
+  }
+  const out = await moveStock(tx, tenantId, actorId, m);
+  if (it.fiber) {
+    await tx`
+      UPDATE clients
+      SET fiber_meters_used = GREATEST(0, COALESCE(fiber_meters_used, 0) + ${m.reason === "issue" ? m.qty : -m.qty}::int),
+          fiber_item_type_id = CASE WHEN ${m.reason === "issue"} THEN ${m.itemTypeId}::uuid ELSE fiber_item_type_id END, version = version + 1
+      WHERE id = ${m.clientId}`;
+  }
+  return out;
+}
+
+/** What a client holds now, and every movement and sale behind it. */
+export async function clientItems(tx: Tx, clientId: string) {
+  const items = await tx`
+    SELECT t.id AS "itemTypeId", t.name, p.name AS parent, t.unit, (-SUM(l.qty))::float8 AS qty
+    FROM stock_ledger l JOIN item_types t ON t.id = l.item_type_id LEFT JOIN item_types p ON p.id = t.parent_id
+    WHERE l.client_id = ${clientId} AND l.reason IN ('issue', 'return') AND l.sale_id IS NULL
+    GROUP BY t.id, p.name HAVING SUM(l.qty) <> 0 ORDER BY p.name NULLS FIRST, t.name`;
+  const history = await tx`
+    SELECT l.id, t.name, p.name AS parent, t.unit, l.qty::float8 AS qty, l.reason, l.note, u.name AS "byName", l.created_at AS "createdAt"
+    FROM stock_ledger l JOIN item_types t ON t.id = l.item_type_id LEFT JOIN item_types p ON p.id = t.parent_id
+    LEFT JOIN users u ON u.id = l.created_by
+    WHERE l.client_id = ${clientId} AND l.sale_id IS NULL ORDER BY l.created_at DESC, l.id DESC LIMIT 200`;
+  const sales = await tx`
+    SELECT id, sale_no AS "saleNo", item_name AS "itemName", unit, qty::float8 AS qty, amount_paisa::text AS "amountPaisa",
+           received_at AS "receivedAt", cancelled_at AS "cancelledAt"
+    FROM inventory_sales WHERE client_id = ${clientId} ORDER BY received_at DESC LIMIT 200`;
+  return { items, history, sales };
 }
 
 /**
  * Shared stock ledger + client profile fiber meter update for Field Schedule & Ticket Assign-to-Field (4.4).
- * Applies returns before issues (e.g., shifting: 70m old returned, 100m new taken) and updates client.fiber_meters_used.
+ * Returns come before issues (e.g., shifting: 70m old returned, 100m new taken). Too little stock refuses the job's metres.
  */
 export async function applyFieldJobFiberStock(
   tx: Tx,
@@ -236,64 +295,30 @@ export async function applyFieldJobFiberStock(
 ): Promise<{ returnedApplied: number; takenApplied: number; stockBefore: number; stockAfter: number }> {
   const taken = Math.max(0, Number(opts.takenMeters || 0));
   const returned = Math.max(0, Number(opts.returnedMeters || 0));
-  if (taken <= 0 && returned <= 0) {
-    return { returnedApplied: 0, takenApplied: 0, stockBefore: 0, stockAfter: 0 };
-  }
-
-  const item = await ensureFiberMeterItem(tx, tenantId);
-  if (!item) {
-    return { returnedApplied: 0, takenApplied: 0, stockBefore: 0, stockAfter: 0 };
-  }
-
-  const stockBefore = await stockBalance(tx, item.id);
-  let returnedApplied = 0;
-  let takenApplied = 0;
-
-  if (returned > 0) {
-    await moveStock(tx, tenantId, actorId, {
-      itemTypeId: item.id,
-      qty: returned,
-      reason: "return",
-      technicianId: opts.technicianId,
-      clientId: opts.clientId ?? undefined,
-      ticketId: opts.ticketId ?? undefined,
-      locationLabel: opts.address ?? undefined,
-      note: `Field fiber returned (${opts.title})`,
-    });
-    returnedApplied = returned;
-  }
-
-  if (taken > 0) {
-    const avail = Math.max(0, await stockBalance(tx, item.id));
-    const toIssue = Number(Math.min(avail, taken).toFixed(3));
-    if (toIssue > 0) {
-      await moveStock(tx, tenantId, actorId, {
-        itemTypeId: item.id,
-        qty: toIssue,
-        reason: "issue",
-        technicianId: opts.technicianId,
-        clientId: opts.clientId ?? undefined,
-        ticketId: opts.ticketId ?? undefined,
-        locationLabel: opts.address ?? undefined,
-        note: `Field job fiber out (${opts.title})`,
-      });
-      takenApplied = toIssue;
-    }
-  }
+  const nothing = { returnedApplied: 0, takenApplied: 0, stockBefore: 0, stockAfter: 0 };
+  if (taken <= 0 && returned <= 0) return nothing;
 
   if (opts.clientId) {
-    const [cl] = await tx<{ fiber_meters_used: number | null }[]>`
-      SELECT fiber_meters_used FROM clients WHERE id = ${opts.clientId} AND tenant_id = ${tenantId} FOR UPDATE`;
-    if (cl) {
-      const nextUsed = Math.max(0, Math.round(Number(cl.fiber_meters_used ?? 0) - returned + taken));
-      await tx`
-        UPDATE clients SET fiber_meters_used = ${nextUsed}, version = version + 1
-        WHERE id = ${opts.clientId} AND tenant_id = ${tenantId}`;
-    }
+    await tx`
+      UPDATE clients
+      SET fiber_meters_used = GREATEST(0, ROUND(COALESCE(fiber_meters_used, 0) - ${returned}::numeric + ${taken}::numeric))::int, version = version + 1
+      WHERE id = ${opts.clientId} AND tenant_id = ${tenantId}`;
   }
+  const itemTypeId = await fiberItemFor(tx, opts.clientId ?? null);
+  if (!itemTypeId) return nothing;
 
-  const stockAfter = await stockBalance(tx, item.id);
-  return { returnedApplied, takenApplied, stockBefore, stockAfter };
+  const stockBefore = await stockBalance(tx, itemTypeId);
+  const move = (reason: "return" | "issue", qty: number, note: string) =>
+    moveStock(tx, tenantId, actorId, {
+      itemTypeId, qty, reason, note,
+      technicianId: opts.technicianId,
+      clientId: opts.clientId ?? null,
+      ticketId: opts.ticketId ?? null,
+      locationLabel: opts.address ?? null,
+    });
+  if (returned > 0) await move("return", returned, `Field fiber returned (${opts.title})`);
+  if (taken > 0) await move("issue", taken, `Field job fiber out (${opts.title})`);
+  return { returnedApplied: returned, takenApplied: taken, stockBefore, stockAfter: await stockBalance(tx, itemTypeId) };
 }
 
 export interface EligiblePackageRow {
@@ -327,16 +352,37 @@ async function queryRouterSyncedPackages(
     ORDER BY p.price_paisa ASC, p.name ASC`;
 }
 
-async function getEligiblePackagesForRouterOrOwner(
+/** What a reseller may sell: its own list, or the list of the level above it. null means nobody made a list. */
+export async function resellerPackageRules(tx: Tx, ownerId: string): Promise<{ routerId: string | null; packageId: string }[] | null> {
+  const rows = await tx<{ routerId: string | null; packageId: string }[]>`
+    WITH RECURSIVE up AS (
+      SELECT u.id, u.parent_user_id, 0 AS depth FROM users u WHERE u.id = ${ownerId}
+      UNION ALL
+      SELECT u.id, u.parent_user_id, up.depth + 1 FROM users u JOIN up ON u.id = up.parent_user_id WHERE up.depth < 5
+    ), nearest AS (
+      SELECT up.id FROM up WHERE EXISTS (SELECT 1 FROM reseller_packages k WHERE k.reseller_id = up.id) ORDER BY up.depth LIMIT 1
+    )
+    SELECT k.router_id AS "routerId", k.package_id AS "packageId" FROM reseller_packages k JOIN nearest n ON n.id = k.reseller_id`;
+  return rows.length ? [...rows] : null;
+}
+
+export async function getEligiblePackagesForRouterOrOwner(
   tx: Tx,
   tenantId: string,
   scope: { routerId: string | null; resellerId: string | null; subResellerId: string | null },
 ): Promise<EligiblePackageRow[]> {
+  const ownerId = scope.subResellerId ?? scope.resellerId ?? null;
   if (scope.routerId) {
-    return queryRouterSyncedPackages(tx, tenantId, scope.routerId);
+    const synced = await queryRouterSyncedPackages(tx, tenantId, scope.routerId);
+    if (!ownerId) return synced;
+    const [router] = await tx<{ reseller_id: string | null }[]>`SELECT reseller_id FROM routers WHERE id = ${scope.routerId}`;
+    if (router?.reseller_id) return synced;
+    const rules = await resellerPackageRules(tx, ownerId);
+    if (!rules) return synced;
+    const allowed = new Set(rules.filter((r) => r.routerId === null || r.routerId === scope.routerId).map((r) => r.packageId));
+    return synced.filter((p) => allowed.has(p.id));
   }
 
-  const ownerId = scope.subResellerId ?? scope.resellerId ?? null;
   if (ownerId) {
     const [rp] = await tx<{
       has_own_mikrotik: boolean;

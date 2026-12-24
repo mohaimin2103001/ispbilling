@@ -2,8 +2,10 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { PasswordInput } from "../../../components/PasswordInput";
+import { DateInput } from "../../../components/DateInput";
 import { Shell, useAppShell } from "../../../components/Shell";
 import { api } from "../../../lib/api";
+import { errText } from "../../../lib/errors";
 import { t } from "../../../lib/i18n";
 import { useApi } from "../../../lib/useApi";
 
@@ -21,18 +23,21 @@ export default function NewClientPage() {
   const [areaId, setAreaId] = useState("");
   const [routers, setRouters] = useState<{ id: string; name: string }[]>([]);
   const [routerId, setRouterId] = useState("");
+  /** A reseller's POP, and a sub-reseller's zone, are fixed. */
+  const [place, setPlace] = useState<{ popId: string; zoneId: string | null } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas }>("/v1/merchant/hierarchy/options")
-      .then((r) => { setPops(r.pops); setZones(r.zones); setAreas(r.areas); })
-      .catch(() => {});
-    api<{ items: typeof routers }>("/v1/merchant/routers")
-      .then((r) => setRouters(r.items ?? []))
+    api<{ pops: typeof pops; zones: typeof zones; areas: typeof areas; routers: typeof routers; place: typeof place }>("/v1/merchant/hierarchy/options")
+      .then((r) => {
+        setPops(r.pops); setZones(r.zones); setAreas(r.areas); setRouters(r.routers); setPlace(r.place);
+        if (r.place) { setPopId(r.place.popId); setZoneId(r.place.zoneId ?? ""); }
+      })
       .catch(() => {});
   }, []);
 
+  const [connectionDate, setConnectionDate] = useState(() => new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 10));
   const filteredZones = popId ? zones.filter((z) => z.popId === popId) : [];
   const filteredAreas = zoneId ? areas.filter((a) => a.zoneId === zoneId) : [];
 
@@ -52,6 +57,7 @@ export default function NewClientPage() {
           pppoePassword: f.get("pppoePassword"),
           packageId: f.get("packageId"),
           billDay: Number(f.get("billDay")),
+          connectionDate,
           routerId: routerId || null,
           popId: popId || undefined,
           zoneId: zoneId || undefined,
@@ -60,7 +66,7 @@ export default function NewClientPage() {
       });
       router.replace("/clients/");
     } catch (ex) {
-      setErr((ex as Error).message);
+      setErr(errText(lang, ex));
     } finally {
       setBusy(false);
     }
@@ -72,13 +78,13 @@ export default function NewClientPage() {
         <label>{t(lang, "fullName")}<input name="name" required /></label>
         <label>{t(lang, "phone")}<input name="phone" inputMode="tel" placeholder="017XXXXXXXX" required /></label>
         <label>{t(lang, "popLabel")}
-          <select value={popId} onChange={(e) => { setPopId(e.target.value); setZoneId(""); setAreaId(""); }}>
+          <select value={popId} disabled={!!place} onChange={(e) => { setPopId(e.target.value); setZoneId(""); setAreaId(""); }}>
             <option value="">—</option>
             {pops.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </label>
         <label>{t(lang, "zoneLabel")}
-          <select value={zoneId} disabled={!popId} onChange={(e) => { setZoneId(e.target.value); setAreaId(""); }}>
+          <select value={zoneId} disabled={!popId || !!place?.zoneId} onChange={(e) => { setZoneId(e.target.value); setAreaId(""); }}>
             <option value="">—</option>
             {filteredZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
           </select>
@@ -97,6 +103,7 @@ export default function NewClientPage() {
             {(data?.items ?? []).map((p) => <option key={p.id} value={p.id}>{p.name} · {p.displaySpeedMbps} Mbps</option>)}
           </select>
         </label>
+        <label>{t(lang, "cd_label")} *<DateInput required value={connectionDate} onChange={setConnectionDate} /></label>
         <label>{t(lang, "billDayMonthly")}<input name="billDay" type="number" min={1} max={31} defaultValue={10} required /></label>
         <label>{t(lang, "mikrotikRouter")}
           <select value={routerId} onChange={(e) => setRouterId(e.target.value)}>

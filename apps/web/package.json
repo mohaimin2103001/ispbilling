@@ -6,7 +6,7 @@
     "dev": "next dev -p 3000",
     "build": "next build",
     "typecheck": "tsc --noEmit",
-    "test": "echo \"no web tests yet\""
+    "test": "node --experimental-strip-types --test \"lib/*.test.ts\""
   },
   "dependencies": {
     "@isp/domain": "workspace:*",

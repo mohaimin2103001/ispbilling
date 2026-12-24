@@ -194,6 +194,17 @@ describe("super admin", () => {
     expect(o.json.merchants.total).toBeGreaterThan(2);
     expect(o.json.growth).toHaveLength(30);
     const list = await req("GET", "/v1/platform/merchants?q=watch-a", { as: "help" });
+    for (const by of ["merchant", "state", "plan", "clients", "ends", "active", "joined", "nope"]) {
+      const r = await req("GET", `/v1/platform/merchants?pageSize=500&by=${by}&dir=desc`, { as: "help" });
+      expect(r.status, by).toBe(200);
+      expect(r.json.pageSize).toBe(500);
+    }
+    for (const path of [`merchants/${a.tenantId}/clients`, "payments"]) {
+      for (const by of ["name", "pppoe", "package", "reseller", "status", "expires", "due", "merchant", "what", "amount", "trx", "time"]) {
+        const r = await req("GET", `/v1/platform/${path}?pageSize=200&by=${by}&dir=desc`, { as: "help" });
+        expect(r.status, ` ${by}`).toBe(200);
+      }
+    }
     expect(list.json).toMatchObject({ total: 1, items: [{ id: a.tenantId, clients: 3, state: "active" }] });
     for (const p of ["", "/users", "/clients", "/logins"]) {
       const r = await req("GET", `/v1/platform/merchants/${a.tenantId}${p}`, { as: "help" });

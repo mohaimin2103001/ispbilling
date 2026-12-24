@@ -303,7 +303,7 @@ export async function listNetworkAlerts(tx: Tx, tenantId: string, branchScope: s
     ORDER BY
       CASE na.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END,
       na.started_at DESC
-    LIMIT 200`;
+    LIMIT 5000`;
 
   const resolved = await tx<{
     id: string;
@@ -359,7 +359,7 @@ export async function listNetworkAlerts(tx: Tx, tenantId: string, branchScope: s
         OR (na.router_id IS NULL AND na.olt_id IS NULL AND na.client_id IS NULL)
       )
     ORDER BY na.resolved_at DESC
-    LIMIT 100`;
+    LIMIT 5000`;
 
   return { summary, open, resolved };
 }

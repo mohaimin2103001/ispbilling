@@ -3,12 +3,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { ClientStatusDot } from "../../components/ClientStatusDot";
+import { MonthlyMoney, type MonthMoney } from "../../components/MonthlyMoney";
 import { DateInput } from "../../components/DateInput";
 import { PasswordInput } from "../../components/PasswordInput";
 import { Shell, useAppShell } from "../../components/Shell";
 import { api } from "../../lib/api";
-import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatPercent, formatPriorityLabel, formatStatusLabel } from "../../lib/format";
+import { errText } from "../../lib/errors";
+import { formatDateTime, formatDisplayDate, formatMoney, formatNum, formatPriorityLabel, formatStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
+import { TableBox } from "../../components/TableBox";
 
 interface RouterSummary {
   id: string;
@@ -67,26 +70,7 @@ interface DashboardData {
     expiringTodayUnpaid: number;
   };
   rangeSeries: { day: string; totalPaisa: number }[];
-  targetVsAchievement?: {
-    month: string;
-    billableClients: number;
-    targetPaisa: number;
-    achievedPaisa: number;
-    monthlyBillCollectedPaisa?: number;
-    dueCollectedPaisa?: number;
-    dueTargetPaisa?: number;
-    duePercent?: number;
-    openDuePaisa?: number;
-    advanceCollectedPaisa?: number;
-    connectionFeePaisa?: number;
-    storeSalesPaisa?: number;
-    resellerCollectedPaisa?: number;
-    resellerDuePaisa?: number;
-    resellerTargetPaisa?: number;
-    resellerPercent?: number;
-    remainingPaisa: number;
-    percent: number;
-  };
+  targetVsAchievement?: MonthMoney;
 }
 
 interface PackageItem {
@@ -120,7 +104,7 @@ export default function DashboardPage() {
   const [d, setD] = useState<DashboardData | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const [period, setPeriod] = useState<"weekly" | "monthly" | "yearly" | "custom">("weekly");
+  const [period, setPeriod] = useState<"weekly" | "monthly" | "yearly" | "custom">("monthly");
   const [showAllForecast, setShowAllForecast] = useState(false);
   const [chartMonth, setChartMonth] = useState(() => new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 7));
   const [chartYear, setChartYear] = useState(() => new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 4));
@@ -149,6 +133,7 @@ export default function DashboardPage() {
   const [phone, setPhone] = useState("");
   const [packageId, setPackageId] = useState("");
   const [expireDate, setExpireDate] = useState("");
+  const [connectionDate, setConnectionDate] = useState(() => new Date(Date.now() + 6 * 3_600_000).toISOString().slice(0, 10));
 
   const loadDashboard = (
     p: "weekly" | "monthly" | "yearly" | "custom" = period,
@@ -174,7 +159,7 @@ export default function DashboardPage() {
         if (!toDate) setToDate(res.to);
         if (!selectedRouterId && res.routers.length > 0) setSelectedRouterId(res.routers[0]!.id);
       })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: unknown) => setErr(errText(lang, e)));
   };
 
   useEffect(() => {
@@ -233,7 +218,7 @@ export default function DashboardPage() {
     try {
       await api("/v1/merchant/clients/less-info", {
         method: "POST",
-        json: { pppoeUsername, pppoePassword, name: fullName, phone, packageId, expireDate },
+        json: { pppoeUsername, pppoePassword, name: fullName, phone, packageId, expireDate, connectionDate },
       });
       setShowAddUser(false);
       setPppoeUsername("");
@@ -243,13 +228,23 @@ export default function DashboardPage() {
       loadDashboard(period, fromDate || undefined, toDate || undefined, selectedRouterId || undefined);
       api<{ items: ClientItem[] }>("/v1/merchant/clients").then((r) => setRecentClients(r.items.slice(0, 6))).catch(() => {});
     } catch (ex) {
-      setFormErr(ex instanceof Error ? ex.message : "error");
+      setFormErr(errText(lang, ex));
     } finally {
       setSaving(false);
     }
   };
 
   const activeRouter = d?.routers.find((r) => r.id === selectedRouterId) ?? d?.routerSync ?? null;
+  const can = (perm: string) => me?.role === "merchant" || Boolean(me?.permissions.includes(perm));
+  const isReseller = me?.role === "reseller" || me?.role === "sub_reseller" || me?.role === "retailer";
+  const today = new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+  /** The collection report of one day, or of a whole month on the yearly chart. */
+  const collected = (day: string) => {
+    if (day.length > 7) return `/collect/?from=${day.slice(0, 10)}&to=${day.slice(0, 10)}`;
+    const [y, m] = day.split("-").map(Number);
+    return `/collect/?from=${day}-01&to=${day}-${String(new Date(Date.UTC(y!, m!, 0)).getUTCDate()).padStart(2, "0")}`;
+  };
+
   const series = d?.rangeSeries ?? [];
   const rawMax = Math.max(0, ...series.map((x) => x.totalPaisa));
   const max = Math.max(1, rawMax);
@@ -258,7 +253,7 @@ export default function DashboardPage() {
     const taka = Math.round(paisa / 100);
     if (taka === 0) return withTaka ? (lang === "bn" ? "৳০" : "৳0") : formatNum(0, lang);
     if (taka >= 1000) {
-      const kVal = Math.round(taka / 1000);
+      const kVal = Math.round(taka / 100) / 10; // 1,500 is 1.5k, not 2k
       const unit = lang === "bn" ? "হা" : "k";
       return `${withTaka ? "৳" : ""}${formatNum(kVal, lang)}${unit}`;
     }
@@ -289,8 +284,8 @@ export default function DashboardPage() {
             </div>
           )}
           {/* Clickable Summary Cards */}
-          <div className="stats">
-            <Link className="stat clickable" href="/collect/">
+          <div className="stats six">
+            <Link className="stat clickable" href={collected(today)}>
               <div className="label">{t(lang, "todayCollection")}</div>
               <div className="num">{formatMoney(d.todayCollectionPaisa, lang)}</div>
             </Link>
@@ -324,111 +319,7 @@ export default function DashboardPage() {
             </Link>
           </div>
 
-          {/* Monthly Bill & Due Targets (<=100% each) + Advance, Connection Fee & Store Sales Boxes (No Target) */}
-          {d.targetVsAchievement && (() => {
-            const tv = d.targetVsAchievement;
-            const monthlyBill = tv.monthlyBillCollectedPaisa ?? tv.achievedPaisa;
-            const monthlyPct = Math.min(100, Math.max(0, tv.percent));
-            const dueCol = tv.dueCollectedPaisa ?? 0;
-            const openDue = tv.openDuePaisa ?? d.totalDuePaisa ?? 0;
-            const duePool = tv.dueTargetPaisa ?? (dueCol + openDue);
-            const duePct = Math.min(100, Math.max(0, tv.duePercent ?? (duePool > 0 ? Math.round((dueCol / duePool) * 100) : 0)));
-            const advCol = tv.advanceCollectedPaisa ?? 0;
-            const connFee = tv.connectionFeePaisa ?? 0;
-            const storeSales = tv.storeSalesPaisa ?? 0;
-            const resCol = tv.resellerCollectedPaisa ?? 0;
-            const resDue = tv.resellerDuePaisa ?? 0;
-            const resPool = tv.resellerTargetPaisa ?? (resCol + resDue);
-            const resPct = Math.min(100, Math.max(0, tv.resellerPercent ?? (resPool > 0 ? Math.round((resCol / resPool) * 100) : 0)));
-            const grandTotal = tv.achievedPaisa + resCol + connFee + storeSales;
-            return (
-              <div className="card" style={{ marginBottom: 14 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
-                  <div>
-                    <h3 style={{ margin: 0 }}>{t(lang, "targetVsAchievement")} ({formatNum(tv.month, lang)})</h3>
-                    <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                      {t(lang, "billingClientsSub")}: <strong>{formatNum(tv.billableClients, lang)}</strong>
-                    </div>
-                  </div>
-                  <div style={{ fontSize: 13.5 }}>
-                    {lang === "bn" ? "মোট কালেকশন" : "Total Collection"}: <strong>{formatMoney(grandTotal, lang)}</strong>
-                  </div>
-                </div>
-
-                {/* 2 Target Progress Bars (Monthly Bill & Due Collection — capped at 100%) */}
-                <div style={{ display: "grid", gap: 12 }}>
-                  <div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 13, marginBottom: 6 }}>
-                      <strong>{lang === "bn" ? "মাসিক বিল কালেকশন" : "Monthly Bill Collection"}</strong>
-                      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
-                        <span>{t(lang, "targetLabel")}: <strong>{formatMoney(tv.targetPaisa, lang)}</strong></span>
-                        <span style={{ color: "var(--green-600)" }}>{t(lang, "achievedLabel")}: <strong>{formatMoney(monthlyBill, lang)}</strong></span>
-                        <span style={{ color: "var(--amber)" }}>{t(lang, "remainingLabel")}: <strong>{formatMoney(tv.remainingPaisa, lang)}</strong></span>
-                        <span className="pill green">{formatPercent(monthlyPct, lang)}</span>
-                      </div>
-                    </div>
-                    <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${monthlyPct}%` }} />
-                    </div>
-                  </div>
-
-                  <div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 13, marginBottom: 6 }}>
-                      <strong>{lang === "bn" ? "বকেয়া কালেকশন (Due)" : "Due Collection"}</strong>
-                      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
-                        <span>{lang === "bn" ? "মোট বকেয়া" : "Total Due"}: <strong>{formatMoney(duePool, lang)}</strong></span>
-                        <span style={{ color: "var(--amber)" }}>{lang === "bn" ? "আদায়" : "Collected"}: <strong>{formatMoney(dueCol, lang)}</strong></span>
-                        <span style={{ color: "var(--red)" }}>{t(lang, "remainingLabel")}: <strong>{formatMoney(openDue, lang)}</strong></span>
-                        <span className="pill amber">{formatPercent(duePct, lang)}</span>
-                      </div>
-                    </div>
-                    <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${duePct}%`, background: "var(--amber)" }} />
-                    </div>
-                  </div>
-
-                  <div>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 13, marginBottom: 6 }}>
-                      <strong>{lang === "bn" ? "রিসেলার কালেকশন" : "Reseller Collection"}</strong>
-                      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
-                        <span>{lang === "bn" ? "মোট রিসেলার বিল/বকেয়া" : "Total Reseller"}: <strong>{formatMoney(resPool, lang)}</strong></span>
-                        <span style={{ color: "var(--chart-5)" }}>{lang === "bn" ? "আদায়" : "Collected"}: <strong>{formatMoney(resCol, lang)}</strong></span>
-                        <span style={{ color: "var(--red)" }}>{t(lang, "remainingLabel")}: <strong>{formatMoney(resDue, lang)}</strong></span>
-                        <span className="pill blue">{formatPercent(resPct, lang)}</span>
-                      </div>
-                    </div>
-                    <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${resPct}%`, background: "var(--chart-5)" }} />
-                    </div>
-                  </div>
-                </div>
-
-                {/* No-Target Stat Boxes: Advance, Connection Fee, Store / Sales, Total Collection */}
-                <div style={{ marginTop: 14, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
-                  <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--bg)", border: "1px solid var(--line)" }}>
-                    <div style={{ fontSize: 12, color: "var(--muted)" }}>{lang === "bn" ? "অগ্রিম (Advance)" : "Advance Collected"}</div>
-                    <div style={{ fontWeight: 700, fontSize: 16, color: "var(--chart-2)", marginTop: 4 }}>{formatMoney(advCol, lang)}</div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{lang === "bn" ? "এই মাসে জমা" : "This month"}</div>
-                  </div>
-                  <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--bg)", border: "1px solid var(--line)" }}>
-                    <div style={{ fontSize: 12, color: "var(--muted)" }}>{lang === "bn" ? "কানেকশন ফি" : "Connection Fee"}</div>
-                    <div style={{ fontWeight: 700, fontSize: 16, color: "var(--chart-5)", marginTop: 4 }}>{formatMoney(connFee, lang)}</div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{lang === "bn" ? "নতুন সংযোগ বাবদ" : "New connections"}</div>
-                  </div>
-                  <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--bg)", border: "1px solid var(--line)" }}>
-                    <div style={{ fontSize: 12, color: "var(--muted)" }}>{lang === "bn" ? "স্টোর / সেলস" : "Store / Sales"}</div>
-                    <div style={{ fontWeight: 700, fontSize: 16, color: "var(--chart-4)", marginTop: 4 }}>{formatMoney(storeSales, lang)}</div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{lang === "bn" ? "ইনভেন্টরি বিক্রি" : "Inventory sales"}</div>
-                  </div>
-                  <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--bg)", border: "1px solid var(--line)" }}>
-                    <div style={{ fontSize: 12, color: "var(--muted)" }}>{lang === "bn" ? "মোট কালেকশন" : "Total Collection"}</div>
-                    <div style={{ fontWeight: 700, fontSize: 16, color: "var(--fg)", marginTop: 4 }}>{formatMoney(grandTotal, lang)}</div>
-                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>{lang === "bn" ? "বিল + বকেয়া + অগ্রিম + রিসেলার + ফি + সেলস" : "Bill + Due + Adv + Reseller + Fee + Sales"}</div>
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
+          {d.targetVsAchievement && <MonthlyMoney m={d.targetVsAchievement} lang={lang} can={can} isReseller={isReseller} />}
 
           {/* Attention Required: Expiring Today, Unmatched Payments & Active Network Alerts */}
           <div
@@ -447,12 +338,12 @@ export default function DashboardPage() {
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <strong style={{ fontSize: 13.5 }}>{t(lang, "attentionRequiredTitle")}:</strong>
-                <span className="pill green">
+                <Link href={`/expiry-calendar/?day=${today}`} className="pill green" style={{ textDecoration: "none" }}>
                   {t(lang, "expiringToday")} · {t(lang, "paid")}: {formatNum(d.actionCounters.expiringTodayPaid, lang)}
-                </span>
-                <span className={`pill ${d.actionCounters.expiringTodayUnpaid > 0 ? "amber" : "gray"}`}>
+                </Link>
+                <Link href={`/expiry-calendar/?day=${today}`} className={`pill ${d.actionCounters.expiringTodayUnpaid > 0 ? "amber" : "gray"}`} style={{ textDecoration: "none" }}>
                   {t(lang, "expiringToday")} · {t(lang, "unpaid")}: {formatNum(d.actionCounters.expiringTodayUnpaid, lang)}
-                </span>
+                </Link>
                 {d.actionCounters.unmatchedPaymentsWaiting > 0 && (
                   <Link className="pill red" style={{ textDecoration: "none" }} href="/due/?tab=unmatched">
                     {t(lang, "unmatchedAlert")}: {formatNum(d.actionCounters.unmatchedPaymentsWaiting, lang)} · {t(lang, "viewUnmatched")}
@@ -575,28 +466,30 @@ export default function DashboardPage() {
                   <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "flex-end", border: "1px solid var(--line)", borderRadius: 10, padding: "10px 10px 8px", background: "var(--surface2)", overflow: "hidden" }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
                       {/* Fixed Y-axis */}
-                      <div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", fontSize: 10.5, color: "var(--muted)", textAlign: "right", minWidth: 36, height: 98, paddingTop: 4, flex: "0 0 auto" }}>
+                      <div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", fontSize: 10.5, color: "var(--muted)", textAlign: "right", minWidth: 36, height: 150, paddingTop: 4, flex: "0 0 auto" }}>
                         <span>{fmtCompact(axisMaxPaisa, true)}</span>
                         <span>{fmtCompact(Math.round(axisMaxPaisa / 2), true)}</span>
                         <span>{formatMoney(0, lang)}</span>
                       </div>
                       {/* Scrollable Plot Area with continuous baseline & gridlines */}
-                      <div style={{ flex: 1, minWidth: 0, overflowX: "auto", overflowY: "hidden" }}>
+                      <div className={`chart-plot${series.length > 15 && series.length <= 31 ? " many" : ""}`} style={{ flex: 1, minWidth: 0, overflowX: "auto", overflowY: "hidden" }}>
                         <div style={{ position: "relative", minWidth: series.length > 31 ? `${series.length * 36}px` : "100%" }}>
-                          <div style={{ position: "relative", height: 98, borderBottom: "1px solid var(--line)" }}>
+                          <div style={{ position: "relative", height: 150, borderBottom: "1px solid var(--line)" }}>
                             <div style={{ position: "absolute", left: 0, right: 0, top: 6, borderTop: "1px dashed var(--line)", opacity: 0.7 }} />
                             <div style={{ position: "absolute", left: 0, right: 0, top: "52%", borderTop: "1px dashed var(--line)", opacity: 0.7 }} />
                             <div style={{ position: "relative", zIndex: 1, display: "flex", alignItems: "flex-end", gap: series.length > 15 ? 3 : 8, height: "100%", padding: "0 4px" }}>
                               {series.map((x) => {
                                 const takaAmt = Math.round(x.totalPaisa / 100);
-                                const barPx = takaAmt > 0 && rawMax > 0 ? Math.max(5, Math.round((x.totalPaisa / max) * 72)) : 0;
+                                const barPx = takaAmt > 0 && rawMax > 0 ? Math.max(5, Math.round((x.totalPaisa / max) * 118)) : 0;
                                 return (
-                                  <div
+                                  <Link
                                     key={x.day}
+                                    href={collected(x.day)}
+                                    className="chart-day"
                                     style={{ flex: series.length > 31 ? "0 0 33px" : "1 1 0", minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "flex-end", alignItems: "center", height: "100%" }}
                                     title={`${formatDisplayDate(x.day, lang)}: ${formatMoney(x.totalPaisa, lang)}`}
                                   >
-                                    <div style={{ fontSize: series.length > 20 && series.length <= 31 ? 8.5 : 10, fontWeight: takaAmt > 0 ? 700 : 500, color: takaAmt > 0 ? "var(--ink)" : "var(--muted)", marginBottom: 3, whiteSpace: "nowrap" }}>
+                                    <div className={takaAmt > 0 ? "chart-val" : "chart-val zero"} style={{ fontSize: 10, fontWeight: takaAmt > 0 ? 700 : 500, color: takaAmt > 0 ? "var(--ink)" : "var(--muted)", marginBottom: 3, whiteSpace: "nowrap" }}>
                                       {fmtCompact(x.totalPaisa, false)}
                                     </div>
                                     <div
@@ -609,7 +502,7 @@ export default function DashboardPage() {
                                         transition: "height .2s ease",
                                       }}
                                     />
-                                  </div>
+                                  </Link>
                                 );
                               })}
                             </div>
@@ -628,10 +521,11 @@ export default function DashboardPage() {
                               return (
                                 <div
                                   key={x.day}
+                                  className="chart-x"
                                   style={{
                                     flex: series.length > 31 ? "0 0 33px" : "1 1 0",
                                     minWidth: 0,
-                                    fontSize: series.length > 20 && series.length <= 31 ? 8.5 : 10.5,
+                                    fontSize: 10.5,
                                     fontWeight: 600,
                                     color: "var(--muted)",
                                     textAlign: "center",
@@ -789,7 +683,7 @@ export default function DashboardPage() {
                       {t(lang, "noExpiringNext7Days")}
                     </div>
                   ) : (
-                    <div className="table-wrap">
+                    <TableBox>
                       <table style={{ minWidth: 0, fontSize: 12.5 }}>
                         <thead>
                           <tr>
@@ -801,14 +695,14 @@ export default function DashboardPage() {
                         <tbody>
                           {rowsToShow.map((f) => (
                             <tr key={f.date}>
-                              <td style={{ padding: "7px 10px", whiteSpace: "nowrap" }}>{formatDisplayDate(f.date, lang)}</td>
+                              <td style={{ padding: "7px 10px", whiteSpace: "nowrap" }}><Link href={`/expiry-calendar/?day=${f.date}`}>{formatDisplayDate(f.date, lang)}</Link></td>
                               <td style={{ padding: "7px 10px" }}>{formatNum(f.count, lang)}</td>
                               <td style={{ padding: "7px 10px", whiteSpace: "nowrap" }}>{formatMoney(f.totalBillPaisa, lang)}</td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
-                    </div>
+                    </TableBox>
                   )}
                 </div>
               );
@@ -816,7 +710,7 @@ export default function DashboardPage() {
 
             <div className="card" style={{ padding: "12px 14px", minWidth: 0 }}>
               <h3 style={{ marginBottom: 10, fontSize: 15 }}>{t(lang, "recentClients")}</h3>
-              <div className="table-wrap">
+              <TableBox>
                 <table style={{ minWidth: 0, fontSize: 12.5 }}>
                   <thead>
                     <tr>
@@ -853,12 +747,12 @@ export default function DashboardPage() {
                     {recentClients.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)", padding: "8px 10px" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
 
             <div className="card" style={{ padding: "12px 14px", minWidth: 0 }}>
               <h3 style={{ marginBottom: 10, fontSize: 15 }}>{t(lang, "openTickets")}</h3>
-              <div className="table-wrap">
+              <TableBox>
                 <table style={{ minWidth: 0, fontSize: 12.5 }}>
                   <thead>
                     <tr>
@@ -872,7 +766,7 @@ export default function DashboardPage() {
                       const cls = tk.status === "resolved" ? "green" : tk.status === "processing" ? "blue" : tk.status === "closed" ? "gray" : "amber";
                       return (
                         <tr key={tk.id}>
-                          <td style={{ padding: "7px 10px" }}>{tk.subject}</td>
+                          <td style={{ padding: "7px 10px" }}><Link href="/tickets/">{tk.subject}</Link></td>
                           <td style={{ padding: "7px 10px", whiteSpace: "nowrap" }}>{formatPriorityLabel(tk.priority, lang)}</td>
                           <td style={{ padding: "7px 10px", whiteSpace: "nowrap" }}><span className={`pill ${cls}`} style={{ whiteSpace: "nowrap" }}>{formatStatusLabel(tk.status, lang)}</span></td>
                         </tr>
@@ -881,7 +775,7 @@ export default function DashboardPage() {
                     {openTickets.length === 0 && <tr><td colSpan={3} style={{ color: "var(--muted)", padding: "8px 10px" }}>{t(lang, "noData")}</td></tr>}
                   </tbody>
                 </table>
-              </div>
+              </TableBox>
             </div>
           </div>
         </>
@@ -906,7 +800,8 @@ export default function DashboardPage() {
                   {packages.map((p) => <option key={p.id} value={p.id}>{p.name} ({formatMoney(p.pricePaisa, lang)})</option>)}
                 </select>
               </label>
-              <label>{t(lang, "expireDate")}<DateInput required value={expireDate} onChange={setExpireDate} /></label>
+              <label>{t(lang, "cd_label")} *<DateInput required value={connectionDate} onChange={setConnectionDate} /></label>
+              <label>{t(lang, "expireDate")} *<DateInput required value={expireDate} onChange={setExpireDate} /></label>
               <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 6 }}>
                 <button type="button" className="sc-btn" onClick={() => setShowAddUser(false)}>{t(lang, "cancel")}</button>
                 <button type="submit" className="sc-btn primary" disabled={saving}>{saving ? t(lang, "saving") : t(lang, "save")}</button>

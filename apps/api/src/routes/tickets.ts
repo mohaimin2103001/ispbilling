@@ -1,11 +1,17 @@
-import { hashPassword } from "@isp/crypto";
-import { addTicketMessage, appendActivity, applyFieldJobFiberStock, assignTicket, createTicket, setTicketStatus, syncClientFiberInventory, tenantTx } from "@isp/db";
+import { isResellerRole } from "@isp/authz";
+import { encrypt } from "@isp/crypto";
+import {
+  addTicketMessage, allocateClientCode, appendActivity, applyFieldJobFiberStock, assignTicket, createTicket, enqueue, keepDeleted,
+  resolveDefaultBranchId, resolveHierarchyPath, resolveOwnerPromiseDays, setTicketStatus, syncClientFiberInventory, tenantTx,
+} from "@isp/db";
 import { slaStatus } from "@isp/domain";
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import type { AppEnv } from "../context.js";
+import { assertResellerMaySell, clientPlace } from "../lib/reseller.js";
+import { tenantDek } from "../secrets.js";
 import { assertClientInScope, getBranchScope, requirePermission } from "../middleware.js";
 
 export const tickets = new Hono<AppEnv>();
@@ -233,7 +239,7 @@ tickets.get("/", requirePermission("tickets.view"), zValidator("query", z.object
         AND (${qLike}::text IS NULL OR lower(t.ticket_no) LIKE ${qLike} OR lower(t.subject) LIKE ${qLike}
              OR lower(COALESCE(cl.name, t.applicant_name, '')) LIKE ${qLike}
              OR lower(COALESCE(cl.pppoe_username, t.applicant_phone, '')) LIKE ${qLike})
-      ORDER BY t.created_at DESC LIMIT 200`;
+      ORDER BY t.created_at DESC LIMIT 5000`;
     return { rows: list, counts: cnt };
   });
   const now = Date.now();
@@ -604,6 +610,7 @@ tickets.post(
     packageId: z.string().uuid(),
     routerId: z.string().uuid().nullable().optional(),
     expireDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    connectionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   })),
   async (c) => {
     const user = c.get("user");
@@ -614,14 +621,32 @@ tickets.post(
         SELECT applicant_name, applicant_phone, applicant_address, client_id FROM tickets WHERE id = ${id} AND deleted_at IS NULL`;
       if (!tk) throw new HTTPException(404, { message: "ticket not found" });
       if (tk.client_id) return tk.client_id;
-      const [cnt] = await tx<{ c: number }[]>`SELECT COUNT(*)::int AS c FROM clients`;
-      const code = String(1001 + (cnt?.c ?? 0));
-      const pwHash = await hashPassword(b.pppoePassword);
+      const routerId = b.routerId ?? null;
+      await assertResellerMaySell(tx, user, { routerId, packageId: b.packageId });
+      const place = await resolveHierarchyPath(tx, user.tenantId, await clientPlace(tx, user, {}));
+      const branchId = await resolveDefaultBranchId(tx, user.tenantId, { popBranchId: place.branchId, routerId, userBranchId: getBranchScope(user) });
+      let resellerId: string | null = null;
+      let subResellerId: string | null = null;
+      if (isResellerRole(user.role)) {
+        const [me] = await tx<{ parent_user_id: string | null }[]>`SELECT parent_user_id FROM users WHERE id = ${user.userId}`;
+        resellerId = user.role === "reseller" ? user.userId : (me?.parent_user_id ?? user.userId);
+        subResellerId = user.role === "reseller" ? null : user.userId;
+      }
+      const code = await allocateClientCode(tx, user.tenantId, { pppoeUsername: b.pppoeUsername, resellerId, subResellerId });
+      const promiseDays = await resolveOwnerPromiseDays(tx, user.tenantId, resellerId, subResellerId);
       const [ins] = await tx<{ id: string }[]>`
-        INSERT INTO clients (tenant_id, code, name, phone, address, pppoe_username, pppoe_password_hash, package_id, router_id, expires_on, bill_day, status)
-        VALUES (${user.tenantId}, ${code}, ${tk.applicant_name ?? b.pppoeUsername}, ${tk.applicant_phone ?? "01700000000"}, ${tk.applicant_address ?? null},
-                ${b.pppoeUsername}, ${pwHash}, ${b.packageId}, ${b.routerId ?? null}, ${b.expireDate}::date, ${Number(b.expireDate.slice(8, 10))}, 'active')
-        RETURNING id`;
+        INSERT INTO clients (tenant_id, branch_id, pop_id, zone_id, reseller_id, sub_reseller_id, router_id, code, name, phone, address,
+                             pppoe_username, package_id, expires_on, bill_day, grace_days, connection_date, status)
+        VALUES (${user.tenantId}, ${branchId}, ${place.popId}, ${place.zoneId}, ${resellerId}, ${subResellerId}, ${routerId}, ${code},
+                ${tk.applicant_name ?? b.pppoeUsername}, ${tk.applicant_phone ?? ""}, ${tk.applicant_address ?? null}, ${b.pppoeUsername}, ${b.packageId},
+                ${b.expireDate}::date, ${Number(b.expireDate.slice(8, 10))}, ${promiseDays}, ${b.connectionDate}::date, 'active')
+        RETURNING id`.catch((e: unknown) => {
+        if ((e as { code?: string }).code === "23505") throw new HTTPException(409, { message: "PPPoE username already exists" });
+        throw e;
+      });
+      const dek = await tenantDek(tx, user.tenantId, c.get("deps").kek);
+      await tx`INSERT INTO client_secrets (client_id, tenant_id, pppoe_password_enc) VALUES (${ins!.id}, ${user.tenantId}, ${encrypt(b.pppoePassword, dek)})`;
+      if (routerId) await enqueue(tx, user.tenantId, "net.create", { clientId: ins!.id });
       await tx`UPDATE tickets SET client_id = ${ins!.id} WHERE id = ${id}`;
       await appendActivity(tx, user.tenantId, {
         actorId: user.userId,
@@ -645,10 +670,11 @@ tickets.delete("/:id", requirePermission("tickets.manage"), async (c) => {
   }
   const id = c.req.param("id");
   await tenantTx(c.get("deps").sql, user, async (tx) => {
-    const r = await tx`
+    const [r] = await tx<{ ticket_no: string; subject: string }[]>`
       UPDATE tickets SET deleted_at = now(), deleted_by = ${user.userId}
-      WHERE id = ${id} AND deleted_at IS NULL`;
-    if (!r.count) throw new HTTPException(404, { message: "ticket not found" });
+      WHERE id = ${id} AND deleted_at IS NULL RETURNING ticket_no, subject`;
+    if (!r) throw new HTTPException(404, { message: "ticket not found" });
+    await keepDeleted(tx, user.tenantId, user.userId, { section: "tickets", table: "tickets", id, name: `${r.ticket_no} ${r.subject}`, reset: { deleted_at: null, deleted_by: null } });
     await appendActivity(tx, user.tenantId, {
       actorId: user.userId,
       action: "ticket.deleted",

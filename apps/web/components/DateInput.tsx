@@ -2,6 +2,7 @@
 import { Icon } from "./Icon";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { formatNum } from "../lib/format";
+import { t } from "../lib/i18n";
 import { useAppShell } from "./Shell";
 
 interface DateInputProps {
@@ -253,7 +254,7 @@ export function DateInput({
         >
           {/* Header: Month/Year selects + Prev/Next */}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-            <button type="button" className="sc-btn" style={{ padding: "3px 8px", minHeight: 28 }} onClick={() => shiftMonth(-1)} aria-label="Prev month">
+            <button type="button" className="sc-btn" style={{ padding: "3px 8px", minHeight: 28 }} onClick={() => shiftMonth(-1)} aria-label={t(lang, "lg_prevMonth")}>
               ‹
             </button>
             <div style={{ display: "flex", gap: 4, flex: 1, justifyContent: "center" }}>
@@ -276,7 +277,7 @@ export function DateInput({
                 ))}
               </select>
             </div>
-            <button type="button" className="sc-btn" style={{ padding: "3px 8px", minHeight: 28 }} onClick={() => shiftMonth(1)} aria-label="Next month">
+            <button type="button" className="sc-btn" style={{ padding: "3px 8px", minHeight: 28 }} onClick={() => shiftMonth(1)} aria-label={t(lang, "lg_nextMonth")}>
               ›
             </button>
           </div>
